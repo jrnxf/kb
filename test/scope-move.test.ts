@@ -8,13 +8,15 @@ import { kb, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
 
 const OLD = "app";
 const NEW = "example.com/team/app";
+/** A day ago, so the 30 days in the trash never run out before the test does. */
+const TRASHED_AT = new Date(Date.now() - 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /** A store in git with two notes of a repo that had no remote, one of them in the trash. */
 function setup(): Store {
   const store = tempStore();
   sh(store.home, "git", "init", "-q", "-b", "main");
   putNote(store, { id: "warm-cache", scope: OLD });
-  putNote(store, { id: "old-idea", scope: OLD, trashed_at: "2026-11-01T00:00:00Z" }, true);
+  putNote(store, { id: "old-idea", scope: OLD, trashed_at: TRASHED_AT }, true);
   putNote(store, { id: "other", scope: "example.com/team/web" });
   sh(store.home, "git", "add", "-A");
   sh(store.home, "git", "commit", "-q", "-m", "base");
@@ -34,7 +36,7 @@ describe("kb scope move", () => {
     expect(active.scope).toBe(NEW);
     expect(active.path).toBe(join(store.home, "notes", NEW, "warm-cache.md"));
     expect(trashed.scope).toBe(NEW);
-    expect(trashed.trashed_at).toBe("2026-11-01T00:00:00Z");
+    expect(trashed.trashed_at).toBe(TRASHED_AT);
     expect(readFileSync(trashed.path, "utf8")).toContain(`scope: ${NEW}\n`);
     // The old folders are gone, and the note of another repo did not move.
     expect(existsSync(join(store.home, "notes", OLD))).toBe(false);
