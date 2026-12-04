@@ -135,7 +135,34 @@ export interface AuditResult {
   requests: { id: string; request: string }[];
   /** Notes whose rule moved to an instruction file. An audit applied by an older kb has no list. */
   promoted?: string[];
+  /** The id of this Apply. The page sends it with an undo, so a page that shows an older Apply cannot take back a newer one. */
+  applyId?: string;
+  /** True while `kb audit undo` can take this Apply back: the page shows its Undo button. */
+  undoable?: boolean;
+  /** Set once the Apply was taken back. */
+  undone?: AuditUndone;
+  /** Set while an undo of this Apply is not finished: what the user must do before the next undo finishes it. */
+  left?: string;
 }
+
+/** What `kb audit undo` did. */
+export interface AuditUndone {
+  at: string;
+  /** The notes of the Apply that are as they were before it now. */
+  notes: string[];
+  /** The notes that changed since the Apply. The undo left them as they are, and says why. `open` is a note that the next undo comes back to. */
+  kept: { id: string; why: string; open?: true }[];
+  /**
+   * The rules that the Apply added to an instruction file: `removed` came out now, `gone` were out already (removed or edited), `kept` are in the file in another place, so kb left them.
+   * `held` stayed, since notes are still marked as moved to them. `unmarked` stayed, since the Apply stopped before it marked them as its own. `error` says why the undo could not change the file.
+   */
+  instructions?: { file: string; removed: number; gone: number; kept: number; held?: { rule: string; notes: string[] }[]; unmarked?: number; waiting?: number; error?: string };
+  /** Set when the undo did not finish: what the user must do before the next undo can. The receipt stays. */
+  left?: string;
+}
+
+/** The answer of an undo. `nothing` is no error: no Apply is left to take back. */
+export type UndoOutcome = { status: "undone"; scope: string; applied: string; undone: AuditUndone } | { status: "nothing"; scope: string; reason: string };
 
 export interface AuditData {
   scope: string;

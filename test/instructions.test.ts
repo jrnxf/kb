@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { hasRule, insertRule } from "../cli/instructions.ts";
+import { hasRule, insertRule, spliceOf, unsplice } from "../cli/instructions.ts";
 
 const FILE = "# Rules\n\n## Style\n\n- One.\n- Two.\n\n## Tools\n\n- Three.\n";
 
@@ -72,5 +72,67 @@ describe("hasRule", () => {
 
   test("a line in a code block is not a rule", () => {
     expect(hasRule("## Ex\n\n```\n- a\n```\n", "- a")).toBe(false);
+  });
+});
+
+describe("unsplice", () => {
+  test("a rule that moved is taken out where it is now, when the file has it once", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const moved = `# Intro\n\n${after}`;
+    expect(unsplice(moved, [splice])).toEqual({ content: `# Intro\n\n${FILE}`, removed: 1, gone: 0, kept: [], needed: [] });
+  });
+
+  test("a rule that moved is left when the file has its text more than once", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const moved = `# Intro\n\n- Never use X.\n\n${after}`;
+    expect(unsplice(moved, [splice])).toEqual({ content: moved, removed: 0, gone: 0, kept: [splice], needed: [] });
+  });
+
+  test("a rule line that was edited in part stays, and counts as gone", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const edited = after.replace("- Never use X.", "- Never use X or Y.");
+    expect(unsplice(edited, [splice])).toEqual({ content: edited, removed: 0, gone: 1, kept: [], needed: [] });
+    // A line that only contains the rule is not the rule.
+    const longer = after.replace("- Never use X.", "- Never use X. Ever.");
+    expect(unsplice(longer, [splice])).toEqual({ content: longer, removed: 0, gone: 1, kept: [], needed: [] });
+  });
+
+  test("the old rule text that the user added as a fenced example is not taken out", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    // The user rewrote the rule, then pasted the old text into an example. Only the example has the old text now.
+    const example = after.replace("- Never use X.", "- Never use Y.").concat("\n```\n- Never use X.\n```\n");
+    expect(unsplice(example, [splice])).toEqual({ content: example, removed: 0, gone: 0, kept: [splice], needed: [] });
+  });
+
+  test("an edited rule keeps the rule that the Apply put right below it", () => {
+    const one = insertRule(FILE, "- One more.", "style").content;
+    const two = insertRule(one, "- Other.", "style").content;
+    const splices = [spliceOf(FILE, one), spliceOf(one, two)];
+    expect(two).toContain("- One more.\n- Other.");
+    const edited = two.replace("- One more.", "- One more, edited.");
+    // The neighbour of the second rule must be the line that the Apply saw, also when an earlier splice put it there.
+    expect(unsplice(edited, splices)).toEqual({ content: edited, removed: 0, gone: 1, kept: [splices[1]!], needed: [] });
+    expect(unsplice(two, splices)).toEqual({ content: FILE, removed: 2, gone: 0, kept: [], needed: [] });
+    // A second undo finds both rules gone, and changes nothing.
+    expect(unsplice(FILE, splices)).toEqual({ content: FILE, removed: 0, gone: 2, kept: [], needed: [] });
+  });
+
+  test("a rule that another place of the file has too is a duplicate, also without the heading the Apply added", () => {
+    const rule = "- Never use X.";
+    const after = insertRule(FILE, rule, "brand new section").content;
+    const splice = { ...spliceOf(FILE, after), rule: [rule] };
+    expect(unsplice(after, [splice]).removed).toBe(1);
+    const copied = `${after}\n## Notes\n\n${rule}\n`;
+    expect(unsplice(copied, [splice])).toEqual({ content: copied, removed: 0, gone: 0, kept: [splice], needed: [] });
+  });
+
+  test("the line endings of the file stay", () => {
+    const crlf = FILE.replace(/\n/g, "\r\n");
+    const after = insertRule(crlf, "- Never use X.", "style").content;
+    expect(unsplice(after, [spliceOf(crlf, after)]).content).toBe(crlf);
   });
 });
