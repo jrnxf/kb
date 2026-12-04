@@ -25,11 +25,11 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { CHECK_FIELDS, RECOVER_ENV, changesContent, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -183,7 +183,8 @@ kb add reads: {"title", "kind", "body", "scope"?, "id"?, "anchors"?, "triggers"?
   recovery of the session sees it. Its confidence is low, it is unconfirmed, and without --as-of it
   is verified at the end of the session. An automatic recovery refuses any other --as-of, and kb
   drops the time and check fields it passes (last_verified, verified_at_commit and the like). Its
-  update must change the content of the note (title, body, kind, anchors or triggers).
+  update must change the content of the note (title, body, kind, anchors, triggers, promoted_to
+  or supersedes).
   Without "id", a note with the same title in the same scope
   is not overwritten: the result is {"status": "exists", "id"}.
   Without "id", kb also compares the words of the new note with the notes of its scope and the
@@ -370,10 +371,6 @@ function addNote(store: Store, args: Args, text: string): Output {
     if (input.scope !== undefined && resolveScopeInput(input.scope, repo.scope) !== existing.scope) {
       throw new KbError(`the note ${existing.id} has the scope "${existing.scope}", and an update keeps it. Remove "scope" from the input to update the note.`);
     }
-    // An update of a run that changes no content would only mark the note unconfirmed again.
-    if (fenced !== undefined && !changesContent(input, existing)) {
-      throw new KbError(`an automatic recovery updates a note only to change its content (title, body, kind, anchors or triggers), and this update of ${existing.id} changes none (kb drops ${CHECK_FIELDS.join(", ")}). Nothing changed.`);
-    }
     // The note was checked after that time. Old text must not go under the newer check, so nothing changes.
     if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) {
       return {
@@ -384,7 +381,9 @@ function addNote(store: Store, args: Args, text: string): Output {
     if (mark) input.confidence = "low";
     // The undo writes the old bytes back, by the receipt that kb saved before the write. A trash
     // would lose the note that was there before. The list of a recovery keeps the operation id.
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }) } : {});
+    // An update of a run that changes no content would only mark the note unconfirmed again.
+    const unchanged = fenced === undefined ? undefined : (id: string) => new KbError(`an automatic recovery updates a note only to change its content (${CONTENT_FIELDS.join(", ")}), and this update of ${id} changes none (kb drops ${CHECK_FIELDS.join(", ")}). Nothing changed.`);
+    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }), unchanged } : {});
     // A recovery says what it did in one line for the whole session, not one per note.
     const undo = auto && !mark && updated.op ? logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${updated.op}`) : [];
     return withLines(added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null), undo);

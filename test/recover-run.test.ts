@@ -566,6 +566,11 @@ describe("the limits of a kb command in a run", () => {
     expect(only.code).toBe(1);
     expect(only.stdout + only.stderr).toContain("this update of older changes none");
     expect(store.find("older")!.last_verified).toBe("2026-01-01T00:00:00Z");
+    // The same text in another form is no change: kb trims the body and drops an empty list.
+    const same = update({ body: "Checked before the session.\n", triggers: [], supersedes: [] });
+    expect(same.code).toBe(1);
+    expect(same.stdout + same.stderr).toContain("this update of older changes none");
+    expect(store.find("older")!.last_verified).toBe("2026-01-01T00:00:00Z");
     expect(update({ body: "The advice of the session.", last_verified: "2026-06-01T00:00:00Z", verified_at_commit: "abc1234" }).code).toBe(0);
     const note = store.find("older")!;
     expect(note).toMatchObject({ body: "The advice of the session.", last_verified: "2026-01-05T10:00:00Z", confidence: "low", unconfirmed: true });
@@ -619,7 +624,7 @@ describe("the limits of a kb command in a run", () => {
 
 describe("the text of an automatic run", () => {
   // Made up here, not written in the source: a scanner of the repo must not take them for real keys.
-  const rand = (n: number, chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+  const rand = (n: number, chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") => `${Array.from({ length: n - 1 }, () => chars[Math.floor(Math.random() * chars.length)]).join("")}7`;
   const said = () => [
     `the key is ${"sk-ant-"}api03-${rand(48)}`,
     `my GitHub token ${"gh"}p_${rand(36)}`,
