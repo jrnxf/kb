@@ -340,6 +340,7 @@ describe("the changed lines come with the mark", () => {
     for (const text of [fired.text, JSON.stringify(shown)]) expect(text).not.toContain("outside-only-text");
   });
 
+  // 36 notes, each written and committed as `kb add` does: more than the default 5 seconds on a slow disk.
   test("a refusal by many stop notes stays under the hook cap, and says how many it left out", () => {
     const { repo, store } = fixture();
     for (let i = 0; i < 36; i++) add(store, repo, { title: `Never run make wipe ${i} ${"t".repeat(200)}`, kind: "gotcha", body: "b".repeat(700), anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
@@ -348,5 +349,5 @@ describe("the changed lines come with the mark", () => {
     expect(fired.stop).toBe(true);
     expect(fired.text.length).toBeLessThanOrEqual(OUTPUT_CHARS);
     expect(fired.text).toMatch(/\n\d+ more notes stop this command too, and did not fit here\. `kb log --session s1` lists them\./);
-  });
+  }, 30_000);
 });
