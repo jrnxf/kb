@@ -56,7 +56,7 @@ An empty list: say there is nothing to recover, and stop.
 Only with `all`:
 
 - Run `kb unsaved --all`. Show the user its first lines: the count of sessions, and the count per project.
-- Report each entry with `recoverable` `false` in one line: "not recoverable: its directory is gone, and its repo has no notes yet". Leave it. Its record goes when Claude Code deletes its transcript. It does not count below.
+- Report each entry with `recoverable` `false` in one line: "not recoverable: its directory is gone, and its repo has no notes yet". `/kb:recover forget <session id>` drops its record. It does not count below.
 - More than 5 sessions are left: ask the user before you start, unless the arguments are `all yes`.
   Ask with the AskUserQuestion tool when you have it: "Recover <n> sessions of <n> projects?", with the options "Start" and "Not now".
   When you cannot ask now, end your turn with the question. Say that `/kb:recover all yes` starts with no question.

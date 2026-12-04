@@ -148,13 +148,13 @@ const recoverFailed: Kind = {
   },
 };
 
-/** Sessions that the recovery by itself skips: their folder and repo are gone, so nothing can save them. */
+/** Sessions worth a recovery that the recovery by itself skips: their folder and repo are gone, so nothing can save them. */
 const unrecoverableKind: Kind = {
   id: "unrecoverable",
   part: "wait",
   find({ store, session, unsaved }) {
     if (store.config().recoverPerDay <= 0) return [];
-    return unrecoverable(store, candidates(store, unsaved(), session)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
+    return unrecoverable(store, candidates(store, unsaved(), session).filter((entry) => entry.logged)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
   },
 };
 

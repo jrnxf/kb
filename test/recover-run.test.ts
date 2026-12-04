@@ -3,7 +3,7 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
 import { readClaim, readLedger } from "../cli/recovery.ts";
-import { allUnsaved, recordUnsaved } from "../cli/session.ts";
+import { allUnsaved, recordUnsaved, recordWorth } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, machineConfig, putNote, tempDir, tempStore } from "./helpers.ts";
@@ -60,9 +60,13 @@ describe("the automatic recovery", () => {
     const store = tempStore();
     const gone = tempDir("kb-gone-");
     lost(store, "s1", gone, "2026-01-05T10:00:00Z", "github.com/example/deleted");
+    lost(store, "unmeasured", gone, "2026-01-05T11:00:00Z", "github.com/example/deleted");
+    recordWorth(store, "s1");
     rmSync(gone, { recursive: true, force: true });
     expect(wanted(store, "now")).toBe(false);
-    expect(kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items).toContainEqual({ kind: "unrecoverable", part: "wait", what: "kb cannot save session s1: its folder and repo are gone.", command: "/kb:recover forget s1" });
+    // Only a session that a measure found worth a recovery waits. An unmeasured one ages out after 7 days.
+    const items = kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items.filter((item: { kind: string }) => item.kind === "unrecoverable");
+    expect(items).toEqual([{ kind: "unrecoverable", part: "wait", what: "kb cannot save session s1: its folder and repo are gone.", command: "/kb:recover forget s1" }]);
   });
 
   test("recovers 2 sessions per start, this checkout first and then the newest, up to the daily limit", async () => {
