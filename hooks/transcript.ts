@@ -7,8 +7,9 @@
 // `kb-transcript <session id>` (hooks/kb-transcript.ts) writes the result for /kb:recover.
 
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { maskKeys, maskSecrets, maskToolText } from "../cli/secrets.ts";
+import { commandAt, simpleCommands } from "../cli/trigger.ts";
 import { claudeConfigDir } from "./auto-memory.ts";
 
 /** How much a session holds. A later session start measures it once, and the mark keeps it. */
@@ -473,12 +474,38 @@ export function promptAfter(path: string, since: string): { offset?: number } | 
   return typed ? { offset: first } : null;
 }
 
-/** A tool call that is part of a save, or a kb command: no new work to save. */
-const SAVE_WORK = /^\s*(kb|kb-transcript)(\s|$)/;
-const ownCall = (block: Block): boolean => {
-  const input = block.input as { skill?: unknown; command?: unknown } | undefined;
+/** The kb programs. */
+const KB_NAMES = new Set(["kb", "kb-transcript"]);
+const baseName = (word: string) => word.slice(word.lastIndexOf("/") + 1);
+/** The command word of a simple command, without its folder. */
+const nameOf = (words: string[]): string | undefined => {
+  const at = commandAt(words);
+  return at === -1 ? undefined : baseName(words[at]!);
+};
+/** The simple commands of a shell line that runs only kb, read with quotes. Null when any part runs another program. */
+const kbCommands = (command: string): string[][] | null => {
+  const commands = simpleCommands(command).filter((words) => words.length > 0);
+  return commands.length > 0 && commands.every((words) => KB_NAMES.has(nameOf(words) ?? "")) ? commands : null;
+};
+/** The files that a kb command line reads with --file, such as the draft of `kb add --file`. */
+const fileArgs = (commands: string[][]): string[] =>
+  commands.flatMap((words) =>
+    words.flatMap((word, i) => {
+      const value = word === "--file" ? words[i + 1] : word.startsWith("--file=") ? word.slice("--file=".length) : undefined;
+      return value && value !== "-" ? [value, resolve(value)] : [];
+    }),
+  );
+
+/**
+ * A tool call that is part of a save, or a kb command: no new work to save. `later` holds the files
+ * that a kb command after this call reads with --file. A Write of one of them is the draft of the
+ * save. An Edit is always work, and so is a Write of a file that no later kb command reads.
+ */
+const ownCall = (block: Block, later: Set<string>): boolean => {
+  const input = block.input as { skill?: unknown; command?: unknown; file_path?: unknown } | undefined;
   if (block.name === "Skill") return typeof input?.skill === "string" && /(^|:)save$/.test(input.skill);
-  if (block.name === "Bash") return typeof input?.command === "string" && SAVE_WORK.test(input.command);
+  if (block.name === "Bash") return typeof input?.command === "string" && kbCommands(input.command) !== null;
+  if (block.name === "Write") return typeof input?.file_path === "string" && later.has(input.file_path);
   return false;
 };
 
@@ -487,9 +514,10 @@ const ownCall = (block: Block): boolean => {
  * agent made a tool call that is not a kb command and not the save skill. False when it did none,
  * so a second save has nothing to save. Null for a transcript with no times, or one that cannot be
  * read. It reads only the last TAIL_BYTES. When even the first line there is after the save, the
- * session went on far past it: true.
+ * session went on far past it: true. `files` are the files that the kb command which asks reads,
+ * such as the draft of `kb add --file`: a write of one of them is a step of the save.
  */
-export function workAfter(path: string, since: string): boolean | null {
+export function workAfter(path: string, since: string, files: string[] = []): boolean | null {
   const at = Date.parse(since);
   if (Number.isNaN(at)) return null;
   let bytes: Buffer;
@@ -507,7 +535,9 @@ export function workAfter(path: string, since: string): boolean | null {
   }
   let timed = false;
   let before = false;
-  let work = false;
+  let typed = false;
+  /** The tool calls after the save. */
+  let calls: Block[] = [];
   const none = new Set<string>();
   while (pos < bytes.length) {
     const nl = bytes.indexOf(10, pos);
@@ -526,20 +556,31 @@ export function workAfter(path: string, since: string): boolean | null {
     timed = true;
     if (time <= at) {
       before = true;
-      work = false;
+      typed = false;
+      calls = [];
       continue;
     }
     if (line.isMeta || line.isSidechain || line.isCompactSummary) continue;
     if (line.type === "assistant") {
       const content = line.message?.content;
-      if (Array.isArray(content) && content.some((block) => block?.type === "tool_use" && !ownCall(block))) work = true;
+      if (Array.isArray(content)) calls.push(...content.filter((block): block is Block => block?.type === "tool_use"));
     } else if (line.type === "user") {
-      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) work = true;
+      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) typed = true;
     }
   }
   if (!timed) return null;
   if (!before && start > 0) return true;
-  return work;
+  if (typed) return true;
+  // A draft comes before the kb command that reads it, so the calls are read from the last one back.
+  // The kb command that asks is not in the transcript yet, so it names its own file in `files`.
+  const later = new Set(files);
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const block = calls[i]!;
+    if (!ownCall(block, later)) return true;
+    const command = (block.input as { command?: unknown } | undefined)?.command;
+    if (block.name === "Bash" && typeof command === "string") for (const file of fileArgs(kbCommands(command) ?? [])) later.add(file);
+  }
+  return false;
 }
 
 /**

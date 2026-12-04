@@ -18,7 +18,7 @@ Requirements: Claude Code 2.1.275 or later, Bun 1.x and git, on macOS or Linux. 
 ## Commands
 
 - `/kb:save` saves what the session learned. The agent also runs it by itself when a task lands, and says it in one line. `/kb:clear` saves, then clears the session only if the save worked.
-- A note that the agent saved by itself (`kb add --auto`) is marked `unconfirmed`. It loads only at its trigger or file, and in a search, until `kb verdict helped` or `kb verify` from another session confirms it. The session that wrote it cannot. `kb status` lists each such write with the command that takes it back: `kb revert <id> <op>` for an update writes back the exact bytes from before, and only while the file holds what kb wrote.
+- A note that the agent saved by itself (`kb add --auto`) is marked `unconfirmed`. It loads only at its trigger or file, and in a search, until `kb verdict helped` or `kb verify` from another session confirms it. The session that wrote it cannot. `kb status` lists each such write with the command that takes it back: `kb revert <id> <op>` for an update writes back the exact bytes from before, and only while the file holds the bytes kb wrote.
 - A session that ended with no save is recovered by the next session start, in a detached Sonnet run: up to 2 per start and 15 per day (`recoverPerDay`). Its notes are unconfirmed, and `kb trash --recovered-from <session>` takes back one recovery. `/kb:recover` handles the rest by hand.
 - `/kb:audit` reviews stale notes. You keep, rewrite, merge, promote or trash each one.
 - `kb status` lists what kb did by itself and what waits for you, each with its command. A session start gives one line of it: what kb did at every new session, and what waits for you once per day.

@@ -2,10 +2,12 @@
 // these notes, so each write is listed with one command that takes it back, and the note stays out
 // of the session-start index until a session confirms it.
 import { describe, expect, test } from "bun:test";
-import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { beforeCommand } from "../cli/fire.ts";
+import { removeIfEmpty } from "../cli/versions.ts";
+import { workAfter } from "../hooks/transcript.ts";
 import { kb, logged, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
 
 const add = (store: ReturnType<typeof tempStore>, note: object, flags: string[] = ["--auto"]) => kb(store, ["add", "--json", ...flags], { stdin: JSON.stringify(note) });
@@ -78,6 +80,36 @@ describe("the undo of a write that kb made by itself", () => {
     expect(add(store, { id: "zorp", body: "The text of the agent." }).code).not.toBe(0);
     expect(readFileSync(store.find("zorp")!.path, "utf8")).toBe(before);
     expect(dids(store)).toEqual([]);
+  });
+
+  // Review of PR #89: the compare decoded the bytes as UTF-8, so a byte that is not UTF-8 read as
+  // the same U+FFFD that kb wrote, and the revert wrote over the edit.
+  test("a revert compares bytes, so an edit that decodes to the same text is not overwritten", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", body: "The old text." });
+    expect(add(store, { id: "zorp", body: "A sign \uFFFD here." }).code).toBe(0);
+    const path = store.find("zorp")!.path;
+    const written = readFileSync(path);
+    const at = written.indexOf(Buffer.from("\uFFFD"));
+    const edited = Buffer.concat([written.subarray(0, at), Buffer.from([0xe9]), written.subarray(at + 3)]);
+    writeFileSync(path, edited);
+    expect(run(store, onlyDid(store).command).code).not.toBe(0);
+    expect(readFileSync(path).equals(edited)).toBe(true);
+  });
+
+  // Review of PR #89: a prune saw the folder of a note empty, then removed it with all it held,
+  // so a receipt saved in between was lost. Only an empty folder may go.
+  test("the prune of the receipts never removes a folder that holds a receipt", () => {
+    const store = tempStore();
+    const dir = store.statePath(join("versions", "zorp"));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "0123456789abcdef.json"), "{}");
+    removeIfEmpty(dir);
+    expect(existsSync(join(dir, "0123456789abcdef.json"))).toBe(true);
+    rmSync(join(dir, "0123456789abcdef.json"));
+    removeIfEmpty(dir);
+    removeIfEmpty(dir);
+    expect(existsSync(dir)).toBe(false);
   });
 
   test("a revert is refused when the note changed after kb wrote it, so the newer text is not lost", () => {
@@ -174,5 +206,27 @@ describe("an unconfirmed note", () => {
     expect(store.find("zorp")!.unconfirmed).toBe(true);
     kb(store, ["verdict", "helped", "zorp"], { env: { KB_SESSION: "reader" } });
     expect(store.find("zorp")!.unconfirmed).toBeUndefined();
+  });
+});
+
+// The check that stops a second save with nothing new must not hide real work, and must not count the save's own steps.
+describe("the work after a save", () => {
+  const SAVED = "2026-01-01T00:00:00Z";
+  const after = (calls: { name: string; input: object }[]) => {
+    const dir = tempRepo();
+    const path = join(dir, "t.jsonl");
+    const lines = [{ type: "user", timestamp: SAVED, message: { content: "save it" } }, ...calls.map((block, i) => ({ type: "assistant", timestamp: `2026-01-01T00:0${i + 1}:00Z`, message: { content: [{ type: "tool_use", ...block }] } }))];
+    writeFileSync(path, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+    return workAfter(path, SAVED, ["/tmp/scratch/draft.json"]);
+  };
+  const bash = (command: string) => ({ name: "Bash", input: { command } });
+  test("an edit is work, even when a kb command names its file", () => {
+    expect(after([{ name: "Edit", input: { file_path: "/home/user/app/src/billing.ts" } }, bash('kb search --check "/home/user/app/src/billing.ts"')])).toBe(true);
+    expect(after([bash("kb search fixture && make test")])).toBe(true);
+    expect(after([bash("kb add --file /home/user/app/note.json"), { name: "Write", input: { file_path: "/home/user/app/note.json" } }])).toBe(true);
+  });
+  test("a kb search with a quoted pipe and the drafts of the save are no work", () => {
+    expect(after([bash('kb search --check "orders | refunds"')])).toBe(false);
+    expect(after([{ name: "Write", input: { file_path: "/tmp/scratch/one.json" } }, bash("kb add --json --file /tmp/scratch/one.json"), { name: "Write", input: { file_path: "/tmp/scratch/draft.json" } }])).toBe(false);
   });
 });

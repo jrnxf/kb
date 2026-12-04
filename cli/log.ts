@@ -165,9 +165,10 @@ export function setActor(who: () => Who): void {
 /**
  * Append events to the log, each with the time `t`. It never throws, and it does one small append:
  * a hook and a read command must not fail or wait for the log. Sessions that append at the same
- * time each add whole lines. Returns false when nothing was written.
+ * time each add whole lines. Returns false when nothing was written. `failed` gets the error of
+ * an append that failed, for a caller that must tell the user.
  */
-export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date = new Date()): boolean {
+export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date = new Date(), failed?: (error: unknown) => void): boolean {
   try {
     const list = Array.isArray(events) ? events : [events];
     // A log must not create a store: only a command that writes a note does.
@@ -186,13 +187,14 @@ export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date 
     try {
       appendFileSync(path, text, { mode: FILE_MODE });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       store.ensure(); // keeps .state/ out of git in a store made by an older version
       mkdirSync(logDir(store), { recursive: true, mode: DIR_MODE });
       appendFileSync(path, text, { mode: FILE_MODE });
     }
     return true;
-  } catch {
+  } catch (error) {
+    failed?.(error);
     return false;
   }
 }
