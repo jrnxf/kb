@@ -30,11 +30,11 @@ function bodyBlock(note: Note): string {
   return `### ${note.id} [${note.kind}] ${note.title}\n${meta.join(" | ")}\n${note.body}\n`;
 }
 
-/** The last line of the old text: how many notes have no body, and how many global notes stay out. */
-function oldPointer(dropped: number, capped: number): string {
+/** The last line of the old text: how many notes have no body, how many global notes stay out, and the `unconfirmed` part of the new pointer. */
+function oldPointer(dropped: number, capped: number, unconfirmed: string): string {
   const fit = dropped > 0 ? `${dropped} ${dropped === 1 ? "note is" : "notes are"} in the index only, because the bodies did not fit. ` : "";
   const out = capped > 0 ? `${capped} global ${capped === 1 ? "note" : "notes"} of lower rank ${capped === 1 ? "is" : "are"} left out here. ` : "";
-  return `${fit}${out}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
+  return `${fit}${out}${unconfirmed}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
 }
 
 /** The parts of the text that both policies print the same way. The caller builds them. */
@@ -64,7 +64,7 @@ export interface OldStart<T> {
  * cut in half and a low-ranked short note never jumps ahead of a higher one. A note with a body
  * has no index line.
  */
-export function oldStart<T extends Note>(ranked: T[], inRepo: boolean, parts: StartParts<T>, charBudget: number): OldStart<T> {
+export function oldStart<T extends Note>(ranked: T[], inRepo: boolean, parts: StartParts<T>, charBudget: number, unconfirmed: string): OldStart<T> {
   const globals = ranked.filter((n) => n.scope === "global");
   const capped = new Set(inRepo ? globals.slice(OLD_GLOBAL_NOTES) : []);
   const notes = ranked.filter((n) => !capped.has(n));
@@ -83,7 +83,7 @@ export function oldStart<T extends Note>(ranked: T[], inRepo: boolean, parts: St
       lines.push("");
     }
     if (sizes) Object.assign(sizes, { index: size(lines, indexFrom, bodiesFrom), bodies: bodies.length > 0 ? size(lines, bodiesFrom, lines.length) : 0 });
-    if (notes.length > 0) lines.push(oldPointer(listed.length, capped.size));
+    if (notes.length > 0 || unconfirmed) lines.push(oldPointer(listed.length, capped.size, unconfirmed));
     return `${lines.join("\n")}\n`;
   };
 

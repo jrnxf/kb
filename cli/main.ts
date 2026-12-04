@@ -19,11 +19,13 @@ import { rejectSecrets } from "./secrets.ts";
 import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
-import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
+import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
+import { transcriptOf, workAfter } from "../hooks/transcript.ts";
 import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
+import { revertReceipt } from "./versions.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -38,12 +40,18 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          form, the index, a pointer. No note loads its body there.
                                          1 start in 10 keeps the older form, with whole bodies, so an
                                          audit can compare. --session <id> prints what that session got
-  kb add --file <path> [--repo .] [--as-of <ISO time>] [--recovered-from <session-id>]
+  kb add --file <path> [--repo .] [--as-of <ISO time>] [--recovered-from <session-id>] [--auto]
                                          create or update a note from the JSON in a file. Without
                                          --file, the JSON comes from stdin.
                                          --as-of is for a fact learned at an earlier time: the
                                          note is verified then.
                                          --recovered-from records the note in that unsaved session
+                                         --auto: kb writes it by itself, and no person read it. The
+                                         note is unconfirmed: it is in no index, and loads only at its
+                                         trigger or file, and in a search, until a helped verdict or
+                                         kb verify from another session. kb status lists the write
+                                         with its undo. Refused when this session saved and did
+                                         nothing since
   kb show <id> [--check]                 print one note. A part of the id is enough when one note has
                                          it. --check when the read is a check, not a need for the note:
                                          an audit, or a look before an update
@@ -59,7 +67,11 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          session, never for a note from the session start
   kb trash <id>... | kb restore <id>...  trash retires a note: restore brings it back. A note in the
                                          trash for more than trashDays (30) is deleted for good. A part
-                                         of the id is enough when one note has it
+                                         of the id is enough when one note has it. kb trash --auto: kb
+                                         does it by itself, and kb status lists it with its undo
+  kb revert <id> <op>                    write back the exact bytes a note had before kb add --auto
+                                         changed it. kb status prints the command. Refused when the
+                                         note changed after that. A second run does nothing
   kb delete <id>...                      remove notes for good, active or in the trash. When the user
                                          wants a note gone now. In a git store, the history keeps the file.
                                          Whole ids only
@@ -86,7 +98,8 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
                                          --ended <time>, the end it read: a session that ran again
-                                         since then is not marked
+                                         since then is not marked. --check fails when the session
+                                         saved and did nothing since: no prompt, no tool call but kb
   kb log [--session id] [--since days]   what the log of this machine says of each note: how often a
                                          session got it, opened it and judged it. With --session, the
                                          events of one session in time order. The log keeps 12 months
@@ -180,7 +193,8 @@ function uniqueId(base: string, taken: Set<string>): string {
 // ---- commands: each returns a JSON value and the human text ----
 
 /** `code` is the exit code, 0 when it is left out. */
-type Output = { json: unknown; text: string; code?: number };
+/** `keep`: lines that print even with --quiet, on stderr, such as the undo of a write by itself. */
+type Output = { json: unknown; text: string; code?: number; keep?: string[] };
 
 /** Body lines printed under one note in `kb search`. */
 const MAX_HIT_LINES = 3;
@@ -295,6 +309,11 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   const recovered = (id: string) => {
     if (typeof from === "string") recordRecovered(store, from, id);
   };
+  // --auto: kb writes this note by itself, and no person read it first (Note.unconfirmed).
+  const auto = args.flags.has("auto");
+  if (auto) requireNewWork(store, args);
+  // The session that writes it, which cannot confirm the note later.
+  const writer = auto ? sessionOf(args.flags.get("session")) : undefined;
   const active = store.notes();
   const trashed = store.notes({ trashed: true });
 
@@ -313,9 +332,11 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
         text: `newer ${existing.id}: the note was checked at ${existing.last_verified}, after the time of --as-of. Nothing changed.`,
       };
     }
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, typeof from === "string" ? from : undefined);
+    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, typeof from === "string" ? from : undefined, auto ? { auto: { by: writer } } : {});
     recovered(updated.id);
-    return added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null);
+    // The undo writes the old bytes back, by the receipt that kb saved before the write. A trash would lose the note that was there before.
+    const undo = updated.op ? logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${updated.op}`) : [];
+    return withLines(added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null), undo);
   }
 
   const scope = resolveScopeInput(input.scope, repo.scope);
@@ -360,6 +381,13 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   // Only kb writes the hashes: of the files as the writer saw them, or as they were at the time of --as-of.
   raw.anchor_hashes = scope !== "global" && repo.scope === scope && repo.root ? checkedHashes(raw.anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
   if (input.triggers !== undefined) raw.triggers = requireTriggers(input.triggers);
+  // Only kb sets the mark of a note that no person read.
+  delete raw.unconfirmed;
+  delete raw.unconfirmed_by;
+  if (auto) {
+    raw.unconfirmed = true;
+    raw.unconfirmed_by = writer;
+  }
   const note: Note = validateNote(raw);
 
   // A known fact in other words has another title, so it passes the check above. The writer
@@ -384,8 +412,58 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   afterWrite(store, `kb: add ${note.id}`);
   logWrites(store, "add", [note.id], shown, typeof from === "string" ? from : undefined);
   recovered(note.id);
+  // The note is new, so the trash takes it back and loses nothing.
+  const undo = auto ? logDid(store, `Saved the new note "${note.title}" by itself.`, `kb trash ${note.id}`) : [];
   const where = noRepo ? [`${noRepoWhy(looked)}, so the note is global: it loads in every repo. That is right for a fact of every repo. For a fact of one repo, trash this note and run kb add inside the repo, or pass --repo <its directory>. Pass "scope": "global" to save a global note with no warning.`] : [];
-  return added("created", { id: note.id, path }, note, repo.scope !== null, neighbors, where);
+  return withLines(added("created", { id: note.id, path }, note, repo.scope !== null, neighbors, where), undo);
+}
+
+/** The output with more lines after its first line, such as the undo of a write by itself. */
+function withLines(output: Output, lines: string[]): Output {
+  if (lines.length === 0 || typeof output.text !== "string") return output;
+  const [first, ...rest] = output.text.split("\n");
+  const json = output.json as { warnings?: string[] };
+  const undo = lines.find((line) => line.startsWith("undo: "))?.slice("undo: ".length);
+  const warnings = [...(json.warnings ?? []), ...lines.filter((line) => line.startsWith("warning: ")).map((line) => line.slice("warning: ".length))];
+  return { ...output, json: { ...json, ...(undo ? { undo } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [first, ...lines, ...rest].join("\n"), keep: [...(output.keep ?? []), ...lines] };
+}
+
+/**
+ * The time of the last save of `session` when the session did nothing since: no prompt of the
+ * user, and no tool call but kb commands and the save skill. Null when there is new work, no save
+ * yet, or no transcript to read. A save by itself then has nothing to save.
+ */
+function savedWithNothingNew(store: Store, session: string | undefined, files: string[] = []): string | null {
+  if (!session || !store.exists()) return null;
+  const at = savedAt(store, session);
+  if (!at) return null;
+  const transcript = transcriptOf(session);
+  return transcript && workAfter(transcript, at, files) === false ? at : null;
+}
+
+const nothingNew = (at: string) => `nothing new since this session saved at ${at}: no prompt and no tool call but kb. A save by itself stops here and writes nothing. Say "kb: nothing new to save".`;
+
+/** A save by itself writes nothing when the session did nothing since its last save. */
+function requireNewWork(store: Store, args: Args): void {
+  const file = args.flags.get("file");
+  // The draft that this command reads was written by the save, so its write is no new work.
+  const files = typeof file === "string" && file !== "" && file !== "-" ? [file, resolve(file)] : [];
+  const at = savedWithNothingNew(store, sessionOf(args.flags.get("session")), files);
+  if (at !== null) throw new KbError(nothingNew(at));
+}
+
+/**
+ * One `did` line: kb changed a note by itself, and `command` takes it back. `kb status` and the
+ * digest line of the next session start list it. Returns the lines for the output: the undo
+ * always, and a warning when the log failed, as then no list holds the undo.
+ */
+function logDid(store: Store, what: string, command: string): string[] {
+  let why: string | undefined;
+  const ok = logEvent(store, { ev: "did", kind: "auto", what, command }, undefined, (error) => {
+    why = error instanceof Error ? error.message : String(error);
+  });
+  const undo = `undo: ${command}`;
+  return ok ? [undo] : [undo, `warning: kb could not add this change to the log${why ? ` (${why})` : ""}, so kb status and the next session start do not list it. Keep the undo above.`];
 }
 
 /** The result of a note that `kb add` saved, with what the writer should look at again. */
@@ -541,10 +619,45 @@ function cmdVerdict(store: Store, verdict: string | undefined, ids: string[], se
   }
   // The log is all a verdict writes, so here a log that fails is an error.
   if (!logEvent(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+  // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
+  // The session that wrote the note cannot confirm it: it reads its own write back.
+  const kept = verdict === "helped" ? confirmNotes(store, notes, session) : [];
   // A verdict changes what `kb stale` says, so the count that a session start reads is old now.
   clearStaleCache(store);
-  const text = `${verdict}: ${notes.join(", ")}${unknown.length > 0 ? `\nunknown ${unknown.join(", ")}` : ""}`;
-  return { json: { verdict, notes, unknown }, text };
+  const own = kept.length > 0 ? `\nstill unconfirmed: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"}, so only another session or a person can confirm ${kept.length === 1 ? "it" : "them"}.` : "";
+  const text = `${verdict}: ${notes.join(", ")}${unknown.length > 0 ? `\nunknown ${unknown.join(", ")}` : ""}${own}`;
+  return { json: { verdict, notes, unknown, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text };
+}
+
+/**
+ * End the mark of the active notes among `ids` that kb wrote by itself. Nothing else of a note
+ * changes. A note that `session` wrote keeps the mark. Returns the ids of those notes.
+ */
+function confirmNotes(store: Store, ids: string[], session: string | undefined): string[] {
+  const marked = store.notes().filter((n) => ids.includes(n.id) && n.unconfirmed);
+  const own = marked.filter((n) => ownWrite(n, session));
+  const confirmed = marked.filter((n) => !own.includes(n));
+  if (confirmed.length > 0) {
+    for (const { path: _path, trashed: _trashed, unconfirmed: _mark, unconfirmed_by: _by, ...note } of confirmed) store.writeNote(note);
+    afterWrite(store, `kb: confirm ${confirmed.map((n) => n.id).join(" ")}`);
+  }
+  return own.map((n) => n.id);
+}
+
+/** The session wrote this unconfirmed note itself, so it cannot confirm it. */
+const ownWrite = (note: Note, session: string | undefined) => note.unconfirmed === true && note.unconfirmed_by !== undefined && note.unconfirmed_by === session;
+
+/** `kb revert <id> <op>`: write back the exact bytes a note had before kb changed it by itself. */
+function cmdRevert(store: Store, args: Args): Output {
+  const [id, op] = args.positional;
+  if (!id || !op || args.positional.length > 2) throw new KbError("usage: kb revert <id> <op>, as `kb status` prints it");
+  // The lock holds from the read of the file to the write, so no other kb write comes between.
+  const result = store.withGitLock(() => revertReceipt(store, id, op));
+  if (result === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${id}. Try again.`);
+  if (result.done) return { json: { reverted: id, op, path: result.path, done: true }, text: `${id} has its text from before ${op} already. Nothing to do.` };
+  afterWrite(store, `kb: revert ${id} to the text before ${op}`);
+  logWrites(store, "update", [id]);
+  return { json: { reverted: id, op, path: result.path }, text: `reverted ${id} to its text before ${op}` };
 }
 
 /** The --scope of a project command: the exact repo id, with no note ids next to it. */
@@ -558,19 +671,27 @@ function projectScope(args: Args, verb: string): string | undefined {
 function cmdMove(store: Store, args: Args, toTrash: boolean): Output {
   const verb = toTrash ? "trash" : "restore";
   const scope = projectScope(args, verb);
+  // A trash by itself lists one undo per note. A whole project is no breakpoint chore: a person moves it.
+  if (scope !== undefined && args.flags.has("auto")) throw new KbError("kb trash --auto takes note ids, not --scope: kb lists one undo for each note it moves by itself. Nothing was moved.");
   if (scope !== undefined) {
     const moved = toTrash ? trashProject(store, scope) : restoreProject(store, scope);
     const count = `${moved.length} ${moved.length === 1 ? "note" : "notes"}`;
     return { json: { scope, [toTrash ? "trashed" : "restored"]: moved }, text: toTrash ? `moved ${count} of ${scope} to the trash: ${moved.join(", ")}` : `restored ${count} of ${scope}: ${moved.join(", ")}` };
   }
   if (args.positional.length === 0) throw new KbError(`usage: kb ${verb} <id>...`);
+  if (toTrash && args.flags.has("auto")) requireNewWork(store, args);
   // A part of an id is enough, as in kb show, when only one note it can move has it.
   const given = args.positional.map((word) => ({ word, id: requireIdOrPart(store, word, !toTrash).id }));
+  const titles = new Map(given.map((g) => [g.id, store.find(g.id)?.title ?? g.id]));
   const moved = moveNotes(store, given.map((g) => g.id), toTrash);
+  // A trash that kb did by itself, such as open work that a session finished. The restore takes it back.
+  const undo = toTrash && args.flags.has("auto") ? moved.flatMap((id) => logDid(store, `Moved the note "${titles.get(id)}" to the trash by itself.`, `kb restore ${id}`)) : [];
   // A part of an id moved a note: name the note, so a word that matched more than meant is seen.
   const matched = given.filter((g) => g.word !== g.id);
   const names = given.map((g) => (g.word === g.id ? g.id : `${g.id} (matched ${g.word})`));
-  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}) }, text: `${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}` };
+  const undos = undo.filter((line) => line.startsWith("undo: ")).map((line) => line.slice("undo: ".length));
+  const warnings = undo.filter((line) => line.startsWith("warning: ")).map((line) => line.slice("warning: ".length));
+  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}), ...(undos.length > 0 ? { undo: undos } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [`${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}`, ...undo].join("\n"), keep: undo };
 }
 
 function cmdEmptyTrash(store: Store, args: Args): Output {
@@ -629,17 +750,32 @@ function cmdVerify(store: Store, args: Args): Output {
   // Two words can name one note.
   const notes = resolved.filter((note, i) => resolved.findIndex((n) => n.id === note.id) === i);
   const now = nowIso();
+  const session = sessionOf(args.flags.get("session"));
+  const kept: string[] = [];
+  const ids: string[] = [];
   for (const { path: _path, trashed: _trashed, ...note } of notes) {
+    // The session that wrote a note by itself cannot check its own write. A check would also change
+    // the bytes, and then the undo of the write refuses. So kb writes nothing to that note.
+    if (ownWrite(note, session)) {
+      kept.push(note.id);
+      continue;
+    }
     note.last_verified = now;
     if (note.scope !== "global" && repo.head) note.verified_at_commit = repo.head;
     // The check saw the files as they are now, so the note takes their hashes. This ends the mark of a changed file.
     if (note.scope !== "global" && repo.root) note.anchor_hashes = checkedHashes(note.anchors, repo.root);
+    // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
+    delete note.unconfirmed;
+    delete note.unconfirmed_by;
     store.writeNote(note);
+    ids.push(note.id);
   }
-  const ids = notes.map((n) => n.id);
-  afterWrite(store, `kb: verify ${ids.join(" ")}`);
-  logWrites(store, "verify", ids);
-  return { json: { verified: ids, commit: repo.head }, text: `verified ${ids.join(", ")}` };
+  if (ids.length > 0) {
+    afterWrite(store, `kb: verify ${ids.join(" ")}`);
+    logWrites(store, "verify", ids);
+  }
+  const lines = [...(ids.length > 0 ? [`verified ${ids.join(", ")}`] : []), ...(kept.length > 0 ? [`not verified: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"} by itself, so only another session or a person can check ${kept.length === 1 ? "it" : "them"}. Nothing was written to ${kept.length === 1 ? "it" : "them"}.`] : [])];
+  return { json: { verified: ids, commit: repo.head, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text: lines.join("\n") };
 }
 
 function cmdBudget(store: Store, args: Args): Output {
@@ -674,7 +810,13 @@ function cmdBudget(store: Store, args: Args): Output {
 
 function cmdSaved(store: Store, args: Args): Output {
   const session = args.positional[0];
-  if (!session) throw new KbError("usage: kb saved <session-id> [--ended <time>]");
+  if (!session) throw new KbError("usage: kb saved <session-id> [--ended <time> | --check]");
+  // The first step of a save by itself: stop at once when nothing happened since the last save.
+  if (args.flags.has("check")) {
+    const at = savedWithNothingNew(store, session);
+    if (at !== null) throw new KbError(nothingNew(at));
+    return { json: { session, new_work: true }, text: `${session} has new work since its last save, or no save yet` };
+  }
   // A session that ended with no checkpoint, and that another session now saves, is recovered. A
   // session that was resumed and saves itself is saved, as any session is.
   const mark = store.exists() ? unsavedSession(store, session) : null;
@@ -1019,6 +1161,7 @@ const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Outp
   "empty-trash": cmdEmptyTrash,
   stale: cmdStale,
   verify: cmdVerify,
+  revert: cmdRevert,
   budget: cmdBudget,
   instructions: cmdInstructions,
   saved: cmdSaved,
@@ -1082,6 +1225,8 @@ async function main(): Promise<number> {
     const out = await HANDLERS[command]!(store, args, json);
     if (json) console.log(JSON.stringify(out.json, null, 2));
     else if (out.text && !args.flags.has("quiet")) console.log(out.text);
+    // --quiet hides the report, but never the only undo of a write by itself.
+    else if (args.flags.has("quiet") && out.keep && out.keep.length > 0) console.error(out.keep.join("\n"));
     return out.code ?? 0;
   } catch (error) {
     const message = error instanceof KbError ? error.message : `kb failed: ${(error as Error)?.message ?? error}`;
