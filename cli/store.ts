@@ -1,6 +1,6 @@
 // The store on disk: paths, config, notes, generated files and git.
 
-import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -172,35 +172,25 @@ export function writeAtomic(path: string, content: string | Uint8Array, mode: nu
   renameSync(temp, path);
 }
 
+/** What `writeNew` did: wrote the file, found a file at the path, or found a file system with no hard links. */
+export type NewFile = "written" | "taken" | "no-links";
+
 /**
- * Write a file that does not exist yet, whole, and never over another file. Returns false, and
- * writes nothing, when a file is at the path. A link makes the full file appear in one step. On a
- * file system with no links, an exclusive open takes the path, and the bytes go through that same
- * handle, so they never land on a file that another writer put there. A crash in between leaves an
- * empty file or the first bytes at the path. A file that replaces it after the open keeps its bytes:
- * the caller reads the path again before it counts the write as done.
+ * Write a file that does not exist yet, whole, and never over another file. A link makes the full
+ * file appear in one step, or nothing appears. With no hard links, it writes nothing: no other way
+ * puts a whole file at a path in one step without the risk to replace a file that is there.
  */
-export function writeNew(path: string, content: string | Uint8Array, mode: number = FILE_MODE): boolean {
+export function writeNew(path: string, content: string | Uint8Array, mode: number = FILE_MODE): NewFile {
   mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
     writeFileSync(temp, content, { mode });
-    try {
-      linkSync(temp, path);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-      const fd = openSync(path, "wx", mode);
-      try {
-        writeFileSync(fd, content);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    }
-    return true;
+    linkSync(temp, path);
+    return "written";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return "taken";
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") return "no-links";
     throw error;
   } finally {
     rmSync(temp, { force: true });

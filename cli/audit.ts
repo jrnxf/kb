@@ -77,11 +77,6 @@ export interface AppliedNote {
   id: string;
   before: NoteFile;
   after: NoteFile;
-  /**
-   * The path that an undo started to restore the note to, saved before its first byte. Only with this
-   * mark does an empty file or the first bytes of the note at that path count as a restore that stopped.
-   */
-  restoring?: string;
 }
 
 /**

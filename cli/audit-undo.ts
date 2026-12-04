@@ -16,7 +16,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type NoteFile, bytesOf, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
-import { type Store, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -34,14 +34,11 @@ interface Place {
   trashed: boolean;
 }
 
-/**
- * A file of a note, read once, and what it is: as before the Apply (B), as after it (A), a restore
- * that stopped half way (P: at the path before, empty or the first bytes of the note), or other (O).
- */
+/** A file of a note, read once, and what it is: as before the Apply (B), as after it (A), or other (O). */
 interface Seen {
   file: Place;
   bytes: Buffer;
-  is: "B" | "A" | "P" | "O";
+  is: "B" | "A" | "O";
 }
 
 /** What the undo did to one note. `open` is a state the undo cannot settle: the receipt stays for the next undo. */
@@ -78,33 +75,24 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     wrote = true;
   };
   const create = (path: string, bytes: Buffer) => {
-    if (!writeNew(path, bytes)) return false;
-    store.track(path);
-    wrote = true;
-    return true;
-  };
-
-  // Before a restore writes a byte, the receipt says so. A retry then knows that a short file at that path is its own.
-  // Once the note's bytes are at the path, the mark goes, so a later cut of that file stays the user's edit.
-  const claim = (id: string, path: string | undefined) => {
-    const mark = ({ restoring: _, ...rest }: AppliedNote): AppliedNote => (path === undefined ? rest : { ...rest, restoring: path });
-    audit.applied = { ...audit.applied!, notes: audit.applied!.notes.map((note) => (note.id === id ? mark(note) : note)) };
-    writeAll(store, all);
+    const made = writeNew(path, bytes);
+    if (made === "written") {
+      store.track(path);
+      wrote = true;
+    }
+    return made;
   };
 
   const open: AppliedNote[] = [];
   for (const note of applied.notes) {
-    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create, claim });
-    if (!("open" in outcome) && audit.applied!.notes.some((one) => one.id === note.id && one.restoring !== undefined)) claim(note.id, undefined);
+    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if ("done" in outcome) {
       undone.notes.push(note.id);
       if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
     } else if ("kept" in outcome) undone.kept.push({ id: note.id, why: outcome.kept });
     else {
       undone.kept.push({ id: note.id, why: outcome.open, open: true });
-      // The undo ended normally, so no restore of it stopped half way: the mark goes.
-      const { restoring: _, ...rest } = note;
-      open.push(rest);
+      open.push(note);
     }
   }
 
@@ -142,31 +130,19 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   return { status: "undone", scope, applied: applied.at, undone };
 }
 
-/**
- * Put one note back. `files` are the files that have the note's id now. Each is read once and sorted
- * from that one read, and a write or a delete goes only to a file that still has the bytes it was sorted by.
- */
-/**
- * The writes of an undo. `create` writes only a file that does not exist, and returns false when one
- * does. `claim` saves in the receipt that a restore to the path starts, or with no path that it is done.
- */
+/** The writes of an undo. `create` writes the whole file in one step, only where no file is. */
 interface Writes {
   write: (path: string, bytes: Buffer) => void;
   remove: (path: string) => void;
-  create: (path: string, bytes: Buffer) => boolean;
-  claim: (id: string, path: string | undefined) => void;
+  create: (path: string, bytes: Buffer) => NewFile;
 }
 
-function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remove, create, claim }: Writes): NoteOutcome {
+/**
+ * Put one note back. `found` are the files that have the note's id now. Each is read once and sorted
+ * from that one read, and a write or a delete goes only to a file that still has the bytes it was sorted by.
+ */
+function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remove, create }: Writes): NoteOutcome {
   const before = bytesOf(note.before), after = bytesOf(note.after);
-  const moves = inTrash(note.before) !== inTrash(note.after);
-  const to = join(store.home, note.before.path);
-  /**
-   * Empty, or the first bytes of the note before the Apply: what a restore that stopped half way leaves.
-   * Only a restore that the receipt marks: without the mark, such a file is the user's, such as an edit.
-   */
-  const mine = note.restoring === note.before.path;
-  const partial = (bytes: Buffer) => mine && bytes.length < before.length && before.subarray(0, bytes.length).equals(bytes);
   const read = (path: string) => {
     try {
       return readFileSync(path);
@@ -174,35 +150,18 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
       return undefined;
     }
   };
-  // Such a file may not parse as a note, so the store does not list it. It is at the path before, and it is this undo's own.
-  const stub = moves && !found.some((file) => file.path === to) ? read(to) : undefined;
-  const files = stub !== undefined && partial(stub) ? [...found, { path: to, trashed: inTrash(note.before) }] : found;
-  if (files.length === 0) return { kept: "no file has this id now" };
-  const seen: Seen[] = files.map((file) => {
+  if (found.length === 0) return { kept: "no file has this id now" };
+  const seen: Seen[] = found.map((file) => {
     const bytes = readFileSync(file.path);
     const at = (state: NoteFile, want: Buffer) => file.trashed === inTrash(state) && bytes.equals(want);
-    return { file, bytes, is: at(note.before, before) ? "B" : at(note.after, after) ? "A" : moves && file.path === to && partial(bytes) ? "P" : "O" };
+    return { file, bytes, is: at(note.before, before) ? "B" : at(note.after, after) ? "A" : "O" };
   });
   /** The file has the bytes the undo sorted it by. A writer outside the lock may have changed it since. */
   const still = (one: Seen) => read(one.file.path)?.equals(one.bytes) === true;
   const moved = "changed while the undo ran";
   const where = (one: Seen) => one.file.path.slice(store.home.length + 1);
   const of = (is: Seen["is"]) => seen.filter((one) => one.is === is);
-  const B = of("B"), A = of("A"), P = of("P"), O = of("O");
-
-  // A restore that stopped half way: it is finished, then the copy in the trash goes, as in a whole restore.
-  if (P.length === 1 && B.length === 0 && O.length === 0 && A.length <= 1) {
-    const [stopped] = P as [Seen];
-    if (!still(stopped)) return { open: `${where(stopped)} ${moved}` };
-    write(stopped.file.path, before);
-    claim(note.id, undefined);
-    const [copy] = A;
-    if (copy) {
-      if (!still(copy)) return { open: `${where(copy)} changed while the undo ran, so it and ${note.before.path} both stay` };
-      remove(copy.file.path);
-    }
-    return { done: "back" };
-  }
+  const B = of("B"), A = of("A"), O = of("O");
 
   if (seen.length === 1) {
     const [one] = seen as [Seen];
@@ -220,11 +179,9 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
     if (existsSync(to)) return { open: `${note.before.path} is taken by another file, so it and ${where(one)} both stay` };
     if (!still(one)) return { kept: moved };
     // A file may appear at the target after the check: the restore never writes over it.
-    claim(note.id, note.before.path);
-    if (!create(to, before)) return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
-    // Another writer may put its own file at the path after the create: then the note is only in the trash.
-    if (read(to)?.equals(before) !== true) return { open: `${note.before.path} changed while the undo ran, so it and ${where(one)} both stay` };
-    claim(note.id, undefined);
+    const made = create(to, before);
+    if (made === "taken") return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
+    if (made === "no-links") return { open: `this file system has no hard links, so ${where(one)} stays in the trash` };
     // A writer may change the copy that goes while the restore runs: then both copies stay, for the next undo.
     if (!still(one)) return { open: `${where(one)} changed while the undo ran, so it and ${note.before.path} both stay` };
     remove(one.file.path);
@@ -239,12 +196,10 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
       return { done: "back" };
     }
     // A move that stopped half way, and a clone edited one copy before a sync merged both. The edited
-    // copy is the note: the copy in the other place, which is a state of the receipt, goes.
+    // copy is likely the note, but the undo deletes no copy it cannot prove is extra: the user picks.
     const extra = [...B, ...A][0];
     if (O.length === 1 && extra && extra.file.trashed !== O[0]!.file.trashed) {
-      if (!still(extra)) return { kept: moved };
-      remove(extra.file.path);
-      return { kept: `changed since the Apply. Took out the other copy, ${where(extra)}` };
+      return { open: `${where(O[0]!)} changed since the Apply, and ${where(extra)} is a copy from the Apply. To keep the changed note, delete ${where(extra)}` };
     }
   }
   return { open: `${seen.length} files have this id: ${seen.map(where).join(", ")}` };
