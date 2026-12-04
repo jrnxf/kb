@@ -333,6 +333,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     but not the call that then worked. In a test run, the note of a fix then said the port but
     lost the name of the variable that set it.
   - A machine starts at most `recoverPerDay` runs per day (local.json, 15 by default, local time).
+    A clock that goes back by up to 2 days still counts the runs of the days it left.
     `0` turns the recovery by itself off, and `kb status` then lists the sessions for `/kb:recover`.
     A measured run took 26 s and 11 turns: 3,200 output tokens and 371,000 input tokens, most of
     them cached, or $0.17 at list price.

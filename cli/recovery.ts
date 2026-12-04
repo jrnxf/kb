@@ -359,15 +359,40 @@ export function localDay(now = new Date()): string {
   return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
-/** How many automatic runs started today on this machine. */
-export function startedToday(store: Store, now = new Date()): number {
-  const count = readFile<{ day: string; runs: number }>(store.statePath(COUNT));
-  return count?.day === localDay(now) && Number.isInteger(count.runs) ? count.runs : 0;
+/**
+ * A clock that goes back by up to this many days still counts the runs of the days it left, so it
+ * opens no new room. A day further ahead is a clock that was wrong, and it does not count.
+ */
+const BACK_DAYS = 2;
+
+/** The day `days` after the day of `now`, in local time. */
+const dayAfter = (now: Date, days: number) => localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 12));
+
+/** The runs per local day. */
+function runsPerDay(store: Store): Record<string, number> {
+  const count = readFile<{ days?: Record<string, unknown> }>(store.statePath(COUNT));
+  const days: Record<string, number> = {};
+  for (const [day, runs] of Object.entries(count?.days ?? {})) if (Number.isInteger(runs)) days[day] = runs as number;
+  return days;
 }
 
-/** Count one more run today. Only the runner writes it, under its lock. */
+/**
+ * How many automatic runs started today on this machine, with the runs of the next BACK_DAYS
+ * days: a clock that went back must not give the day its room again.
+ */
+export function startedToday(store: Store, now = new Date()): number {
+  const from = localDay(now);
+  const to = dayAfter(now, BACK_DAYS);
+  return Object.entries(runsPerDay(store)).reduce((sum, [day, runs]) => (day >= from && day <= to ? sum + runs : sum), 0);
+}
+
+/** Count one more run today. Only the runner writes it, under its lock. It keeps the days that still count. */
 export function countRun(store: Store, now = new Date()): void {
-  writeAtomic(store.statePath(COUNT), `${JSON.stringify({ day: localDay(now), runs: startedToday(store, now) + 1 })}\n`);
+  const today = localDay(now);
+  const [from, to] = [dayAfter(now, -BACK_DAYS), dayAfter(now, BACK_DAYS)];
+  const days = Object.fromEntries(Object.entries(runsPerDay(store)).filter(([day]) => day >= from && day <= to));
+  days[today] = (days[today] ?? 0) + 1;
+  writeAtomic(store.statePath(COUNT), `${JSON.stringify({ days })}\n`);
 }
 
 // --- The rules that a recovery found ---

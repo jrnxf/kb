@@ -306,12 +306,12 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
 }
 
 /** Recover one session. Returns how many notes the run wrote and if it saved the session. */
-async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined): Promise<{ notes: number; saved: boolean; error?: string }> {
+async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined, now: Date): Promise<{ notes: number; saved: boolean; error?: string }> {
   const claim = readClaim(store, mark.session);
   const attempts = (claim?.attempts ?? 0) + 1;
   const started: Claim = { attempts, started: nowIso(), pid: process.pid };
   writeClaim(store, mark.session, started);
-  countRun(store);
+  countRun(store, now);
   const run = operationId();
   let dir: string | null = null;
   let outcome: { answer: RunAnswer } | { error: string };
@@ -394,7 +394,9 @@ export async function runRecovery(store: Store, { cwd, root = null, by, now = ne
     // A mark of an older kb with a size and no `logged` gets its log line here, as one with no size does.
     settle(store, marks.filter((mark) => !mark.logged), () => performance.now() - start < MEASURE_MS);
     for (const { mark, place } of pickSessions(store, allUnsaved(store), { cwd, root, by, room, now: now.getTime() })) {
-      const result = await recoverOne(store, mark, place, by);
+      // The limit is read again before each launch: the count is the one on disk, not the one at the start.
+      if (startedToday(store, now) >= cap) break;
+      const result = await recoverOne(store, mark, place, by, now);
       done.push({ session: mark.session, ...result });
       console.log(`${nowIso()} ${mark.session}: ${result.saved ? "saved" : "not saved"}, ${result.notes} notes${result.error ? `, ${result.error}` : ""}`);
     }

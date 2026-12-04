@@ -250,6 +250,24 @@ describe("the automatic recovery", () => {
     expect(performance.now() - begin).toBeLessThan(4000);
   }, 30_000);
 
+  // A clock that goes back must not give the day its room again.
+  test("a clock that goes back a day keeps the limit of the day it left", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    machineConfig(store, { recoverPerDay: 1 });
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    lost(store, "s2", dir, "2026-01-04T10:00:00Z");
+    process.env.FAKE_RECOVER = "save";
+    const today = new Date(2026, 0, 10, 9);
+    expect((await runRecovery(store, { cwd: dir, by: "now", now: today })).map((d) => d.session)).toEqual(["s1"]);
+    const yesterday = new Date(2026, 0, 9, 23);
+    expect(wanted(store, "now", yesterday)).toBe(false);
+    expect(await runRecovery(store, { cwd: dir, by: "now", now: yesterday })).toEqual([]);
+    expect(unsaved(store)).toEqual(["s2"]);
+    // The next day has its own room.
+    expect((await runRecovery(store, { cwd: dir, by: "now", now: new Date(2026, 0, 11, 9) })).map((d) => d.session)).toEqual(["s2"]);
+  });
+
   // A mark of an older kb has a size that is worth a recovery and no logged word. It must not wait forever.
   test("a measured mark of an older kb is recovered by itself", async () => {
     const store = tempStore();
