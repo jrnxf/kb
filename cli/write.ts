@@ -2,7 +2,7 @@
 
 import { existsSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type AnchorHashes, type Narrowed, hashAnchors, hashAnchorsAt, narrowAnchors, splitAnchor } from "./anchors.ts";
+import { type AnchorHashes, type Narrowed, checkoutText, commitText, hashAnchors, hashAnchorsAt, narrowAnchors, samePath, splitAnchor } from "./anchors.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -101,13 +101,17 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * Turn each new anchor on a whole file into anchors on the symbols of that file that the note
  * names, in the checkout at `root`. `fields` is what the note is about to hold: its anchors, title
  * and body. A path that the note anchored before stays as the writer gives it, so a writer who
- * wants the whole file back updates the note with that path. It changes `fields.anchors` in place.
+ * wants the whole file back updates the note with that path. With `commit` (a check at an earlier
+ * time) the files are read as they were then, as the hashes are. It changes `fields.anchors` in place.
  */
-export function anchorSymbols(fields: Record<string, unknown>, root: string, before: readonly string[] = []): Narrowed[] {
+export function anchorSymbols(fields: Record<string, unknown>, root: string, before: readonly string[] = [], commit?: string | null): Narrowed[] {
   const { anchors } = fields;
   if (!Array.isArray(anchors) || !anchors.every((anchor) => typeof anchor === "string")) return [];
+  // A check at an earlier time with no commit for it reads no file, so it narrows nothing.
+  if (commit === null) return [];
   const text = [fields.title, fields.body].filter((part) => typeof part === "string").join("\n");
-  const result = narrowAnchors(anchors, text, root, new Set(before.map((anchor) => splitAnchor(anchor).path)));
+  const textOf = commit === undefined ? checkoutText(root) : commitText(root, commit);
+  const result = narrowAnchors(anchors, text, textOf, new Set(before.map((anchor) => samePath(splitAnchor(anchor).path))));
   if (result.narrowed.length > 0) fields.anchors = result.anchors;
   return result.narrowed;
 }
@@ -143,7 +147,7 @@ export function updateNote(store: Store, input: Record<string, unknown> & { id: 
     // In the repo of the note, the check saw the files: their hashes go with it. A change from
     // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
     if (repo.scope === existing.scope && repo.root) {
-      narrowed = anchorSymbols(merged, repo.root, existing.anchors);
+      narrowed = anchorSymbols(merged, repo.root, existing.anchors, asOf === undefined ? undefined : commit);
       merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
     }
   }

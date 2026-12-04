@@ -5,7 +5,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
-import { type Narrowed, changedLines } from "./anchors.ts";
+import { type ChangedLines, type Narrowed, changedLines } from "./anchors.ts";
 import { openAudits, proposeAudit, readAudit } from "./audit.ts";
 import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
 import { rememberRepo, repoRoot } from "./repos.ts";
@@ -20,7 +20,7 @@ import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
-import { CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
+import { CHANGED_LINES, CHANGED_MARK, changedAsk, changedUnknown, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
@@ -340,7 +340,7 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   // Only kb writes the hashes: of the files as the writer saw them, or as they were at the time of --as-of.
   const inRepo = scope !== "global" && repo.scope === scope && repo.root ? repo.root : null;
   // A note that names a symbol of an anchored file anchors on that symbol, so that the rest of the file sets no mark.
-  const narrowed = inRepo ? anchorSymbols(raw, inRepo) : [];
+  const narrowed = inRepo ? anchorSymbols(raw, inRepo, [], asOf === undefined ? undefined : commit) : [];
   raw.anchor_hashes = inRepo ? checkedHashes(raw.anchors, inRepo, asOf === undefined ? undefined : commit) : undefined;
   if (input.triggers !== undefined) raw.triggers = requireTriggers(input.triggers);
   const note: Note = validateNote(raw);
@@ -433,15 +433,16 @@ function cmdShow(store: Store, args: Args): Output {
   // The reader is about to act on the note, so this is the moment to say that its files changed.
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
-  let diff = "";
+  let diff: ChangedLines = { text: "", unknown: [] };
   if (!note.trashed && note.scope !== "global" && note.anchors.length > 0) {
     const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store, { record: false });
     if (repo.root && repo.scope === note.scope) changed = changedSinceCheck(note, repo.root);
     if (repo.root && changed.length > 0) diff = changedLines(note, changed, repo.root, SHOW_DIFF_CHARS);
   }
-  const lines = diff ? `${CHANGED_LINES}\n${diff}\n` : "";
+  const lines = `${diff.text ? `${CHANGED_LINES}\n${diff.text}\n` : ""}${diff.unknown.length > 0 ? `${changedUnknown(diff.unknown)}\n` : ""}`;
   const mark = changed.length > 0 ? `\n${CHANGED_MARK}${note.verified_at_commit ? ` (${note.verified_at_commit})` : ""}: ${changed.join(", ")}. ${changedAsk("this note", note.id)}\n${lines}` : "";
-  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...(diff ? { changed_lines: diff } : {}) } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
+  const more = { ...(diff.text ? { changed_lines: diff.text } : {}), ...(diff.unknown.length > 0 ? { changed_lines_unknown: diff.unknown } : {}) };
+  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...more } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
 }
 
 function cmdSearch(store: Store, args: Args): Output {

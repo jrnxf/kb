@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { changedLines, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
+import { changedLines, declaredNames, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
 import { buildContext } from "../cli/context.ts";
-import { afterRead } from "../cli/fire.ts";
+import { OUTPUT_CHARS, afterRead, beforeCommand } from "../cli/fire.ts";
 import { parseNote } from "../cli/note.ts";
 import { changedSinceCheck, findStale } from "../cli/stale.ts";
 import { kb, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
@@ -227,17 +227,43 @@ describe("kb add anchors on the symbols that a note names", () => {
     const prose = add(store, repo, { title: "We append rows and keep a total", anchors: ["src/ledger.ts"] }).json;
     expect([prose.symbol_anchors, store.find(prose.id)!.anchors]).toEqual([undefined, ["src/ledger.ts"]]);
     writeFileSync(join(repo, "src/limits.ts"), "export const MAX_ROWS = 9;\nexport const MIN_ROWS = 1;\nexport const MAX_COLS = 4;\nexport const MIN_COLS = 1;\n");
-    const many = add(store, repo, { title: "The limits are MAX_ROWS, MIN_ROWS, MAX_COLS and MIN_COLS", anchors: ["src/limits.ts"] }).json;
+    const many = add(store, repo, { title: "The limits are `MAX_ROWS`, `MIN_ROWS`, `MAX_COLS` and `MIN_COLS`", anchors: ["src/limits.ts"] }).json;
     expect(store.find(many.id)!.anchors).toEqual(["src/limits.ts"]);
     writeFileSync(join(repo, "src/sum.ts"), "export function sum(all: number[]) {\n  const count = all.length;\n  return count;\n}\n");
     const local = add(store, repo, { title: "Sum reads `count` first", anchors: ["src/sum.ts"] }).json;
     expect(store.find(local.id)!.anchors).toEqual(["src/sum.ts"]);
-    const narrow = add(store, repo, { title: "Rows go through appendAll", anchors: ["src/ledger.ts"] }).json.id as string;
+    // A name that only code writes is still no symbol outside a code span.
+    expect(store.find(add(store, repo, { title: "Every row passes appendAll", anchors: ["src/ledger.ts"] }).json.id)!.anchors).toEqual(["src/ledger.ts"]);
+    const narrow = add(store, repo, { title: "Rows go through `appendAll`", anchors: ["src/ledger.ts"] }).json.id as string;
     expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts#appendAll"]);
-    // The note named the file before, so the whole file is what the writer wants now.
-    const wide = kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ id: narrow, anchors: ["src/ledger.ts"] }) }).json;
+    // The note named the file before, so the whole file is what the writer wants now, also as "./src/ledger.ts".
+    const wide = kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ id: narrow, anchors: ["./src/ledger.ts"] }) }).json;
     expect(wide.symbol_anchors).toBeUndefined();
-    expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts"]);
+    expect(store.find(narrow)!.anchors).toEqual(["./src/ledger.ts"]);
+  });
+
+  test("only a name declared once at the top level counts: no path part, no template line, no method name twice", () => {
+    const { repo, store } = fixture();
+    writeFileSync(join(repo, "src/ts.ts"), "export function ts() {}\nconst page = `\nfunction fake() {}\n`;\n");
+    for (const body of ["It lives in `src/ts.ts`.", "`fake` is markup."]) expect(store.find(add(store, repo, { title: "The ts file", body, anchors: ["src/ts.ts"] }).json.id)!.anchors).toEqual(["src/ts.ts"]);
+    // The writer gave a symbol of the file, so the anchor on the whole file is on purpose.
+    expect(store.find(add(store, repo, { title: "Ts", body: "`ts` is empty.", anchors: ["src/ts.ts#ts", "src/ts.ts"] }).json.id)!.anchors).toEqual(["src/ts.ts#ts", "src/ts.ts"]);
+    expect(declaredNames("a.rs", "impl A {\n    pub fn size() {}\n}\nimpl B {\n    pub fn size() {}\n}\npub const MAX: u8 = 1;\npub(crate) fn run() {}\n")).toEqual(new Set(["MAX", "run"]));
+    expect(declaredNames("a.go", "func (a *A) Size() int {}\nfunc (b B) Size() int {}\nfunc (c *C) Close() {}\nfunc main() {}\n")).toEqual(new Set(["Close", "main"]));
+    expect(declaredNames("a.py", 'def pay():\n    def inner():\n        pass\nDOC = """\ndef fake():\n"""\nclass Order:\n    pass\n')).toEqual(new Set(["pay", "Order"]));
+    expect(declaredNames("a.txt", "function x() {}\n")).toBeNull();
+  });
+
+  test("a recovery with --as-of narrows by the file as it was then", () => {
+    const { repo, store } = fixture();
+    const then = sh(repo, "git", "log", "-1", "--format=%cI");
+    Bun.sleepSync(1100);
+    edit(repo, "export const total", "export function refund() {}\nexport const total");
+    commit(repo, "add refund");
+    const made = kb(store, ["add", "--json", "--as-of", then], { cwd: repo, stdin: JSON.stringify({ title: "Refunds", kind: "decision", scope: "repo", new: true, body: "`refund` and `append` share rows.", anchors: ["src/ledger.ts"] }) }).json;
+    const note = store.find(made.id)!;
+    expect(note.anchors).toEqual(["src/ledger.ts#append"]);
+    expect(note.anchor_hashes).toEqual({ "src/ledger.ts#append": hashText(LEDGER, "append")! });
   });
 });
 
@@ -256,8 +282,70 @@ describe("the changed lines come with the mark", () => {
     expect(kb(store, ["show", id], { cwd: repo }).stdout).toContain(lines);
     const long = `rows.unshift(${"x".repeat(400)})`;
     edit(repo, "rows.unshift(row)", long);
-    const cut = changedLines(store.find(id)!, ["src/ledger.ts#append"], repo, 300);
-    expect(cut.length).toBeLessThanOrEqual(304);
+    const cut = changedLines(store.find(id)!, ["src/ledger.ts#append"], repo, 300).text;
+    expect(cut.length).toBeLessThanOrEqual(300);
     expect(cut.endsWith("\n...")).toBe(true);
+  });
+
+  test("a secret that came or left is masked at a load and in kb show --json", () => {
+    const { repo, store } = fixture();
+    const old = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5";
+    const now = "ghp_zY9xW7vU5tS3rQ1pN9mL7kJ5hG3fE1dC9bA7";
+    edit(repo, "rows.push(row);", `rows.push(row);\n  const TOKEN = "${old}";`);
+    commit(repo, "a token");
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, `TOKEN = "${old}"`, `NEXT_TOKEN = "${now}"`);
+    const loaded = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(loaded).toContain("- const TOKEN = \"<masked: a GitHub token>\";\n+ const NEXT_TOKEN = \"<masked: a GitHub token>\";");
+    expect(shown.changed_lines).toContain("<masked: a GitHub token>");
+    for (const text of [loaded, JSON.stringify(shown)]) for (const token of [old, now]) expect(text).not.toContain(token);
+  });
+
+  test("no lines when the check saw text that no commit holds, and only the lines of a symbol with no hash", () => {
+    const { repo, store } = fixture();
+    // The check saw a change that is not committed, so the commit is not what it saw.
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const dirty = add(store, repo, { title: "Append unshifts", anchors: ["src/ledger.ts"] }).json.id as string;
+    edit(repo, "rows.length * rate", "rows.length * rate * 2");
+    const shown = kb(store, ["show", dirty, "--json"], { cwd: repo }).json;
+    expect([shown.changed_lines, shown.changed_lines_unknown]).toEqual([undefined, ["src/ledger.ts"]]);
+    sh(repo, "git", "checkout", "-q", "--", "src/ledger.ts");
+    // A note of an older kb has no hash: its symbol still picks the lines.
+    const { path: _path, trashed: _trashed, anchor_hashes: _hashes, ...legacy } = store.find(add(store, repo, { title: "Append", anchors: ["src/ledger.ts#append"] }).json.id)!;
+    store.writeNote(legacy);
+    edit(repo, "rows.length * rate", "rows.length * rate * 2");
+    commit(repo, "double the total");
+    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000)).toEqual({ text: "", unknown: [] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000).text).toBe("src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
+    // A binary file gives no lines.
+    writeFileSync(join(repo, "src/blob.bin"), "a\u0000b\n");
+    commit(repo, "a blob");
+    const blob = store.find(add(store, repo, { title: "The blob", anchors: ["src/blob.bin"] }).json.id)!;
+    writeFileSync(join(repo, "src/blob.bin"), "a\u0000c\n");
+    expect(changedLines(blob, ["src/blob.bin"], repo, 2000)).toEqual({ text: "", unknown: ["src/blob.bin"] });
+  });
+
+  test("a change too large to diff gives no lines, and a stop still refuses the command", () => {
+    const { repo, store } = fixture();
+    const lines = Array.from({ length: 600_000 }, (_, i) => `x${i % 10}`);
+    writeFileSync(join(repo, "big.txt"), `${lines.join("\n")}\n`);
+    commit(repo, "a big file");
+    add(store, repo, { title: "Never run make wipe", kind: "gotcha", body: "It wipes big.txt.", anchors: ["big.txt"], triggers: ["stop: make wipe"] });
+    writeFileSync(join(repo, "big.txt"), `first\n${lines.slice(1, -1).join("\n")}\nlast\n`);
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(fired.stop).toBe(true);
+    expect(fired.text).toContain("changed since the last check: big.txt\nIt wipes big.txt.");
+    expect(fired.text).not.toContain("The lines that changed");
+  });
+
+  test("the changed lines never take a hook text past its budget", () => {
+    const { repo, store } = fixture();
+    for (let i = 0; i < 12; i++) add(store, repo, { title: `Never run make wipe ${i} ${"t".repeat(200)}`, kind: "gotcha", body: "b".repeat(700), anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
+    edit(repo, "rows.push(row)", `rows.unshift(${"x".repeat(400)})`);
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(fired.stop).toBe(true);
+    expect(fired.text.length).toBeLessThanOrEqual(OUTPUT_CHARS);
   });
 });

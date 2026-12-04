@@ -611,9 +611,9 @@ describe("a note on a changed file says so when it loads", () => {
         "anchor on src/ledger.ts",
         "changed since the last check: src/ledger.ts",
         "append takes one row.",
-        // A note with no hash gets its lines from the commit of the check too.
+        // A note with no hash gets its lines from the commit of the check too, of its symbol only.
         "The lines that changed since the last check (- then, + now):",
-        "src/ledger.ts:",
+        "src/ledger.ts#append:",
         "- export function append() {}",
         "+ export function append() { return 1; }",
         "",

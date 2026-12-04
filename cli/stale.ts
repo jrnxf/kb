@@ -257,6 +257,10 @@ export const CHANGED_ASK = changedAsk();
 /** The line over the lines of an anchor that changed after the last check of a note. */
 export const CHANGED_LINES = "The lines that changed since the last check (- then, + now):";
 
+/** What `kb show` says of anchors whose changed lines kb cannot tell. It does not guess them. */
+export const changedUnknown = (anchors: string[]) =>
+  `kb cannot show the changed lines of ${anchors.join(", ")}: no commit holds the text that the last check saw, or the file is binary or too large.`;
+
 /**
  * A file apart from the count. A write to the store clears the count. This file stays, because
  * each record holds for one commit of one note: a check of the note gives the note a new commit,

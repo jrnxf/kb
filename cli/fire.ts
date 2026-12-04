@@ -11,7 +11,7 @@ import { type Reader, type Seen, covers, fileInRepo, isFolder, pathInRepo, realF
 import { isNeighborsAnswer } from "./neighbors.ts";
 import { BODY_CHARS, KINDS, type Note, parseNote } from "./note.ts";
 import { resolveRepo } from "./scope.ts";
-import { changedLines } from "./anchors.ts";
+import { anchorReader, changedLines } from "./anchors.ts";
 import { CHANGED_ASK, CHANGED_LINES, CHANGED_MARK, changedAtLoad } from "./stale.ts";
 import { type Store, tilde } from "./store.ts";
 import { type TableNote, triggerTable } from "./table.ts";
@@ -35,11 +35,16 @@ const CHANGED_PATHS = 3;
 const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
 /**
  * The changed lines under a note with the mark are cut at this length, and at most DIFFS_PER_CALL
- * notes get them. Each costs a git call. With the bodies, the text stays under the 10,000
- * character limit of a hook.
+ * notes get them, from at most DIFF_ANCHORS anchors each: each anchor costs a git call. They come
+ * last, and only while the whole text stays under OUTPUT_CHARS.
  */
 export const DIFF_CHARS = 300;
 const DIFFS_PER_CALL = 2;
+const DIFF_ANCHORS = 3;
+/** Changed lines shorter than this say too little to be worth their place. */
+const MIN_DIFF_CHARS = 60;
+/** The changed lines never take a text past this length. Claude Code caps a hook text at 10,000 characters. */
+export const OUTPUT_CHARS = 9_800;
 
 /** A title longer than this is cut. With the caps above, the text stays far under the 10,000 character limit of a hook. */
 const TITLE_CHARS = 200;
@@ -191,7 +196,8 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
   const taken = new Set<string>();
   let given = 0;
   let rest = 0;
-  let diffs = 0;
+  /** The blocks with the mark, in order: the changed lines may go under them at the end. */
+  const marked: { block: number; note: Note; changed: string[]; root: string }[] = [];
   // The anchors of a note that changed after its last check. Only a note that is given costs a read of its files.
   const checks = new Map<string, ReturnType<typeof changedAtLoad>>();
   const changedOf = (note: Note): string[] => {
@@ -234,24 +240,50 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
     const mark = changed.length > 0 ? `${CHANGED_MARK}: ${oneLine(changed.slice(0, CHANGED_PATHS).join(", "), PATH_CHARS)}${more}` : "";
     if (form === "title") (stops ? stopLines : lines).push(`- ${head}${mark ? ` (${mark})` : ""}`);
     else {
-      // The lines that changed, so the session can judge the note here and need not open the file.
       const root = roots.get(note.scope);
-      const diff = mark && root && diffs < DIFFS_PER_CALL ? changedLines(note, changed, root, DIFF_CHARS) : "";
-      if (diff) diffs++;
-      blocks.push(`### ${head}\n${kind === "path" ? `anchor on ${oneLine(hit.match, PATH_CHARS)}` : `trigger ${kind}: ${hit.match}`}\n${mark ? `${mark}\n` : ""}${cutBody(note)}${diff ? `\n${CHANGED_LINES}\n${diff}` : ""}`);
+      if (mark && root) marked.push({ block: blocks.length, note, changed, root });
+      blocks.push(`### ${head}\n${kind === "path" ? `anchor on ${oneLine(hit.match, PATH_CHARS)}` : `trigger ${kind}: ${hit.match}`}\n${mark ? `${mark}\n` : ""}${cutBody(note)}`);
     }
     fires.push({ note: id, kind, form, match: hit.match, ...(mark ? { changed: true as const } : {}) });
   }
   if (fires.length === 0 && again.length === 0) return null;
   const first = fires.some((fire) => fire.kind === "stop");
-  const parts = again.length > 0 ? [stopAgain(again)] : [];
-  if (blocks.length > 0) parts.push(first ? STOP_LEAD : shape.lead(fires.length), ...blocks);
-  if (stopLines.length > 0) parts.push(`${STOP_TITLES}\n${stopLines.join("\n")}`);
-  if (lines.length > 0) parts.push(`${blocks.length === 0 ? shape.onlyTitles : shape.titles}\n${lines.join("\n")}`);
-  let text = parts.join("\n\n");
-  if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
-  if (fires.some((fire) => fire.changed)) text += `\n\n${CHANGED_NOTE}`;
-  return { text, stop: first || again.length > 0, scope, fires };
+  const compose = () => {
+    const parts = again.length > 0 ? [stopAgain(again)] : [];
+    if (blocks.length > 0) parts.push(first ? STOP_LEAD : shape.lead(fires.length), ...blocks);
+    if (stopLines.length > 0) parts.push(`${STOP_TITLES}\n${stopLines.join("\n")}`);
+    if (lines.length > 0) parts.push(`${blocks.length === 0 ? shape.onlyTitles : shape.titles}\n${lines.join("\n")}`);
+    let text = parts.join("\n\n");
+    if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
+    if (fires.some((fire) => fire.changed)) text += `\n\n${CHANGED_NOTE}`;
+    return text;
+  };
+  if (marked.length > 0) addChangedLines(blocks, marked, OUTPUT_CHARS - compose().length);
+  return { text: compose(), stop: first || again.length > 0, scope, fires };
+}
+
+/**
+ * Put the lines that changed under the first DIFFS_PER_CALL marked blocks, so the session can
+ * judge a note here and need not open the file. Each goes in only when it fits in `room`, with its
+ * heading. The changed lines are a help only: when they fail, the text goes without them, and a
+ * refusal is still a refusal.
+ */
+function addChangedLines(blocks: string[], marked: { block: number; note: Note; changed: string[]; root: string }[], room: number): void {
+  const read = anchorReader();
+  for (const { block, note, changed, root } of marked.slice(0, DIFFS_PER_CALL)) {
+    const heading = `\n${CHANGED_LINES}\n`;
+    const max = Math.min(DIFF_CHARS, room - heading.length);
+    if (max < MIN_DIFF_CHARS) return;
+    let text = "";
+    try {
+      text = changedLines(note, changed, root, max, read, DIFF_ANCHORS).text;
+    } catch {
+      // no lines
+    }
+    if (!text) continue;
+    blocks[block] += heading + text;
+    room -= heading.length + text.length;
+  }
 }
 
 /** The repo of a folder, or nulls. It runs git, so it is called only when a note of a repo may apply. */
