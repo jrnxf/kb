@@ -381,3 +381,78 @@ describe("the limits of a kb command in a run", () => {
     expect(readLog(store).some((e) => e.ev === "did")).toBe(false);
   });
 });
+
+describe("the text of an automatic run", () => {
+  // Made up here, not written in the source: a scanner of the repo must not take them for real keys.
+  const rand = (n: number, chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789") => Array.from({ length: n }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+  const said = () => [
+    `the key is ${"sk-ant-"}api03-${rand(48)}`,
+    `my GitHub token ${"gh"}p_${rand(36)}`,
+    `the AWS key ${"AK"}IA${rand(16, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")}`,
+    `curl -H "Authorization: Bearer ${rand(32)}"`,
+    `set token=${rand(28)}`,
+    `the password: ${rand(6)}7${rand(5)}!`,
+    "my pin is 4821",
+    "the PIN: 739104",
+    "the password 90210345",
+    "the token 88412093",
+    "the one-time code is 552211",
+  ];
+
+  // What reaches a run that nobody reads along: no commit subject, no old note title, no next call, no secret.
+  test("holds the least text that a save needs, and no secret of a common shape", async () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    const ended = "2026-01-05T10:00:00Z";
+    sh(repo, "git", "commit", "-q", "--allow-empty", "-m", "Move the login to the new provider");
+    const old = putNote(store, { id: "the-login-moved", title: "The login moved to the new provider" });
+    const secrets = said();
+    const transcript = join(tempDir("kb-transcript-"), "s1.jsonl");
+    const line = (type: string, content: unknown[]) => JSON.stringify({ type, message: { role: type, content } });
+    writeFileSync(
+      transcript,
+      [
+        line("user", [{ type: "text", text: `Set up the login. ${"word ".repeat(400)}\n${secrets.join("\n")}` }]),
+        line("assistant", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "bun run login" } }]),
+        line("user", [{ type: "tool_result", tool_use_id: "t1", is_error: true, content: "error: no provider is set" }]),
+        line("assistant", [{ type: "tool_use", id: "t2", name: "Bash", input: { command: "bun run login --provider next-step-call" } }]),
+        line("user", [{ type: "tool_result", tool_use_id: "t2", content: "ok" }]),
+        line("assistant", [{ type: "text", text: "The login needs the --provider flag." }]),
+      ].join("\n"),
+    );
+    recordUnsaved(store, { session: "s1", transcript, cwd: repo, ended, reason: "clear", scope: "global", root: repo, notes: [old.id] });
+    recordWorth(store, "s1", { prompts: 3, chars: 5000, failed: 1 });
+    const copy = join(tempDir(), "conversation.md");
+    Object.assign(process.env, { FAKE_RECOVER: "copy", FAKE_COPY: copy });
+    try {
+      await runRecovery(store, { cwd: repo, by: "now" });
+    } finally {
+      delete process.env.FAKE_COPY;
+    }
+    const text = readFileSync(copy, "utf8");
+    expect(text).toContain("since it ended: 2");
+    expect(text).not.toContain("Move the login");
+    expect(text).toContain(old.id);
+    expect(text).not.toContain(old.title);
+    expect(text).toContain("bun run login");
+    expect(text).toContain("no provider is set");
+    expect(text).toContain("The login needs the --provider flag.");
+    expect(text).not.toContain("next-step-call");
+    for (const secret of secrets) expect(text).not.toContain(secret.split(/[\s:=]+/).at(-1)!.replace(/"$/, ""));
+    expect(text.match(/<masked: [^>]+>/g)?.length).toBe(secrets.length);
+  });
+
+  // A note can hold a secret that no mask took: kb add refuses it, also in a recovery.
+  test("kb add refuses a recovered note with a secret of a common shape", () => {
+    const store = tempStore();
+    lost(store, "s1", tempDir("kb-plain-"), "2026-01-05T10:00:00Z");
+    const dir = tempDir();
+    for (const secret of said()) {
+      const file = join(dir, "note.json");
+      writeFileSync(file, JSON.stringify({ title: "The login of the test server", kind: "gotcha", scope: "global", body: `Use it so: ${secret}.` }));
+      const result = kb(store, ["add", "--file", file, "--recovered-from", "s1"]);
+      expect({ secret, code: result.code, refused: /secret|password|PIN|token|key|credential/i.test(result.stderr) }).toEqual({ secret, code: 1, refused: true });
+    }
+    expect(readLedger(store, "s1")).toBeNull();
+  });
+});

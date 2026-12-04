@@ -256,7 +256,7 @@ function userSaid(line: Line, asked: Set<string>): Said[] {
  * Throws when the file cannot be read. With `measure`, it only counts: no text is kept and no
  * mask runs, so a session start pays for one pass over the file and no more.
  */
-export function readConversation(path: string, measure = false, part: Part = {}): Conversation {
+export function readConversation(path: string, measure = false, part: Part = {}, { nextCall = true }: { nextCall?: boolean } = {}): Conversation {
   const turns: { role: "user" | "agent"; text: string }[] = [];
   const asked = new Set<string>();
   /** Each tool call that waits for its result, by its id, so a result that failed can name its call. */
@@ -318,7 +318,9 @@ export function readConversation(path: string, measure = false, part: Part = {})
         if (measure) continue;
         const call = callOf(block);
         calls.set(block.id, call);
-        if (!awaiting) continue;
+        // The automatic recovery leaves out the next call (nextCall false): it is tool text that the
+        // agent's own words after the error say again.
+        if (!awaiting || !nextCall) continue;
         // What the agent did after the error is half of the lesson.
         add("agent", `(the next tool call)\ncall: ${call.text}`, 0);
         awaiting = false;

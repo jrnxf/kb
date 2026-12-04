@@ -125,12 +125,37 @@ function skillPrompt(): string {
   return lines.map((line) => line.slice(2)).join("\n");
 }
 
+/**
+ * The lines of the skill's prompt that speak of what the automatic run does not get
+ * (conversationOf with `least`), and what the run reads in their place.
+ */
+const LEAST_TEXT: [string, string][] = [
+  ["The file also holds each tool call that failed: the call, the error, and the next call the agent made.", "The file also holds each tool call that failed: the call and the error."],
+  ["An error and the call that then worked can be a gotcha or a how-to.", "An error, and what the agent said after it, can be a gotcha or a how-to."],
+  [
+    "The file starts with the commits made since the session ended. Read them before you save open work.",
+    "The file starts with the number of commits made since the session ended, not what they hold. When there are some, the open work can be done: say so in the note.",
+  ],
+  [
+    "Then it lists the notes that an earlier recovery of this session saved. Never add one of them again: update it when it lacks a fact.",
+    "Then it lists the ids of the notes that an earlier recovery of this session saved. Read each one with `kb show <id>`. Never add one of them again: update it when it lacks a fact.",
+  ],
+];
+
+/** Change each line of LEAST_TEXT. A line that the skill no longer has is an error, so the prompt never speaks of text the run does not get. */
+function leastText(prompt: string): string {
+  return LEAST_TEXT.reduce((text, [line, instead]) => {
+    if (!text.includes(line)) throw new KbError(`skills/recover/SKILL.md no longer says: ${line}`);
+    return text.replace(line, instead);
+  }, prompt);
+}
+
 /** The prompt of one run: the skill's subagent prompt with the values filled in, then what changes with nobody there. */
 export function recoverPrompt(mark: UnsavedSession, place: Place, file: string): string {
   const scope = place.scope ?? "global";
   // kb takes the checkout from the run's environment (checkRunCommand), so the run names no path outside its folder.
   const repo = "Pass no `--repo`: kb knows the checkout of the old session.";
-  const filled = skillPrompt()
+  const filled = leastText(skillPrompt())
     .replaceAll("<this skill's base directory>/../save/SKILL.md", join(dirname(file), SAVE_COPY))
     .replaceAll("<the --repo sentence>", repo)
     .replaceAll("<date of ended>", mark.ended.slice(0, 10))
@@ -291,7 +316,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
   let dir: string | null = null;
   let outcome: { answer: RunAnswer } | { error: string };
   try {
-    const text = conversationOf(store, mark).text;
+    const text = conversationOf(store, mark, { least: true }).text;
     // A new private folder holds the one conversation, so the run can read nothing of another session.
     dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
     const file = join(dir, "conversation.md");

@@ -327,6 +327,10 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     the run passes: no other `kb` command, no `--repo` (kb knows the checkout of the old
     session), no changed lines in `kb show`, and `kb add` only with `--recovered-from` that
     session and a `--file` in the run's folder.
+  - The run gets less of the conversation than `/kb:recover` does. Its commits line is a count
+    with no subjects, its earlier notes are ids with no titles, and a failed call keeps its error
+    but not the call that then worked. In a test run, the note of a fix then said the port but
+    lost the name of the variable that set it.
   - A machine starts at most `recoverPerDay` runs per day (local.json, 15 by default, local time).
     `0` turns the recovery by itself off, and `kb status` then lists the sessions for `/kb:recover`.
     A measured run took 26 s and 11 turns: 3,200 output tokens and 371,000 input tokens, most of
@@ -642,8 +646,9 @@ kb syncs every note to git, so it refuses new text that holds a secret: `kb add`
 and the text or rule of an audit Apply. It knows the shape of common tokens and keys (GitHub, AWS,
 Anthropic, OpenAI, Slack, Stripe, Google, Twilio, Azure, Shopify, Mailgun, Telegram, DigitalOcean
 and more), an authorization header or a Bearer or Basic value, a password in a URL, a password of
-8 or more characters with a digit or a sign given to `password`, and a long random value given to a
-name such as `API_KEY`. The error names the kind and the place, never the secret. Write a
+8 or more characters with a digit or a sign given to `password`, 4 to 12 digits next to `pin`,
+`password`, `token` or a word such as `one-time code`, and a long random value given to a name such
+as `API_KEY`. The error names the kind and the place, never the secret. Write a
 placeholder instead. The scan knows common shapes only: a secret in another shape gets through, so
 do not count on it as the only guard.
 

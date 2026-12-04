@@ -23,6 +23,10 @@ case "$FAKE_RECOVER" in
     # A note, then an answer with no failed field.
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"report":"ok","rules":[]}}\n' ;;
+  copy)
+    # Keep a copy of what the run got to read.
+    cp "$PWD/conversation.md" "$FAKE_COPY"
+    answer ;;
   sleep)
     # A long run: it says its process id, then works for FAKE_SLEEP seconds.
     echo "$$" >> "$FAKE_PIDS"
