@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
 import { readClaim, readLedger } from "../cli/recovery.ts";
@@ -81,6 +81,24 @@ describe("the automatic recovery", () => {
     expect(unsaved(store)).toEqual(["s1"]);
     expect(existsSync(aside)).toBe(false);
     expect(existsSync(mark)).toBe(true);
+  });
+
+  // A live recovery holds the mark aside for a moment, and a rename keeps the old age of the mark.
+  test("a mark that a live recovery holds aside is not pruned by its age, and ages as a mark once it is back", () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    recordWorth(store, "s1");
+    const mark = store.statePath("unsaved-s1.json");
+    const held = store.statePath(`settling-s1-${process.pid}-abcd1234.json`);
+    renameSync(mark, held);
+    const old = new Date(Date.now() - 8 * 86_400_000);
+    utimesSync(held, old, old);
+    expect(unsaved(store)).toEqual([]);
+    expect(existsSync(held)).toBe(true);
+    // Its owner is gone: the mark comes back, and a mark that is worth a recovery stays.
+    renameSync(held, store.statePath(`settling-s1-${Bun.spawnSync(["true"]).pid}-abcd1234.json`));
+    expect(unsaved(store)).toEqual(["s1"]);
   });
 
   // A runner can die while its agent works. A second agent for the same session would write the same notes twice.

@@ -469,8 +469,12 @@ function dropOld(path: string): boolean {
   return true;
 }
 
-/** The files that hold state of a session or of a day, which lose their value with age. */
-const AGES = /^(unsaved|live|saved|told|compacted|settling)-/;
+/**
+ * The files that hold state of a session or of a day, which lose their value with age. A mark that
+ * a recovery took aside (settling-) is not one of them: a rename keeps the old age of the mark, and
+ * its owner may still work. It goes back when its owner is gone, and ages out as a mark then.
+ */
+const AGES = /^(unsaved|live|saved|told|compacted)-/;
 
 /**
  * Drop the mark of an unsaved session, and say in the log why: it is short, the user said so, it
