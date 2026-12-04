@@ -67,6 +67,8 @@ describe("kb status", () => {
     logEvent(store, { ev: "start", session: "h", scope: "global", source: "startup", headless: true } as never, ago(40));
     logEvent(store, { ev: "start", session: "a", agent: "x", scope: "global", source: "startup" } as never, ago(30));
     logEvent(store, { ev: "start", session: "b", scope: "global", source: "startup" } as never, ago(20));
+    // A session that starts later in another tab does not move the start that b counts from.
+    logEvent(store, { ev: "start", session: "c", scope: "global", source: "startup" } as never, ago(10));
     const { since, items } = kb(store, ["status", "--json", "--session", "b"], { env }).json;
     expect(Date.parse(since)).toBeLessThan(ago(50).getTime());
     expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 1 note from 1 earlier session.", command: "kb trash a-note" }]);

@@ -158,14 +158,16 @@ export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
 /**
  * The time of the last session start that was new, a /clear or a first start, or null. A start of
  * a subagent or a headless run does not count, nor one of the session `skip`: the session that asks.
+ * When that session has a start, only an older start counts, as it was the last one at that start.
  * Older than 40 days is not looked for.
  */
 export function lastStart(store: Store, skip?: string, now = new Date()): string | null {
   try {
     const starts = readLog(store, { since: new Date(now.getTime() - 40 * 86_400_000), ev: "start" }).filter(
-      (event) => event.ev === "start" && (event.source === "startup" || event.source === "clear") && !event.agent && !event.headless && (skip === undefined || event.session !== skip),
+      (event) => event.ev === "start" && (event.source === "startup" || event.source === "clear") && !event.agent && !event.headless,
     );
-    return starts.at(-1)?.t ?? null;
+    const own = skip === undefined ? undefined : starts.findLast((event) => event.session === skip)?.t;
+    return starts.findLast((event) => event.session !== skip && (own === undefined || event.t < own))?.t ?? null;
   } catch {
     return null;
   }
