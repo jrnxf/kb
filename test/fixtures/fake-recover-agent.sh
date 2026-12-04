@@ -15,6 +15,11 @@ case "$FAKE_RECOVER" in
   save)
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     answer ;;
+  limit)
+    # A note, then the user sets the daily limit to 0 while the run works.
+    add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
+    bun -e 'const f = `${process.env.KB_HOME}/local.json`; const j = await Bun.file(f).json().catch(() => ({})); await Bun.write(f, JSON.stringify({ ...j, recoverPerDay: 0 }));'
+    answer ;;
   update)
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     add "{\"id\":\"$FAKE_ID\",\"body\":\"The text of the recovery.\"}"

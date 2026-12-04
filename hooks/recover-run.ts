@@ -394,8 +394,8 @@ export async function runRecovery(store: Store, { cwd, root = null, by, now = ne
     // A mark of an older kb with a size and no `logged` gets its log line here, as one with no size does.
     settle(store, marks.filter((mark) => !mark.logged), () => performance.now() - start < MEASURE_MS);
     for (const { mark, place } of pickSessions(store, allUnsaved(store), { cwd, root, by, room, now: now.getTime() })) {
-      // The limit is read again before each launch: the count is the one on disk, not the one at the start.
-      if (startedToday(store, now) >= cap) break;
+      // The limit and the count are read again before each launch, as the user can lower the limit during a run.
+      if (startedToday(store, now) >= store.config().recoverPerDay) break;
       const result = await recoverOne(store, mark, place, by, now);
       done.push({ session: mark.session, ...result });
       console.log(`${nowIso()} ${mark.session}: ${result.saved ? "saved" : "not saved"}, ${result.notes} notes${result.error ? `, ${result.error}` : ""}`);

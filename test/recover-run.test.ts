@@ -268,6 +268,17 @@ describe("the automatic recovery", () => {
     expect((await runRecovery(store, { cwd: dir, by: "now", now: new Date(2026, 0, 11, 9) })).map((d) => d.session)).toEqual(["s2"]);
   });
 
+  test("a limit lowered during a run stops the next launch", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    machineConfig(store, { recoverPerDay: 3 });
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    lost(store, "s2", dir, "2026-01-04T10:00:00Z");
+    process.env.FAKE_RECOVER = "limit";
+    expect((await runRecovery(store, { cwd: dir, by: "now" })).map((d) => d.session)).toEqual(["s1"]);
+    expect(unsaved(store)).toEqual(["s2"]);
+  });
+
   // A mark of an older kb has a size that is worth a recovery and no logged word. It must not wait forever.
   test("a measured mark of an older kb is recovered by itself", async () => {
     const store = tempStore();
