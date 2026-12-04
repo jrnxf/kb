@@ -1,6 +1,6 @@
-// `kb audit undo`: take back the last Apply of a scope. The Apply kept a receipt: for each note it
-// changed, the file before and after, with its place (notes/ or trash/). The undo does not look in
-// the store's history for the Apply, because a sync can squash or rewrite that commit.
+// `kb audit undo`: take back an Apply, the last one of a scope or the one with an id. Each Apply kept
+// a receipt: for each note it changed, the file before and after, with its place (notes/ or trash/).
+// The undo does not look in the store's history for the Apply, because a sync can squash or rewrite that commit.
 //
 // The undo converges, one note at a time. It reads each file of a note once and sorts it: as the
 // Apply found it, as the Apply left it, or other. A note as the Apply left it goes back. A note as
@@ -13,18 +13,18 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { type Applied, type AppliedNote, type NoteFile, bytesOf, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
+import { type Applied, type AppliedNote, type Audit, type NoteFile, bytesOf, findReceipt, lastReceipt, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type NewFile, type Store, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
-/** The page asked to undo an Apply that is not the last one of the scope. The server answers 409. */
+/** The page asked to undo an Apply that kb no longer keeps for the scope. The server answers 409. */
 export class StaleApplyError extends KbError {}
 
 /** The receipt once it is used: it keeps no note text, so the notes of the Apply do not stay in the audits file. */
-const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, notes: [], undone });
+const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, ...(applied.auto ? { auto: true as const } : {}), notes: [], undone });
 
 const inTrash = (state: NoteFile) => state.path.startsWith(`trash${sep}`);
 
@@ -47,19 +47,32 @@ interface Seen {
  */
 type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string; step?: string };
 
-export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
-  return underLock(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
+/**
+ * Take back an Apply. With only a scope, the last Apply of that scope. With an id, that Apply: in
+ * the scope when one is given (the page), or in any scope (`kb audit undo <id>`, from any folder).
+ */
+export function undoAudit(store: Store, scope: string | null, applyId?: string): UndoOutcome {
+  return underLock(store, `undo the Apply ${applyId ?? `of ${scope}`}`, () => undoLocked(store, scope, applyId));
 }
 
-function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome {
+function undoLocked(store: Store, given: string | null, applyId?: string): UndoOutcome {
   const all = readAll(store);
-  const audit = all[scope];
-  const applied = audit?.applied;
+  let audit: Audit | undefined;
+  let applied: Applied | undefined;
+  if (applyId === undefined) {
+    audit = given === null ? undefined : all[given];
+    applied = lastReceipt(audit);
+  } else {
+    ({ audit, applied } = findReceipt(all, applyId) ?? {});
+    if (given !== null && audit?.scope !== given) throw new StaleApplyError(`kb no longer keeps the Apply that this page shows for ${given}. Reload the page.`);
+  }
+  const scope = audit?.scope ?? given ?? "global";
   const nothing = (reason: string): UndoOutcome => ({ status: "nothing", scope, reason });
-  if (!audit || !applied) return nothing(`nothing to undo for ${scope}: kb has no Apply of its audit to take back`);
-  if (applyId !== undefined && applyId !== applied.id) throw new StaleApplyError(`the Apply that this page shows is not the last Apply of ${scope}. Reload the page.`);
-  if (applied.undone) return nothing(`nothing to undo for ${scope}: the last Apply was taken back at ${applied.undone.at}`);
+  if (!audit || !applied) return nothing(applyId === undefined ? `nothing to undo for ${scope}: kb has no Apply of its audit to take back` : `nothing to undo: kb keeps no Apply ${applyId}. A receipt lives ${store.config().trashDays} days.`);
+  if (applied.undone) return nothing(`nothing to undo for ${scope}: ${applyId === undefined ? "the last Apply" : `the Apply ${applyId}`} was taken back at ${applied.undone.at}`);
   refuseGitBusy(store, `undo the Apply of ${scope}`);
+  const receipts = audit.receipts!;
+  const place = receipts.indexOf(applied);
 
   const byId = new Map<string, Place[]>();
   for (const file of [...store.notes(), ...store.notes({ trashed: true })]) byId.set(file.id, [...(byId.get(file.id) ?? []), file]);
@@ -125,12 +138,12 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
       ...(settle.length > 0 ? [`settle the files of ${settle.map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
-    undone.left = `${left.join(", and ")}, then run kb audit undo again.`;
+    undone.left = `${left.join(", and ")}, then run kb audit undo ${applied.id} again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
-    audit.applied = { ...applied, notes: open, instructions, left: undone.left };
+    receipts[place] = { ...applied, notes: open, instructions, left: undone.left };
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
-    audit.applied = used(applied, undone);
+    receipts[place] = used(applied, undone);
   }
   writeAll(store, all);
   logWrites(store, "restore", restored);

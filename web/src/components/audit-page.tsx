@@ -724,7 +724,7 @@ function End({ data, picks, left, applying, error, onApply }: { data: AuditData;
 
 function Result({ result, scope }: { result: AuditResult; scope: string }) {
   const rows = resultGroups(result, "←");
-  // Undo takes back the last Apply of the scope, also one that an automatic run made. The audit and the notes reload after it.
+  // Undo takes back this Apply, also one that the weekly run made. The audit and the notes reload after it.
   const undo = useMutation({
     mutationFn: () => api.undoAudit(scope, result.applyId!),
     onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: auditQuery(scope).queryKey }), reloadPage()]),
@@ -779,6 +779,18 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
               </div>
             ))}
         </dl>
+        {result.skipped && result.skipped.length > 0 && (
+          <div className="mt-3 text-[12.5px] text-muted-foreground">
+            Left {result.skipped.length} {result.skipped.length === 1 ? "card" : "cards"}, since the note changed or left the store after the proposal:
+            <ul className="mt-1 grid gap-0.5">
+              {result.skipped.map(({ id, why }) => (
+                <li key={id} className="break-words">
+                  <code className="font-mono">{id}</code>: {why}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {result.requests.length > 0 && (
           <div className="mt-4 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
             <b className="font-semibold">Tell the agent it is applied.</b> It reads the result with <code>kb audit</code> and rewrites the {result.requests.length === 1 ? "note" : `${result.requests.length} notes`} you sent back:

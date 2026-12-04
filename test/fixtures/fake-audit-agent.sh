@@ -4,12 +4,35 @@
 kb audit > "$FAKE_OUT/status.txt" 2>&1
 pwd -P > "$FAKE_OUT/cwd.txt"
 printf '%s' "$KB_NO_SYNC" > "$FAKE_OUT/nosync.txt"
+printf '%s' "$CLAUDE_CODE_SHELL" > "$FAKE_OUT/shell.txt"
 # The arguments claude would get, one per NUL.
 printf '%s\0' "$@" > "$FAKE_OUT/args.bin"
 if git rev-parse 2>/dev/null; then echo repo; else echo none; fi > "$FAKE_OUT/git.txt"
+# The run folder, the one place where the agent may write.
+dir=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--add-dir" ] && dir="$arg"
+  prev="$arg"
+done
+printf '%s' "$dir" > "$FAKE_OUT/dir.txt"
+# The answer of `--output-format json`: one line at the end.
+answer() { printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","total_cost_usd":0.25,"num_turns":4}\n' "$1"; }
 case "$FAKE_AUDIT" in
-  propose) printf '%s' "$FAKE_ITEMS" | kb audit propose ;;
-  nothing) echo "every note still holds" ;;
+  propose)
+    printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
+    kb audit propose --file "$dir/proposal.json"
+    answer "saved" ;;
+  # The user proposes an audit of the scope while the weekly run reads the notes.
+  race)
+    printf '%s' "$FAKE_USER_ITEMS" > "$dir/user.json"
+    env -u KB_AUDIT_TOKEN -u KB_AUDIT_BASE kb audit propose --file "$dir/user.json"
+    printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
+    kb audit propose --file "$dir/proposal.json"
+    answer "saved" ;;
+  nothing) answer 'every note still holds\nkb-audit: nothing to propose' ;;
+  # Ends with code 0 and no proposal, as a run that was denied its tools does.
+  silent) answer 'I could not write the proposal file.' ;;
   slow) sleep 30 ;;
   *) echo "boom"; exit 3 ;;
 esac

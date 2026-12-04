@@ -56,8 +56,13 @@ export interface Audit {
   items: AuditItem[];
   /** Set by Apply. The page then shows the result, and the agent reads the requests. */
   result?: AuditResult;
-  /** The receipt of the last Apply of this scope, for `kb audit undo`. A new proposal keeps it. */
-  applied?: Applied;
+  /**
+   * The receipts of the Applies of this scope, oldest first, for `kb audit undo`. Each lives as
+   * long as the trash keeps notes. A new proposal keeps the ones that are not taken back.
+   */
+  receipts?: Applied[];
+  /** The token of the automatic run that wrote this proposal. Only that run applies it by itself. */
+  auto?: string;
 }
 
 /**
@@ -80,12 +85,14 @@ export interface AppliedNote {
 }
 
 /**
- * The receipt of the last Apply of a scope. An undo needs nothing else: not the store's history,
- * which a sync can squash or rewrite.
+ * The receipt of an Apply. An undo needs nothing else: not the store's history, which a sync can
+ * squash or rewrite.
  */
 export interface Applied {
-  /** Random, one for each Apply. The page names it in an undo, so a page that shows an older Apply cannot take back a newer one. */
+  /** Random, one for each Apply. The page and `kb audit undo <id>` name it, so an undo takes back exactly that Apply. */
   id: string;
+  /** Set for an Apply that the weekly run made by itself. */
+  auto?: true;
   /** The time of the Apply, as in its result. */
   at: string;
   /** Set before the Apply writes its first file, and cleared after its commit. An undo treats a pending receipt as any other. */
@@ -106,29 +113,67 @@ const FILE = "audits.json";
 
 const DAY_MS = 86_400_000;
 
-const readRaw = (store: Store): Record<string, Audit> => {
+/** An audits file of an older kb has one receipt per scope, in `applied`. It becomes the list. */
+type Stored = Audit & { applied?: Applied };
+
+const readRaw = (store: Store): Record<string, Stored> => {
   try {
-    return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
+    return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Stored>;
   } catch {
     return {};
   }
 };
 
 /** A receipt lives as long as the trash keeps notes (`trashDays`): a note that an undo needs may be in the trash until then. */
-const expired = (store: Store, applied: Applied | undefined) => applied !== undefined && Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
+const expired = (store: Store, applied: Applied) => Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
+
+/**
+ * What the audit of a scope is now, in one string: when it was proposed and when it was applied.
+ * The weekly run saves its proposal only while this is as it was when the run started.
+ */
+export const auditBase = (audit: Audit | undefined): string => `${audit?.created ?? ""}|${audit?.result?.at ?? ""}`;
 
 /** The audits of this machine, without a receipt that is older than the trash keeps notes. */
 export function readAll(store: Store): Record<string, Audit> {
   const all = readRaw(store);
-  for (const audit of Object.values(all)) if (expired(store, audit.applied)) delete audit.applied;
+  for (const audit of Object.values(all)) {
+    const receipts = [...(audit.receipts ?? []), ...(audit.applied ? [audit.applied] : [])].filter((each) => !expired(store, each));
+    delete audit.applied;
+    if (receipts.length > 0) audit.receipts = receipts;
+    else delete audit.receipts;
+  }
   return all;
 }
 
 /** Delete the expired receipts from the audits file, so their note text does not outlive the trash. */
 export function dropExpiredReceipts(store: Store): void {
-  if (!Object.values(readRaw(store)).some((audit) => expired(store, audit.applied))) return;
+  if (!Object.values(readRaw(store)).some((audit) => audit.applied || audit.receipts?.some((each) => expired(store, each)))) return;
   // The lock keeps an Apply or an undo from writing the file at the same time.
   store.withGitLock(() => writeAll(store, readAll(store)));
+}
+
+/** The receipt of the last Apply of an audit. */
+export const lastReceipt = (audit: Audit | undefined): Applied | undefined => audit?.receipts?.at(-1);
+
+/** The receipt with this id, in any scope. */
+export function findReceipt(all: Record<string, Audit>, id: string): { audit: Audit; applied: Applied } | undefined {
+  for (const audit of Object.values(all)) {
+    const applied = audit.receipts?.find((each) => each.id === id);
+    if (applied) return { audit, applied };
+  }
+  return undefined;
+}
+
+/**
+ * Why no new Apply of the scope may start: an Apply that stopped half way, or an undo that could
+ * not finish. A new Apply on top would mix its receipt with the open one.
+ */
+export function blockedBy(audit: Audit | undefined): string | undefined {
+  for (const each of audit?.receipts ?? []) {
+    if (each.left) return `the undo of the Apply ${each.id} of ${audit!.scope} is not finished: ${each.left}`;
+    if (each.pending) return `the Apply ${each.id} of ${audit!.scope} stopped half way. Run kb audit undo ${each.id} first, then Apply again.`;
+  }
+  return undefined;
 }
 
 export function writeAll(store: Store, audits: Record<string, Audit>): void {
@@ -160,7 +205,7 @@ export function readAudit(store: Store, scope: string): Audit | undefined {
 const rev = (note: StoredNote): string => createHash("sha256").update(readFileSync(note.path)).digest("hex").slice(0, 16);
 
 /** The notes of the store that are active now, by id. */
-const activeNotes = (store: Store) => new Map(store.notes().map((n) => [n.id, n]));
+export const activeNotes = (store: Store) => new Map(store.notes().map((n) => [n.id, n]));
 
 /**
  * A proposal fits only the notes it was written for. It is live while every note on its card is
@@ -174,7 +219,7 @@ function drift(item: AuditItem, active: Map<string, StoredNote>): string | undef
   }
   return undefined;
 }
-const live = (item: AuditItem, active: Map<string, StoredNote>) => drift(item, active) === undefined;
+export const live = (item: AuditItem, active: Map<string, StoredNote>) => drift(item, active) === undefined;
 
 /** The scopes that have an audit with picks still to make: not applied, and with at least one card left. */
 export function openAudits(store: Store): string[] {
@@ -191,8 +236,12 @@ const text = (value: unknown, field: string, i: number): string | undefined => {
   return value;
 };
 
-/** Check the agent's proposal against the store, and save it. It replaces an earlier audit of the scope. */
-export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audit {
+/**
+ * Check the agent's proposal against the store, and save it. It replaces an earlier audit of the
+ * scope. `auto` is the token of the automatic run: it saves the proposal only while `may` says yes,
+ * under the lock, so a user's proposal or picks of the meantime stay.
+ */
+export function proposeAudit(store: Store, input: unknown, repo: RepoInfo, auto?: { token: string; may: (old: Audit | undefined) => string | undefined }): Audit {
   const raw = input as { items?: unknown } | null;
   if (raw === null || typeof raw !== "object" || !Array.isArray(raw.items)) throw new KbError('kb audit propose reads {"items": [...]}, from --file <path> or on stdin');
   const scope = repo.scope ?? "global";
@@ -257,8 +306,10 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audi
   // an Apply or an undo from writing its receipt between this read and this write.
   return underLock(store, `save the audit of ${scope}`, () => {
     const all = readAll(store);
-    const applied = all[scope]?.applied;
-    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
+    const why = auto?.may(all[scope]);
+    if (why) throw new KbError(why);
+    const receipts = (all[scope]?.receipts ?? []).filter((each) => !each.undone);
+    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(receipts.length > 0 ? { receipts } : {}), ...(auto ? { auto: auto.token } : {}) };
     all[scope] = audit;
     writeAll(store, all);
     return audit;
@@ -330,7 +381,7 @@ export function auditData(store: Store, scope: string): AuditData {
     // The page counts the hidden notes that this audit can give a line. The limit is characters, so it gets sizes, not places.
     index: { lines: budget.index.lines, hidden: budget.makeRoomFor.length, room: budget.room, others: budget.globalAudit ? 0 : budget.index.hidden - budget.makeRoomFor.length },
     hidden: budget.makeRoomFor.map((id) => ({ id, chars: rows.get(id)!.chars })),
-    result: audit.result && withUndo(audit.result, audit.applied),
+    result: audit.result && withUndo(audit.result, audit.receipts),
   };
 }
 
@@ -341,10 +392,10 @@ export const canUndo = (applied: Applied | undefined) => applied !== undefined &
  * The result as the page gets it: with whether its Undo button shows, and what an undo did. A result
  * names the receipt of the Apply that made it, so an Apply that changed nothing shows no Undo for an earlier one.
  */
-const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult =>
-  result.applyId !== undefined && applied?.id === result.applyId
-    ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}), ...(applied.left ? { left: applied.left } : {}) }
-    : { ...result, undoable: false };
+function withUndo(result: AuditResult, receipts: Applied[] | undefined): AuditResult {
+  const applied = result.applyId === undefined ? undefined : receipts?.find((each) => each.id === result.applyId);
+  return applied ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}), ...(applied.left ? { left: applied.left } : {}) } : { ...result, undoable: false };
+}
 
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.
@@ -356,19 +407,36 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
   return underLock(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
 }
 
-function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
+/**
+ * The automatic Apply of the weekly run: it takes each card that one undo can take back (a rewrite,
+ * a merge, a trash, a keep), and leaves the promote cards open for the user, as a proposal of their
+ * own. It applies only the proposal of the run with this token. A rewrite or a merge marks the note
+ * (Note.rewritten_by_audit) and keeps a mark of a note that no person read.
+ */
+export function applyAuto(store: Store, scope: string, token: string): AuditResult {
+  return underLock(store, `apply the audit of ${scope}`, () => {
+    const audit = readAll(store)[scope];
+    if (audit?.auto !== token || audit.result) throw new KbError(`the audit of ${scope} changed after the automatic run proposed it`);
+    const picks = audit.items.filter((item) => item.action !== "promote").map((item) => ({ id: item.id, action: item.action }));
+    return applyLocked(store, scope, { picks }, token);
+  });
+}
+
+function applyLocked(store: Store, scope: string, input: unknown, auto?: string): AuditResult {
   refuseGitBusy(store, `apply the audit of ${scope}`);
   const all = readAll(store);
   const audit = all[scope];
   if (!audit) throw new KbError(`no audit for ${scope}`);
-  if (audit.applied?.left) throw new KbError(`the undo of the last Apply of ${scope} is not finished: ${audit.applied.left}`);
-  if (audit.applied?.pending) throw new KbError(`the last Apply of ${scope} stopped half way. Run kb audit undo first, then Apply again.`);
+  const blocked = blockedBy(audit);
+  if (blocked) throw new KbError(blocked);
   if (audit.result) throw new KbError("this audit is applied already. Run /kb:audit again for a new one.");
   const picks = (input as { picks?: unknown } | null)?.picks;
   if (!Array.isArray(picks)) throw new KbError('apply takes {"picks": [...]}');
   const items = new Map(audit.items.map((item) => [item.id, item]));
   const active = activeNotes(store);
   const result: AuditResult = { at: nowIso(), rewritten: [], merged: [], trashed: [], kept: [], checked: [], requests: [], promoted: [] };
+  const skipped: { id: string; why: string }[] = [];
+  const id = randomBytes(6).toString("hex");
   const done = new Set<string>();
   const now = nowIso();
   // The agent read the code at the head of the audit, so the hashes are of the files at that commit, not of the files now.
@@ -388,14 +456,19 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   let target: InstructionsFile | undefined;
   const promotedTo = () => fileName((target ??= instructionsFor(store, audit.scope, audit.root)));
 
-  const plan = (picks as AuditPick[]).map((pick, i) => {
+  const planned = (picks as AuditPick[]).map((pick, i) => {
     if (pick === null || typeof pick !== "object" || typeof pick.id !== "string") throw new KbError(`picks[${i}]: needs an id`);
     const item = items.get(pick.id);
     if (!item) throw new KbError(`picks[${i}]: ${pick.id} is not in this audit`);
     if (done.has(pick.id)) throw new KbError(`picks[${i}]: ${pick.id} is picked twice`);
     done.add(pick.id);
+    // A card whose note left or changed after the proposal is left, as the page leaves it: its text
+    // could overwrite a newer edit. The other picks go on.
     const changed = drift(item, active);
-    if (changed) throw new KbError(`${changed}. Reload the page, or run /kb:audit again.`);
+    if (changed) {
+      skipped.push({ id: pick.id, why: changed });
+      return null;
+    }
     const note = active.get(pick.id)!;
     // A promote card offers no rewrite: its text is the rule.
     const allowed = item.action === "promote" ? ["promote", "keep", "ask", "trash"] : ["rewrite", "trash", "keep", "ask", ...(item.merge ? ["merge"] : [])];
@@ -420,18 +493,24 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     const checked = pick.action === "keep" && !item.merge && (pick.checked === true || item.checked === true);
     // The note that stays loads where each merged note loaded, so it takes the triggers of all of them.
     const triggers = [...new Set([note, ...partners].flatMap((each) => each.triggers ?? []))];
-    // A checked keep, a rewrite and a merge are a person's review, so each also confirms a note that kb wrote by itself.
-    const confirmed = { unconfirmed: undefined, unconfirmed_by: undefined };
+    // A checked keep, a rewrite and a merge in the page are a person's review, so each also confirms a
+    // note that kb wrote by itself, and ends the mark of an automatic rewrite. Any keep in the page
+    // ends that mark: a person saw the note. The automatic Apply is no person's review: it confirms
+    // nothing, and marks the note it rewrites or merges with its id.
+    const confirmed = auto ? {} : { unconfirmed: undefined, unconfirmed_by: undefined, rewritten_by_audit: undefined };
+    const rewrote = auto ? { rewritten_by_audit: id } : confirmed;
     const fields: Partial<Note> | null =
-      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note), ...confirmed } : null)
-      : pick.action === "rewrite" ? { ...text, last_verified: now, ...verifiedAt(note), ...confirmed }
-      : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...confirmed, ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
+      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note), ...confirmed } : !auto && note.rewritten_by_audit ? { rewritten_by_audit: undefined } : null)
+      : pick.action === "rewrite" ? { ...text, last_verified: now, ...verifiedAt(note), ...rewrote }
+      : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...rewrote, ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
       : null;
     const moving = pick.action === "promote" ? [note, ...partners] : [];
     // A moved note keeps the lines of its rule, so an undo of any Apply can tell that it still needs them.
     const written = fields ? [next(note, fields, i)] : moving.map((each) => next(each, { promoted_to: promotedTo(), promoted_rule: rule!.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) }, i));
     return { pick, item, note, checked, written, rule, leaving };
   });
+  const plan = planned.filter((each) => each !== null);
+  if (skipped.length > 0) result.skipped = skipped;
 
   // Each note as the Apply finds it and as it leaves it. A note is written where its file is, also
   // when a rename gave it a name that is not its id. A trash writes the file as `Store.move` does.
@@ -504,18 +583,20 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     }
   }
 
-  // An Apply that changes no byte keeps the receipt of the last Apply that did.
+  // An Apply that changes no byte adds no receipt.
+  const receipts = (audit.receipts = [...(audit.receipts ?? [])]);
+  const at = receipts.length;
   if (notes.length > 0 || rules) {
-    const applied: Applied = { id: randomBytes(6).toString("hex"), at: result.at, notes, ...(instructions ? { instructions: { ...instructions, written: true } } : {}) };
+    const applied: Applied = { id, at: result.at, ...(auto ? { auto: true as const } : {}), notes, ...(instructions ? { instructions: { ...instructions, written: true } } : {}) };
     result.applyId = applied.id;
     // The receipt goes first, marked pending. A crash at any later point leaves each file as it was
     // or as the Apply leaves it, and `kb audit undo` puts it back from the receipt.
-    audit.applied = { ...applied, pending: true, ...(instructions ? { instructions } : {}) };
+    receipts[at] = { ...applied, pending: true, ...(instructions ? { instructions } : {}) };
     writeAll(store, all);
     if (rules) {
       writeInstructions(rules.file, rules.content);
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
-      audit.applied = { ...applied, pending: true };
+      receipts[at] = { ...applied, pending: true };
       writeAll(store, all);
     }
     for (const { before, after } of notes) {
@@ -527,13 +608,20 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
         store.track(join(store.home, before.path));
       }
     }
-    afterWrite(store, `kb: apply the audit of ${scope}\n\nkb-apply: ${applied.id}`);
-    audit.applied = applied;
+    afterWrite(store, `kb: ${auto ? "apply the weekly audit" : "apply the audit"} of ${scope}\n\nkb-apply: ${applied.id}`);
+    receipts[at] = applied;
   }
-  audit.result = result;
+  if (receipts.length === 0) delete audit.receipts;
+  // The promote cards that the automatic Apply left wait for the user, as an open proposal.
+  const waiting = auto ? audit.items.filter((item) => item.action === "promote" && live(item, activeNotes(store))) : [];
+  if (waiting.length > 0) {
+    all[scope] = { scope, root: audit.root, head: audit.head, created: audit.created, items: waiting, ...(audit.receipts ? { receipts: audit.receipts } : {}) };
+  } else {
+    audit.result = result;
+  }
   writeAll(store, all);
   logWrites(store, "update", [...result.rewritten, ...result.merged.map((m) => m.kept), ...result.promoted!]);
   logWrites(store, "trash", [...result.merged.flatMap((m) => m.trashed), ...result.trashed]);
   logWrites(store, "verify", result.checked);
-  return withUndo(result, audit.applied);
+  return withUndo(result, audit.receipts);
 }

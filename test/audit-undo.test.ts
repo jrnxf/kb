@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
+import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, lastReceipt, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import { tidyTrash } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
@@ -61,7 +61,7 @@ describe("kb audit undo", () => {
     const result = applyAudit(store, "global", { picks });
     expect(result.undoable).toBe(true);
     expect(snapshot(store, file)).not.toBe(before);
-    expect(readAudit(store, "global")!.applied!.pending).toBeUndefined();
+    expect(lastReceipt(readAudit(store, "global"))!.pending).toBeUndefined();
 
     const outcome = undoAudit(store, "global");
     expect(outcome).toMatchObject({ status: "undone", undone: { kept: [], instructions: { removed: 2, gone: 0, kept: 0 } } });
@@ -70,7 +70,7 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
     expect(auditData(store, "global").result).toMatchObject({ undoable: false, undone: { notes: expect.arrayContaining(["a", "b", "c", "d", "e"]) } });
     // The used receipt keeps no note text.
-    expect(readAudit(store, "global")!.applied!.notes).toEqual([]);
+    expect(lastReceipt(readAudit(store, "global"))!.notes).toEqual([]);
 
     expect(undoAudit(store, "global")).toMatchObject({ status: "nothing", reason: expect.stringContaining("taken back") });
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
@@ -79,11 +79,11 @@ describe("kb audit undo", () => {
   test("an Apply that changes no byte keeps the receipt of the last Apply that did", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const receipt = readAudit(store, "global")!.applied!.id;
+    const receipt = lastReceipt(readAudit(store, "global"))!.id;
     putNote(store, { id: "x1", kind: "convention", body: "x1" });
     proposeAudit(store, { items: [{ id: "x1", action: "keep", why: "x" }] }, GLOBAL);
     applyAudit(store, "global", { picks: [{ id: "x1", action: "keep" }] });
-    expect(readAudit(store, "global")!.applied!.id).toBe(receipt);
+    expect(lastReceipt(readAudit(store, "global"))!.id).toBe(receipt);
 
     expect(undoAudit(store, "global").status).toBe("undone");
     expect(store.find("a")!.body.trim()).toBe("body of a");
@@ -191,7 +191,7 @@ describe("kb audit undo", () => {
     expect(files).not.toBe(zero);
     expect(sh(store.home, "git", "rev-parse", "HEAD")).toBe(head);
     expect(readAudit(store, "global")!.result).toBeUndefined();
-    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+    expect(lastReceipt(readAudit(store, "global"))!.undone).toBeUndefined();
   });
 
   test("a receipt older than the trash keeps notes is deleted from the audits file", () => {
@@ -199,12 +199,12 @@ describe("kb audit undo", () => {
     applyAudit(store, "global", { picks });
     const path = store.statePath("audits.json");
     const all = JSON.parse(readFileSync(path, "utf8"));
-    all.global.applied.at = daysAgo(40);
+    all.global.receipts[0].at = daysAgo(40);
     writeFileSync(path, JSON.stringify(all));
-    expect(readAudit(store, "global")!.applied).toBeUndefined();
+    expect(lastReceipt(readAudit(store, "global"))).toBeUndefined();
 
     tidyTrash(store);
-    expect(JSON.parse(readFileSync(path, "utf8")).global.applied).toBeUndefined();
+    expect(JSON.parse(readFileSync(path, "utf8")).global.receipts).toBeUndefined();
   });
 
   test("an Apply stops while the last Apply is pending, before any write, and the undo still works", () => {
@@ -213,12 +213,12 @@ describe("kb audit undo", () => {
     applyAudit(store, "global", { picks });
     const path = store.statePath("audits.json");
     const all = JSON.parse(readFileSync(path, "utf8"));
-    all.global.applied.pending = true;
+    all.global.receipts[0].pending = true;
     writeFileSync(path, JSON.stringify(all));
     proposeAudit(store, { items: [{ id: "e", action: "rewrite", why: "x", body: "the new body of e" }] }, GLOBAL);
     const applied = snapshot(store, file);
 
-    expect(() => applyAudit(store, "global", { picks: [{ id: "e", action: "rewrite" }] })).toThrow("stopped half way. Run kb audit undo first");
+    expect(() => applyAudit(store, "global", { picks: [{ id: "e", action: "rewrite" }] })).toThrow(/stopped half way\. Run kb audit undo \w+ first/);
     expect(snapshot(store, file)).toBe(applied);
     expect(undoAudit(store, "global").status).toBe("undone");
     expect(snapshot(store, file)).toBe(before);
@@ -275,7 +275,7 @@ describe("a stopped Apply or undo converges", () => {
     try {
       const { store, picks } = bigStore(300);
       applyAudit(store, "global", { picks });
-      const notes = readAudit(store, "global")!.applied!.notes;
+      const notes = lastReceipt(readAudit(store, "global"))!.notes;
       expect(notes.length).toBe(300);
 
       const first = notes[0]!;
@@ -306,7 +306,7 @@ describe("a stopped Apply or undo converges", () => {
       writeFileSync(script, `import { applyAudit } from ${JSON.stringify(join(ROOT, "cli/audit.ts"))};\nimport { Store } from ${JSON.stringify(join(ROOT, "cli/store.ts"))};\napplyAudit(new Store(), "global", { picks: ${JSON.stringify(picks)} });\n`);
       const path = join(store.home, "notes/global/n000.md");
       await killWhen([script], store, () => readFileSync(path, "utf8").includes("new body of n000"));
-      const receipt = readAudit(store, "global")!.applied!;
+      const receipt = lastReceipt(readAudit(store, "global"))!;
       expect(receipt.pending).toBe(true);
       expect(atAfter(store, receipt.notes)).toBeLessThan(300);
 
@@ -356,7 +356,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
   test("a note written between the undo's read and its write is not deleted", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const a = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "a")!;
+    const a = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "a")!;
     const path = join(store.home, a.before.path);
     // A killed undo put a back already. Then, while the next undo reads it, a writer puts the Apply's text there again.
     writeFileSync(path, textOf(a.before));
@@ -378,7 +378,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
   test("a trash that stopped half way and an edit of both copies: both stay and are named", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const b = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const trash = join(store.home, b.after.path);
     const edited = textOf(b.before).replace("body of b", "body of b, edited on another clone");
@@ -388,7 +388,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
 
     const first = undoAudit(store, "global");
     expect(filesOf(store, "b").sort()).toEqual([b.before.path, b.after.path].sort());
-    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+    expect(lastReceipt(readAudit(store, "global"))!.undone).toBeUndefined();
     expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("2 files have this id") }], left: expect.stringContaining("b") } });
   });
 
@@ -429,7 +429,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
     const applied = readFileSync(file, "utf8");
     // The Apply stopped between its write of the file and the mark: kb cannot tell its rules from the user's.
     const all = readAll(store);
-    all.global!.applied = { ...all.global!.applied!, pending: true, instructions: { ...all.global!.applied!.instructions!, written: undefined } };
+    all.global!.receipts![0] = { ...all.global!.receipts![0]!, pending: true, instructions: { ...all.global!.receipts![0]!.instructions!, written: undefined } };
     writeAll(store, all);
 
     const outcome = undoAudit(store, "global");
@@ -491,7 +491,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
 
     const outcome = undoAudit(store, "global");
     expect(outcome).toMatchObject({ status: "undone", undone: { notes: expect.arrayContaining(["a", "b", "c", "d", "e"]), instructions: { error: expect.any(String) }, left: expect.stringContaining("kb can read and write") } });
-    expect(readAudit(store, "global")!.applied).toMatchObject({ notes: [], left: expect.any(String) });
+    expect(lastReceipt(readAudit(store, "global"))).toMatchObject({ notes: [], left: expect.any(String) });
     // The page still loads, with the Undo button and the step left.
     expect(auditData(store, "global")).toMatchObject({ cards: [], result: { undoable: true, left: expect.stringContaining("kb can read and write") } });
     proposeAudit(store, { items: [{ id: "e", action: "rewrite", why: "x", body: "the new body of e" }] }, GLOBAL);
@@ -501,7 +501,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
     writeFileSync(file, applied);
     expect(undoAudit(store, "global")).toMatchObject({ status: "undone", undone: { instructions: { removed: 2 } } });
     expect(readFileSync(file, "utf8")).toBe(RULES);
-    expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+    expect(lastReceipt(readAudit(store, "global"))!.undone).toBeDefined();
   });
 
   test("an Apply that changes no byte, in the same second as the last one, shows no Undo", () => {
@@ -511,7 +511,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
     proposeAudit(store, { items: [{ id: "x1", action: "keep", why: "x" }] }, GLOBAL);
     const result = applyAudit(store, "global", { picks: [{ id: "x1", action: "keep" }] });
     const all = readAll(store);
-    all.global!.applied!.at = result.at;
+    all.global!.receipts![0]!.at = result.at;
     writeAll(store, all);
     expect(auditData(store, "global").result?.undoable).toBe(false);
   });
@@ -562,7 +562,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
   test("a file with the note's id that appears at the restore target is not overwritten, and the next undo deletes neither copy", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const b = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const theirs = textOf(b.before).replace("body of b", "body of b, written by another clone");
     // Another writer creates the file right after the undo looked for it.
@@ -582,13 +582,13 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(active, "utf8")).toBe(theirs);
     expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
     expect(second).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining(`delete ${b.after.path}`) }] } });
-    expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
+    expect(lastReceipt(readAudit(store, "global"))!.notes.map((note) => note.id)).toEqual(["b"]);
   });
 
   test("a trash copy edited while the undo restores it is not deleted", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const b = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const trash = join(store.home, b.after.path);
     const edited = textOf(b.after).replace("body of b", "body of b, edited in the trash");
@@ -648,7 +648,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(lstatSync(file).isSymbolicLink()).toBe(true);
     expect(readFileSync(elsewhere, "utf8")).toBe(applied);
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, error: expect.stringContaining(elsewhere.split("/").slice(-2).join("/")) }, left: expect.any(String) } });
-    expect(readAudit(store, "global")!.applied!.instructions?.splices).toHaveLength(2);
+    expect(lastReceipt(readAudit(store, "global"))!.instructions?.splices).toHaveLength(2);
   });
 
   test("a rule that a repo note moved to the same file stays when the global Apply is undone", () => {
@@ -703,7 +703,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
   test("a restored file that another writer replaces before the trash copy goes keeps the trash copy", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const b = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const theirs = "a file of another writer\n";
     // Right after the link puts the note at its path, another writer puts its own file there.
@@ -716,13 +716,13 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(active, "utf8")).toBe(theirs);
     expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining(b.after.path) }] } });
-    expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
+    expect(lastReceipt(readAudit(store, "global"))!.notes.map((note) => note.id)).toEqual(["b"]);
   });
 
   test("on a file system with no hard links, the note stays in the trash and the receipt waits", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
-    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const b = lastReceipt(readAudit(store, "global"))!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const linkSync = (() => {
       throw Object.assign(new Error("links are not supported"), { code: "ENOTSUP" });
@@ -732,9 +732,9 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(existsSync(active)).toBe(false);
     expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("no hard links") }] } });
-    expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
-    const left = readAudit(store, "global")!.applied!.left!;
-    expect(left).toBe(`put b back with mv -n '${store.statePath("undo-b.md")}' '${active}', then run kb audit undo again.`);
+    expect(lastReceipt(readAudit(store, "global"))!.notes.map((note) => note.id)).toEqual(["b"]);
+    const left = lastReceipt(readAudit(store, "global"))!.left!;
+    expect(left).toBe(`put b back with mv -n '${store.statePath("undo-b.md")}' '${active}', then run kb audit undo ${lastReceipt(readAudit(store, "global"))!.id} again.`);
 
     // The user runs the step as the receipt gives it. The copy has the receipt's bytes, so the next undo closes the receipt.
     sh(store.home, "sh", "-c", left.slice(left.indexOf("mv -n "), left.indexOf(", then")));

@@ -46,8 +46,10 @@ export interface AuditRunState {
   log: string;
   status: "running" | "proposed" | "nothing" | "failed";
   cards?: number;
-  /** The last lines the agent wrote, when it ended with no proposal. */
+  /** What the agent said last, when it ended with no proposal. */
   said?: string;
+  /** Set for the weekly run that a session start began. */
+  auto?: true;
   /** What starting an audit costs, for the user to read. Only the answer to a start has it. */
   notice?: string;
 }
@@ -135,7 +137,9 @@ export interface AuditResult {
   requests: { id: string; request: string }[];
   /** Notes whose rule moved to an instruction file. An audit applied by an older kb has no list. */
   promoted?: string[];
-  /** The id of this Apply. The page sends it with an undo, so a page that shows an older Apply cannot take back a newer one. */
+  /** Cards that the Apply left: a note on the card left the store or changed after the proposal, so its text no longer fits. */
+  skipped?: { id: string; why: string }[];
+  /** The id of this Apply. The page sends it with an undo, so the undo takes back this Apply and no other. */
   applyId?: string;
   /** True while `kb audit undo` can take this Apply back: the page shows its Undo button. */
   undoable?: boolean;

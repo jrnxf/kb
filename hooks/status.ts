@@ -6,6 +6,7 @@
 //
 // An item is a fact for the user. No item is a sentence that the agent is asked to say.
 
+import { blockedBy, lastReceipt, openAudits, readAudit } from "../cli/audit.ts";
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
 import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
@@ -14,6 +15,7 @@ import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from ".
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
 import type { Store } from "../cli/store.ts";
 import type { Window } from "../cli/window.ts";
+import { FAILURES, failedOut, readState as readAutoState } from "./audit-auto.ts";
 import { autoMemoryState, memoryFix } from "./auto-memory.ts";
 import { ELSEWHERE_FLOOR, lostSessions } from "./unsaved-notice.ts";
 
@@ -169,10 +171,53 @@ const recoverRules: Kind = {
   },
 };
 
+/** The cards of an audit of this scope that wait for the user's picks: a proposal of the user, or the promote cards that the weekly run left. */
+const auditOpen: Kind = {
+  id: "audit-open",
+  part: "wait",
+  find({ store, repo }) {
+    const scope = repo.scope ?? "global";
+    const audit = readAudit(store, scope);
+    if (!audit || audit.result || !openAudits(store).includes(scope)) return [];
+    const n = audit.items.length;
+    const rules = audit.items.every((item) => item.action === "promote");
+    const what = rules ? `${count(n, "rule")} from the weekly audit ${n === 1 ? "waits" : "wait"} for your yes before kb moves ${n === 1 ? "it" : "them"} to an instruction file.` : `The audit of ${scope} has ${count(n, "card")} that ${n === 1 ? "waits" : "wait"} for your picks.`;
+    return [{ kind: "audit-open", part: "wait", what, command: "kb audit (it prints the page link)" }];
+  },
+};
+
+/** An Apply of this scope that stopped half way, or an undo that is not finished: no Apply, by the user or by itself, starts until it is settled. */
+const auditBlocked: Kind = {
+  id: "audit-blocked",
+  part: "wait",
+  find({ store, repo }) {
+    const audit = readAudit(store, repo.scope ?? "global");
+    const why = blockedBy(audit);
+    const id = lastReceipt(audit)?.id;
+    return why && id ? [{ kind: "audit-blocked", part: "wait", what: why, command: `kb audit undo ${id}` }] : [];
+  },
+};
+
+/** A scope whose weekly audit failed too often in a row. kb does not run it again by itself until the user audits it. */
+const auditFailed: Kind = {
+  id: "audit-failed",
+  part: "wait",
+  find({ store, repo }) {
+    const state = readAutoState(store);
+    const scopes = [...new Set([repo.scope ?? "global", "global"])];
+    return scopes.flatMap((scope) => {
+      const error = failedOut(state, scope, readAudit(store, scope));
+      return error ? [{ kind: "audit-failed", part: "wait" as const, what: `The weekly audit of ${scope} failed ${FAILURES} times in a row: ${error}`, command: scope === "global" ? "/kb:audit, run outside any repo" : "/kb:audit" }] : [];
+    });
+  },
+};
+
+/** Stale notes. While the weekly audit runs by itself (auditEveryDays above 0), they wait for it, not for the user. */
 const stale: Kind = {
   id: "stale",
   part: "wait",
-  find({ staleNotes }) {
+  find({ store, staleNotes }) {
+    if (store.config().auditEveryDays > 0) return [];
     const stale = staleNotes();
     if (!stale || stale.notes <= STALE_ABOVE) return [];
     // A count made now is newer than the digest line of the start, so the item says so.
@@ -248,7 +293,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditFailed, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must

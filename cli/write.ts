@@ -128,7 +128,7 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * `op` names the receipt, which `kb revert` takes. When the receipt or the lock fails, nothing is written.
  * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
  * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
- * `confirm`: a person made the change, in the page, so it ends the mark.
+ * `confirm`: a person made the change, in the page, so it ends the mark, and the mark of an automatic audit rewrite (Note.rewritten_by_audit).
  */
 export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
   let written: { id: string; path: string; op?: string };
@@ -165,7 +165,7 @@ const changesContent = (note: Note, existing: Note) => CONTENT_FIELDS.some((fiel
 /** The note that an update makes: the given fields merged over the active note. Nothing is written. */
 function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false): { note: Note; existing: StoredNote } {
   // Only kb sets or ends the mark of a note that no person read: the mark from a writer is left out.
-  const { unconfirmed: _mark, unconfirmed_by: _by, ...input } = given;
+  const { unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...input } = given;
   const existing = store.notes().find((n) => n.id === input.id);
   if (!existing) throw new KbError(`no active note with id "${input.id}"`);
   rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
@@ -180,6 +180,7 @@ function buildUpdate(store: Store, given: Record<string, unknown> & { id: string
   } else if (confirm) {
     delete merged.unconfirmed;
     delete merged.unconfirmed_by;
+    delete merged.rewritten_by_audit;
   }
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
   // Only a change of content says that somebody looked at the fact again. A trigger says when the

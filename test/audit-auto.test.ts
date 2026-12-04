@@ -1,0 +1,179 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { applyAudit, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
+import { AGENT_ENV } from "../cli/audit-run.ts";
+import type { RepoInfo } from "../cli/scope.ts";
+import type { Store } from "../cli/store.ts";
+import { due, runAutoAudit } from "../hooks/audit-auto.ts";
+import { daysAgo, kb, logged, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+
+const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
+const FAKE = join(import.meta.dir, "fixtures", "fake-audit-agent.sh");
+const RULES = "# Rules\n\n## Style\n";
+const STALE = { stale: 6, hidden: 0 };
+
+const ITEMS = [
+  { id: "a", action: "rewrite", why: "The flag is now --repo.", body: "the new body of a" },
+  { id: "b", action: "trash", why: "PR #12 is merged." },
+  { id: "c", action: "promote", why: "The user stated it.", rule: "- Keep sentences short.", section: "Style" },
+  { id: "d", action: "keep", checked: true, why: "I read cli/serve.ts." },
+];
+
+function setup() {
+  const store = tempStore();
+  sh(store.home, "git", "init", "-q", "-b", "main");
+  for (const id of ["a", "b", "c", "d"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
+  const file = join(tempDir(), "CLAUDE.md");
+  writeFileSync(file, RULES);
+  machineConfig(store, { globalInstructions: file, sync: false });
+  sh(store.home, "git", "add", "-A");
+  sh(store.home, "git", "commit", "-q", "-m", "init");
+  return { store, file };
+}
+
+const bytes = (store: Store, id: string) => readFileSync(store.find(id)!.path);
+
+/** One weekly run of the global notes, with the fake agent in place of claude. */
+async function weekly(store: Store, fake: string, extra: Record<string, string> = {}) {
+  const env: Record<string, string> = { [AGENT_ENV]: FAKE, FAKE_AUDIT: fake, FAKE_OUT: tempDir(), FAKE_ITEMS: JSON.stringify({ items: ITEMS }), ...extra };
+  const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  try {
+    return await runAutoAudit(store, { scope: "global", root: null, signal: STALE });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value);
+  }
+}
+
+describe("the weekly audit", () => {
+  test("applies the picks that one undo takes back, leaves the promote, says what it did, and one undo by id takes it all back", async () => {
+    const { store, file } = setup();
+    const before = Object.fromEntries(["a", "b", "c", "d"].map((id) => [id, bytes(store, id)]));
+    const outcome = await weekly(store, "propose");
+    expect(outcome).toMatchObject({ scope: "global", status: "applied", cost: 0.25 });
+    const id = outcome.applyId!;
+
+    // The rewrite stays in the index, with the mark of the run. The trash is done.
+    expect(store.find("a")).toMatchObject({ body: "the new body of a", rewritten_by_audit: id });
+    expect(store.find("a")!.unconfirmed).toBeUndefined();
+    expect(kb(store, ["context"]).stdout).toMatch(/- a \[convention, rewritten by kb\]/);
+    expect(store.find("b")!.trashed).toBe(true);
+    // A promote writes a shared file: it waits for the user as an open card, and the file is as it was.
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(store.find("c")!.promoted_to).toBeUndefined();
+    expect(openAudits(store)).toEqual(["global"]);
+    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["c"]);
+    expect(lastReceipt(readAudit(store, "global"))).toMatchObject({ id, auto: true });
+    // One line of what it did, with the undo.
+    expect(logged(store).filter((event) => event.ev === "did")).toEqual([
+      { ev: "did", kind: "audit", op: id, what: "The weekly audit of global rewrote 1 note, trashed 1 note, checked 1 note.", command: `kb audit undo ${id}` },
+    ]);
+    const status = kb(store, ["status"]).stdout;
+    expect(status).toContain("1 rule from the weekly audit waits for your yes");
+    expect(sh(store.home, "git", "log", "-1", "--format=%B")).toContain(`kb-apply: ${id}`);
+
+    // The id takes the run back from any directory, also from a repo of another scope.
+    const undo = kb(store, ["audit", "undo", id], { cwd: tempRepo({ remote: "https://example.com/team/other.git" }) });
+    expect(undo.code).toBe(0);
+    for (const each of ["a", "b", "d"]) expect(bytes(store, each)).toEqual(before[each]!);
+    expect(store.find("b")!.trashed).toBeFalsy();
+    // The promote card still waits.
+    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["c"]);
+  });
+
+  test("a helped verdict, kb verify and a keep in the page clear the mark, and a note that was unconfirmed stays so", async () => {
+    const { store } = setup();
+    putNote(store, { id: "u", kind: "convention", body: "body of u", unconfirmed: true, unconfirmed_by: "s1" });
+    const items = [
+      { id: "a", action: "rewrite", why: "x", body: "new a" },
+      { id: "b", action: "rewrite", why: "x", body: "new b" },
+      { id: "d", action: "rewrite", why: "x", body: "new d" },
+      { id: "u", action: "rewrite", why: "x", body: "new u" },
+    ];
+    expect((await weekly(store, "propose", { FAKE_ITEMS: JSON.stringify({ items }) })).status).toBe("applied");
+    expect(store.find("u")).toMatchObject({ unconfirmed: true, rewritten_by_audit: expect.any(String) });
+    kb(store, ["verdict", "helped", "a"], { env: { KB_SESSION: "s2" } });
+    kb(store, ["verify", "b"]);
+    proposeAudit(store, { items: [{ id: "d", action: "keep", why: "x" }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "d", action: "keep" }] });
+    for (const id of ["a", "b", "d"]) expect(store.find(id)!.rewritten_by_audit, id).toBeUndefined();
+  });
+
+  test("a proposal that the user makes while the run reads the notes wins, and the run fails", async () => {
+    const { store } = setup();
+    const user = [{ id: "d", action: "keep", why: "the user's own audit" }];
+    const outcome = await weekly(store, "race", { FAKE_USER_ITEMS: JSON.stringify({ items: user }) });
+    expect(outcome.status).toBe("failed");
+    expect(readAudit(store, "global")).toMatchObject({ items: [{ id: "d", why: "the user's own audit" }] });
+    expect(readAudit(store, "global")!.auto).toBeUndefined();
+    expect(store.find("a")!.body).toBe("body of a");
+  });
+
+  test("a run that ends with no proposal and no line of a run that found nothing failed", async () => {
+    const { store } = setup();
+    expect(await weekly(store, "silent")).toMatchObject({ status: "failed", error: "I could not write the proposal file." });
+  });
+
+  test("runs once a week per scope, at most 3 times a day, never while an Apply waits, and stops after 2 failures until the user audits", async () => {
+    const { store } = setup();
+    const now = new Date();
+    const state = store.statePath("audit-auto.json");
+    expect(due(store, "global", { stale: null, hidden: 0 }, now)).toBe(false);
+    expect(due(store, "global", { stale: 0, hidden: 0 }, now)).toBe(false);
+    expect(due(store, "global", { stale: null, hidden: 2 }, now)).toBe(true);
+    machineConfig(store, { auditEveryDays: 0 });
+    expect(due(store, "global", STALE, now)).toBe(false);
+    machineConfig(store, { auditEveryDays: 7 });
+
+    // A run of this week, a proposal of this week, or the cap of the day.
+    writeFileSync(state, JSON.stringify({ scopes: { global: { started: daysAgo(6) } } }));
+    expect(due(store, "global", STALE, now)).toBe(false);
+    writeFileSync(state, JSON.stringify({ scopes: { global: { started: daysAgo(8) } } }));
+    expect(due(store, "global", STALE, now)).toBe(true);
+    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    writeFileSync(state, JSON.stringify({ day, runs: 3, scopes: {} }));
+    expect(due(store, "global", STALE, now)).toBe(false);
+    writeFileSync(state, JSON.stringify({ scopes: {} }));
+    proposeAudit(store, { items: [{ id: "d", action: "keep", why: "x" }] }, GLOBAL);
+    expect(due(store, "global", STALE, now)).toBe(false);
+    // A week later, the run replaces the proposal that waited with no picks.
+    expect(due(store, "global", STALE, new Date(now.getTime() + 8 * 86_400_000))).toBe(true);
+
+    // An Apply that stopped half way blocks the run until `kb audit undo`.
+    const { store: other } = setup();
+    expect((await weekly(other, "propose")).status).toBe("applied");
+    const all = readAll(other);
+    all.global!.receipts![0]!.pending = true;
+    writeAll(other, all);
+    writeFileSync(other.statePath("audit-auto.json"), JSON.stringify({ scopes: {} }));
+    expect(due(other, "global", STALE, new Date(now.getTime() + 8 * 86_400_000))).toBe(false);
+
+    // Two failures in a row: the scope waits for the user, and kb status says why.
+    const { store: failing } = setup();
+    expect((await weekly(failing, "fail")).status).toBe("failed");
+    writeFileSync(failing.statePath("audit-auto.json"), JSON.stringify({ ...JSON.parse(readFileSync(failing.statePath("audit-auto.json"), "utf8")), scopes: { global: { started: daysAgo(8), failures: 1 } } }));
+    expect((await weekly(failing, "fail")).status).toBe("failed");
+    const later = new Date(now.getTime() + 8 * 86_400_000);
+    expect(due(failing, "global", STALE, later)).toBe(false);
+    expect(kb(failing, ["status"]).stdout).toContain("The weekly audit of global failed 2 times in a row");
+    proposeAudit(failing, { items: [{ id: "d", action: "keep", why: "x" }] }, GLOBAL);
+    expect(due(failing, "global", STALE, later)).toBe(true);
+  });
+
+  test("the legacy receipt of an older kb still undoes", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [ITEMS[0]!] }, GLOBAL);
+    const before = bytes(store, "a");
+    const id = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }] }).applyId;
+    const path = store.statePath("audits.json");
+    const raw = JSON.parse(readFileSync(path, "utf8"));
+    raw.global.applied = raw.global.receipts[0];
+    delete raw.global.receipts;
+    writeFileSync(path, JSON.stringify(raw));
+    expect(kb(store, ["audit", "undo"], { cwd: plain() }).code).toBe(0);
+    expect(bytes(store, "a")).toEqual(before);
+    expect(existsSync(path) && JSON.parse(readFileSync(path, "utf8")).global.applied).toBeFalsy();
+    expect(lastReceipt(readAudit(store, "global"))).toMatchObject({ id });
+  });
+});

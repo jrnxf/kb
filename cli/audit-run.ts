@@ -1,9 +1,11 @@
-// `kb audit` and the page's Audit button start one headless agent that runs the audit skill in the
-// repo, or outside any repo for the global notes. The agent saves its proposal with `kb audit propose`, as it does in a session, and the
-// user picks in the page. This file starts that agent and says where its run stands.
+// `kb audit`, the page's Audit button and the weekly run of a session start (hooks/audit-auto.ts)
+// start one headless agent that runs the audit skill in the repo, or outside any repo for the
+// global notes. The agent saves its proposal with `kb audit propose`, as it does in a session.
+// The user picks in the page, or the weekly run applies the picks that one undo takes back. This
+// file starts that agent and says where its run stands.
 
-import { spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { type ChildProcess, spawn } from "node:child_process";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAudit } from "./audit.ts";
@@ -17,9 +19,14 @@ import { nowIso } from "./write.ts";
 export const RUN_ENV = "KB_AUDIT_RUN";
 /** A command to run in place of `claude`, for tests. It gets the arguments `claude` would get. */
 export const AGENT_ENV = "KB_AUDIT_AGENT";
+/** Set in the environment of the weekly run: its token, which `kb audit propose` saves with the proposal (proposeAudit). */
+export const TOKEN_ENV = "KB_AUDIT_TOKEN";
+/** Set beside TOKEN_ENV: the audit of the scope when the run started (auditBase). The proposal waits when it changed. */
+export const BASE_ENV = "KB_AUDIT_BASE";
 
 const RUNS = "audit-runs.json";
 const PLUGIN = join(import.meta.dir, "..");
+const BASH = "/bin/bash";
 
 interface Run {
   scope: string;
@@ -29,6 +36,8 @@ interface Run {
   log: string;
   /** The agent's exit code is written here when it ends, also after the command that started it is gone. */
   exit: string;
+  /** Set for the weekly run of a session start. */
+  auto?: true;
 }
 
 export function readJson<T>(store: Store, name: string): Record<string, T> {
@@ -57,12 +66,58 @@ function tail(path: string, lines = 12): string {
   }
 }
 
+/** The last line of an agent that checked the scope and found nothing to propose. Any other end with no proposal is a failure. */
+export const NOTHING = "kb-audit: nothing to propose";
+
+/** What `claude -p --output-format json` says at its end: its last text, what the run cost, and how many turns it took. */
+export interface AgentResult {
+  text: string;
+  error: boolean;
+  cost?: number;
+  turns?: number;
+}
+
+/**
+ * The result line of the agent's log. The log holds the JSON answer of `--output-format json` and
+ * whatever the agent wrote to stderr, so each line is tried from the end. A run that ended before
+ * its answer (a crash, a kill, a stand-in of a test) has none.
+ */
+export function readResult(path: string): AgentResult | undefined {
+  let lines: string[];
+  try {
+    lines = readFileSync(path, "utf8").trimEnd().split("\n");
+  } catch {
+    return undefined;
+  }
+  for (const line of lines.reverse()) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const value = JSON.parse(line) as { type?: string; result?: unknown; is_error?: unknown; total_cost_usd?: unknown; num_turns?: unknown; errors?: unknown };
+      if (value.type !== "result") continue;
+      const errors = Array.isArray(value.errors) ? value.errors.filter((each) => typeof each === "string").join("; ") : "";
+      return {
+        // A run that reaches --max-turns has no result text, and names the limit in `errors`.
+        text: typeof value.result === "string" && value.result ? value.result : errors,
+        error: value.is_error === true,
+        ...(typeof value.total_cost_usd === "number" ? { cost: value.total_cost_usd } : {}),
+        ...(typeof value.num_turns === "number" ? { turns: value.num_turns } : {}),
+      };
+    } catch {
+      // not the answer
+    }
+  }
+  return undefined;
+}
+
+/** The last line of a text, with no blank lines after it. */
+const lastLine = (text: string) => text.trimEnd().split("\n").at(-1)?.trim() ?? "";
+
 /** Where the last agent run for the scope stands. */
 export function runState(store: Store, scope: string): AuditRunState | undefined {
   const run = readJson<Run>(store, RUNS)[scope];
   if (!run) return undefined;
   const audit = readAudit(store, scope);
-  const base = { scope, started: run.started, log: run.log };
+  const base = { scope, started: run.started, log: run.log, ...(run.auto ? { auto: true as const } : {}) };
   if (audit && audit.created >= run.started) return { ...base, status: "proposed", cards: audit.items.length };
   let code: number | undefined;
   try {
@@ -70,18 +125,37 @@ export function runState(store: Store, scope: string): AuditRunState | undefined
   } catch {
     if (alive(run.pid)) return { ...base, status: "running" };
   }
-  // An agent that ends with no proposal either found nothing to change, or failed.
-  return { ...base, status: code === 0 ? "nothing" : "failed", said: tail(run.log) };
+  // An agent that ends with no proposal found nothing to change only when it says so in its last
+  // line. A run that was denied its tools also ends with code 0, so the code alone says nothing.
+  const result = readResult(run.log);
+  const nothing = code === 0 && result !== undefined && !result.error && lastLine(result.text) === NOTHING;
+  // The line of a run that found nothing is for kb: the user reads what came before it.
+  const said = (nothing ? result.text.trimEnd().slice(0, -NOTHING.length) : result?.text ?? "").trim() || tail(run.log);
+  return { ...base, status: nothing ? "nothing" : "failed", said };
 }
 
-/** The headless prompt: the audit skill, with what changes when nobody is in the session. */
-export function auditPrompt(): string {
+/** The headless prompt: the audit skill, with what changes when nobody is in the session. `auto` is the weekly run of a session start. */
+export function auditPrompt(dir: string, auto = false): string {
   const skill = readFileSync(join(PLUGIN, "skills", "audit", "SKILL.md"), "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
+  const file = join(dir, "proposal.json");
+  const head = auto
+    ? [
+        "You run headless: a kb session start started you for the weekly audit, and no user is in this session. Never ask a question, and never start kb serve.",
+        `You have no scratchpad directory. Write the proposal to \`${file}\` with the Write tool, and pass that path to \`kb audit propose --file\`. You may write in \`${dir}\` and nowhere else.`,
+        "Do steps 1 to 3 only. Skip step 4 and the page: kb applies each rewrite, merge, trash and keep of your proposal by itself, and one `kb audit undo` takes them all back. A promote waits for the user.",
+        "So propose a rewrite, a merge or a trash only when you checked it against the code or a source. When you cannot tell, propose keep.",
+        "No user sees the cards before kb applies them, so nobody picks keep for an `expired` note that still holds. Propose trash for an expired note only when its fact is gone or its work is done. When it still holds, propose keep with `checked`, which resets its clock.",
+      ]
+    : [
+        "You run headless: `kb audit` started you, and no user is in this session. Never ask a question, and never start kb serve.",
+        `You have no scratchpad directory. Write each JSON file in \`${dir}\` with the Write tool, the proposal as \`${file}\`, and pass its whole path to kb. You may write there and nowhere else.`,
+        "First run `kb audit status`. If it lists notes sent back for a rewrite, rewrite each one as step 4 below says.",
+        "Then do steps 1 to 3.",
+      ];
   return [
-    "You run headless: `kb audit` started you, and no user is in this session. Never ask a question, and never start kb serve.",
-    "First run `kb audit status`. If it lists notes sent back for a rewrite, rewrite each one as step 4 below says.",
-    "Then do steps 1 to 3. When there is nothing to propose, say why in one line and stop without `kb audit propose`.",
-    "When `kb audit propose` has saved the cards, stop. The user picks in the page.",
+    ...head,
+    `When there is nothing to propose, stop without \`kb audit propose\`, and end your answer with this line: ${NOTHING}`,
+    "When `kb audit propose` has saved the cards, stop. Give no report.",
     "",
     skill.trim(),
   ].join("\n");
@@ -100,32 +174,66 @@ export function skillTools(): string[] {
 
 /**
  * What the headless agent may do with no question: the kb commands of the audit skill, and reading
- * the code. No kb delete, restore, serve, sync or empty-trash. The skill has it write the proposal
- * to a file in its scratchpad directory. A write there needs no permission, so no Write is
- * allowed here: the agent can change no file of the repo.
+ * the code. No kb delete, restore, serve, sync or empty-trash. It writes only in its own run folder
+ * (agentArgs): it can change no file of the repo.
  */
 export const AGENT_TOOLS = [...skillTools(), "Read", "Grep", "Glob"];
 
 /**
- * Read, Grep and Glob reach the working directory only: the repo, or the empty folder of a global
- * audit. The agent reads the notes and the instruction files through kb.
+ * Read, Grep and Glob reach the working directories only: the repo or the run folder. The agent
+ * reads the notes and the instruction files through kb.
  */
 export const AGENT_SETTINGS = { permissions: { blockReadsOutsideWorkingDirectories: true } };
 
+/** The agent ends by itself after this many turns, also when nothing waits for it. */
+export const MAX_TURNS = 60;
+
 /**
- * The arguments of `claude`: print mode with only what the skill needs.
+ * The arguments of `claude`: print mode with only what the skill needs. `dir` is the run folder,
+ * the one place where the agent may write.
  * - `--setting-sources ""` loads no settings file. The user's allow rules and `defaultMode`
  *   (often bypassPermissions) would widen the limit, and a repo's own hooks can hang a headless run.
- *   `--settings` still applies.
- * - `--permission-mode dontAsk` denies every call that no `--allowedTools` rule allows, with no prompt.
+ *   `--settings` still applies. `--strict-mcp-config` loads no MCP server.
+ * - `--tools` gives the tools the skill needs. `--permission-mode dontAsk` denies every call that no
+ *   `--allowedTools` rule allows, with no prompt.
+ * - A headless run has no scratchpad directory, so `--add-dir` makes the run folder a working
+ *   directory, and `Edit(/<dir>/**)` (which also covers Write) lets it write there. Without
+ *   them, Claude Code 2.1.322 denied each write of the proposal, and the run ended with code 0.
+ * - `--output-format json` ends the output with the answer, its cost and its turns (readResult).
+ * - `--no-session-persistence` keeps no transcript of the run, and `--max-turns` ends it by itself.
  */
-export function agentArgs(prompt: string, model: string): string[] {
-  return ["-p", prompt, "--model", model, "--setting-sources", "", "--permission-mode", "dontAsk", "--settings", JSON.stringify(AGENT_SETTINGS), "--allowedTools", ...AGENT_TOOLS];
+export function agentArgs(prompt: string, model: string, dir: string): string[] {
+  return [
+    "-p",
+    prompt,
+    "--model",
+    model,
+    "--max-turns",
+    String(MAX_TURNS),
+    "--setting-sources",
+    "",
+    "--settings",
+    JSON.stringify(AGENT_SETTINGS),
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--tools",
+    "Bash,Read,Grep,Glob,Write",
+    "--add-dir",
+    dir,
+    "--permission-mode",
+    "dontAsk",
+    "--output-format",
+    "json",
+    "--allowedTools",
+    ...AGENT_TOOLS,
+    `Read(/${dir}/**)`,
+    `Edit(/${dir}/**)`,
+  ];
 }
 
 /** The agent command: `claude`, or the stand-in of a test, with the arguments of agentArgs. */
-function agentCommand(prompt: string, model: string): string[] {
-  const args = agentArgs(prompt, model);
+function agentCommand(prompt: string, model: string, dir: string): string[] {
+  const args = agentArgs(prompt, model, dir);
   const fake = process.env[AGENT_ENV];
   if (fake) return [fake, ...args];
   const claude = Bun.which("claude");
@@ -148,43 +256,77 @@ export function costNotice(store: Store): string {
   return `It runs a headless Claude session on ${auditModel(store)}, which counts against your Claude plan or API bill like any session. Set auditModel in kb.config.json to change the model.`;
 }
 
+/** The weekly run of a session start: its token, which `kb audit propose` saves with the proposal, and what the audit of the scope was when it started. */
+export interface AutoRun {
+  token: string;
+  base: string;
+}
+
 /**
  * Start the agent for the scope in its checkout, or return the run that is already going. It runs
  * detached: it keeps going when the command or the server that started it stops. The global audit
- * runs in a new empty folder, so no repo's scope or hooks reach it.
+ * runs in its run folder, so no repo's scope or hooks reach it.
  */
 export function startRun(store: Store, scope: string, root?: string): AuditRunState {
+  return launch(store, scope, root).state;
+}
+
+/**
+ * Start the agent, and return its state and its process. The weekly run (`auto`) waits for the
+ * process and ends it at its time limit. The run folder is made here and removed when the agent ends.
+ */
+export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: ChildProcess; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
   const now = runState(store, scope);
   const notice = costNotice(store);
-  if (now?.status === "running") return { ...now, notice };
+  if (now?.status === "running") return { state: { ...now, notice } };
   store.ensure();
   if (scope !== "global" && !root) throw new KbError(`kb does not know where ${scope} is checked out`);
-  // The empty folder of a global audit is removed when the agent ends.
-  const cwd = root ?? mkdtempSync(join(tmpdir(), "kb-audit-global-"));
   const started = nowIso();
   const stamp = started.replace(/[^0-9]/g, "");
   const safe = scope.replace(/[^a-z0-9.-]/gi, "_");
+  // The real path: a rule with a path that a link leads through matches no file.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `kb-audit-${safe}-`)));
+  const cwd = root ?? dir;
   const log = store.statePath(`audit-${safe}-${stamp}.log`);
   const exit = `${log}.exit`;
-  writeAtomic(log, "");
-  rmSync(exit, { force: true });
-  const [command, ...args] = agentCommand(auditPrompt(), auditModel(store));
-  const out = openSync(log, "a");
-  // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
-  // from an agent that found nothing to change.
-  const script = `"$@"; code=$?; ${root ? "" : 'rm -rf "$KB_AUDIT_TMP"; '}echo $code > "$KB_AUDIT_EXIT"`;
-  const child = spawn("/bin/sh", ["-c", script, "sh", command!, ...args], {
-    cwd,
-    detached: true,
-    stdio: ["ignore", out, out],
-    env: { ...process.env, [RUN_ENV]: scope, [NO_SYNC_ENV]: "1", KB_AUDIT_EXIT: exit, ...(root ? {} : { KB_AUDIT_TMP: cwd }), PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}` },
-  });
-  closeSync(out);
-  child.unref();
+  let child: ChildProcess;
+  try {
+    writeAtomic(log, "");
+    rmSync(exit, { force: true });
+    const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir);
+    const out = openSync(log, "a");
+    // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
+    // from an agent that found nothing to change.
+    const script = `"$@"; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"`;
+    child = spawn("/bin/sh", ["-c", script, "sh", command!, ...args], {
+      cwd,
+      detached: true,
+      stdio: ["ignore", out, out],
+      // The Bash tool loads the functions and aliases of the user's shell, and a zsh function named
+      // `kb` wins over PATH. Bash reads no zsh file, so the `kb` of this plugin runs.
+      env: {
+        ...process.env,
+        // The agent's kb writes to the store of this run, whatever store the caller found by default.
+        KB_HOME: store.home,
+        [RUN_ENV]: scope,
+        [NO_SYNC_ENV]: "1",
+        KB_AUDIT_EXIT: exit,
+        KB_AUDIT_TMP: dir,
+        PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`,
+        ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}),
+        ...(auto ? { [TOKEN_ENV]: auto.token, [BASE_ENV]: auto.base } : {}),
+      },
+    });
+    closeSync(out);
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  if (!auto) child.unref();
   const runs = readJson<Run>(store, RUNS);
-  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit } }, null, 2)}\n`);
-  return { scope, started, log, status: "running", notice };
+  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
+  return { state: { scope, started, log, status: "running", notice, ...(auto ? { auto: true as const } : {}) }, child, dir };
 }
 
 /** Wait until the run is no longer running. */
