@@ -3,6 +3,8 @@
 import { existsSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
+import { dropExpiredReceipts, hasExpiredReceipts } from "./audit.ts";
+import { LockBusy, locked } from "./locked.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -106,29 +108,31 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * unsaved session that a recovery read, for the log.
  */
 export function updateNote(store: Store, input: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string): { id: string; path: string } {
-  const existing = store.notes().find((n) => n.id === input.id);
-  if (!existing) throw new KbError(`no active note with id "${input.id}"`);
-  rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
-  const { path: _path, trashed: _trashed, ...stored } = existing;
-  // A write that names no triggers keeps them: `stored` has them.
-  // Only kb writes the hashes: the ones of the note stay until a check in its repo gives new ones.
-  const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes };
-  if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
-  // Only a change of content says that somebody looked at the fact again. A trigger says when the
-  // note loads, not what is true, so new triggers alone verify nothing.
-  if (["title", "body", "anchors"].some((key) => key in input)) {
-    merged.last_verified = asOf ?? nowIso();
-    const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
-    if (repo.scope === existing.scope && commit) merged.verified_at_commit = commit;
-    // In the repo of the note, the check saw the files: their hashes go with it. A change from
-    // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
-    if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
-  }
-  const note = validateNote(merged);
-  const path = store.writeNote(note);
-  afterWrite(store, `kb: update ${note.id}`);
-  logWrites(store, "update", [note.id], [], from);
-  return { id: note.id, path };
+  return locked(store, "update a note", () => {
+    const existing = store.notes().find((n) => n.id === input.id);
+    if (!existing) throw new KbError(`no active note with id "${input.id}"`);
+    rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
+    const { path: _path, trashed: _trashed, ...stored } = existing;
+    // A write that names no triggers keeps them: `stored` has them.
+    // Only kb writes the hashes: the ones of the note stay until a check in its repo gives new ones.
+    const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes };
+    if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
+    // Only a change of content says that somebody looked at the fact again. A trigger says when the
+    // note loads, not what is true, so new triggers alone verify nothing.
+    if (["title", "body", "anchors"].some((key) => key in input)) {
+      merged.last_verified = asOf ?? nowIso();
+      const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
+      if (repo.scope === existing.scope && commit) merged.verified_at_commit = commit;
+      // In the repo of the note, the check saw the files: their hashes go with it. A change from
+      // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
+      if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
+    }
+    const note = validateNote(merged);
+    const path = store.writeNote(note);
+    afterWrite(store, `kb: update ${note.id}`);
+    logWrites(store, "update", [note.id], [], from);
+    return { id: note.id, path };
+  });
 }
 
 /**
@@ -162,21 +166,23 @@ export function noteWarnings(note: Pick<Note, "kind" | "scope" | "body" | "ancho
  * come back until the trash clears it, `trashDays` after it went there.
  */
 export function moveNotes(store: Store, ids: string[], toTrash: boolean): string[] {
-  // Two words can name one note. Every note is checked before the first one moves.
-  const unique = [...new Set(ids)];
-  const notes = unique.map((id) => {
-    const note = requireNote(store, id);
-    if (note.trashed === toTrash) throw new KbError(`${id} is already ${toTrash ? "in the trash" : "active"}`);
-    return note;
+  return locked(store, "move notes", () => {
+    // Two words can name one note. Every note is checked before the first one moves.
+    const unique = [...new Set(ids)];
+    const notes = unique.map((id) => {
+      const note = requireNote(store, id);
+      if (note.trashed === toTrash) throw new KbError(`${id} is already ${toTrash ? "in the trash" : "active"}`);
+      return note;
+    });
+    const moved: string[] = [];
+    for (const note of notes) {
+      store.move(note, toTrash, nowIso());
+      moved.push(note.id);
+    }
+    afterWrite(store, `kb: ${toTrash ? "trash" : "restore"} ${moved.join(" ")}`);
+    logWrites(store, toTrash ? "trash" : "restore", moved);
+    return moved;
   });
-  const moved: string[] = [];
-  for (const note of notes) {
-    store.move(note, toTrash, nowIso());
-    moved.push(note.id);
-  }
-  afterWrite(store, `kb: ${toTrash ? "trash" : "restore"} ${moved.join(" ")}`);
-  logWrites(store, toTrash ? "trash" : "restore", moved);
-  return moved;
 }
 
 function removeNotes(store: Store, notes: StoredNote[], message: string): string[] {
@@ -192,15 +198,19 @@ function removeNotes(store: Store, notes: StoredNote[], message: string): string
  * finished work, which goes to the trash. Every id is checked before the first file goes.
  */
 export function deleteNotes(store: Store, ids: string[]): string[] {
-  const notes = [...new Set(ids)].map((id) => requireNote(store, id));
-  return removeNotes(store, notes, `kb: delete ${notes.map((n) => n.id).join(" ")}`);
+  return locked(store, "delete notes", () => {
+    const notes = [...new Set(ids)].map((id) => requireNote(store, id));
+    return removeNotes(store, notes, `kb: delete ${notes.map((n) => n.id).join(" ")}`);
+  });
 }
 
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
-  const notes = store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope);
-  if (notes.length === 0) return [];
-  return removeNotes(store, notes, scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`);
+  return locked(store, "empty the trash", () => {
+    const notes = store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope);
+    if (notes.length === 0) return [];
+    return removeNotes(store, notes, scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`);
+  });
 }
 
 // ---- a project: every note of one repo scope ----
@@ -219,35 +229,39 @@ function requireProject(store: Store, scope: string): void {
  * Every target is checked before the first file moves.
  */
 export function trashProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const notes = store.notes().filter((n) => n.scope === scope);
-  if (notes.length === 0) throw new KbError(`${scope} has no active notes. Its notes are in the trash already.`);
-  for (const note of notes) {
-    if (existsSync(store.notePath(note, true))) throw new KbError(`cannot move ${note.id}: the trash has a note with that id`);
-  }
-  const at = nowIso();
-  for (const note of notes) store.move(note, true, at);
-  const ids = notes.map((n) => n.id).sort();
-  afterWrite(store, `kb: trash the project ${scope} (${ids.length})`);
-  logWrites(store, "trash", ids);
-  return ids;
+  return locked(store, "trash the project", () => {
+    requireProject(store, scope);
+    const notes = store.notes().filter((n) => n.scope === scope);
+    if (notes.length === 0) throw new KbError(`${scope} has no active notes. Its notes are in the trash already.`);
+    for (const note of notes) {
+      if (existsSync(store.notePath(note, true))) throw new KbError(`cannot move ${note.id}: the trash has a note with that id`);
+    }
+    const at = nowIso();
+    for (const note of notes) store.move(note, true, at);
+    const ids = notes.map((n) => n.id).sort();
+    afterWrite(store, `kb: trash the project ${scope} (${ids.length})`);
+    logWrites(store, "trash", ids);
+    return ids;
+  });
 }
 
 /** Bring back the notes of a project that went to the trash last, together. */
 export function restoreProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const trashed = store.notes({ trashed: true }).filter((n) => n.scope === scope);
-  if (trashed.length === 0) throw new KbError(`${scope} has no notes in the trash`);
-  const last = trashed.map((n) => n.trashed_at ?? "").sort().at(-1);
-  const notes = trashed.filter((n) => (n.trashed_at ?? "") === last);
-  for (const note of notes) {
-    if (existsSync(store.notePath(note))) throw new KbError(`cannot restore ${note.id}: an active note has that id`);
-  }
-  for (const note of notes) store.move(note, false, nowIso());
-  const ids = notes.map((n) => n.id).sort();
-  afterWrite(store, `kb: restore the project ${scope} (${ids.length})`);
-  logWrites(store, "restore", ids);
-  return ids;
+  return locked(store, "restore the project", () => {
+    requireProject(store, scope);
+    const trashed = store.notes({ trashed: true }).filter((n) => n.scope === scope);
+    if (trashed.length === 0) throw new KbError(`${scope} has no notes in the trash`);
+    const last = trashed.map((n) => n.trashed_at ?? "").sort().at(-1);
+    const notes = trashed.filter((n) => (n.trashed_at ?? "") === last);
+    for (const note of notes) {
+      if (existsSync(store.notePath(note))) throw new KbError(`cannot restore ${note.id}: an active note has that id`);
+    }
+    for (const note of notes) store.move(note, false, nowIso());
+    const ids = notes.map((n) => n.id).sort();
+    afterWrite(store, `kb: restore the project ${scope} (${ids.length})`);
+    logWrites(store, "restore", ids);
+    return ids;
+  });
 }
 
 export interface ScopeMove {
@@ -280,37 +294,39 @@ export function checkMove(store: Store, from: string, to: string): { active: Sto
  * nothing is written.
  */
 export function moveScope(store: Store, from: string, to: string, dryRun = false): ScopeMove {
-  const { active, trashed } = checkMove(store, from, to);
-  for (const note of [...active, ...trashed]) {
-    for (const inTrash of [false, true]) {
-      if (existsSync(store.notePath({ scope: to, id: note.id }, inTrash))) throw new KbError(`cannot move ${note.id}: ${to} has a note with that id${inTrash ? " in the trash" : ""}. Nothing moved.`);
+  return locked(store, "move the scope", () => {
+    const { active, trashed } = checkMove(store, from, to);
+    for (const note of [...active, ...trashed]) {
+      for (const inTrash of [false, true]) {
+        if (existsSync(store.notePath({ scope: to, id: note.id }, inTrash))) throw new KbError(`cannot move ${note.id}: ${to} has a note with that id${inTrash ? " in the trash" : ""}. Nothing moved.`);
+      }
     }
-  }
-  const result = { from, to, notes: active.map((n) => n.id).sort(), trashed: trashed.map((n) => n.id).sort() };
-  if (dryRun) return result;
-  const all = [...active, ...trashed];
-  const written: { path: string; trashed: boolean }[] = [];
-  try {
-    for (const note of all) {
-      const { path: _path, trashed: inTrash, ...rest } = note;
-      written.push({ path: store.writeNote({ ...rest, scope: to }, inTrash), trashed: inTrash });
+    const result = { from, to, notes: active.map((n) => n.id).sort(), trashed: trashed.map((n) => n.id).sort() };
+    if (dryRun) return result;
+    const all = [...active, ...trashed];
+    const written: { path: string; trashed: boolean }[] = [];
+    try {
+      for (const note of all) {
+        const { path: _path, trashed: inTrash, ...rest } = note;
+        written.push({ path: store.writeNote({ ...rest, scope: to }, inTrash), trashed: inTrash });
+      }
+    } catch (error) {
+      for (const { path, trashed: inTrash } of written) {
+        rmSync(path, { force: true });
+        pruneEmpty(dirname(path), join(store.home, inTrash ? "trash" : "notes"));
+      }
+      throw error;
     }
-  } catch (error) {
-    for (const { path, trashed: inTrash } of written) {
+    for (const { path, trashed: inTrash } of all) {
       rmSync(path, { force: true });
+      store.track(path);
       pruneEmpty(dirname(path), join(store.home, inTrash ? "trash" : "notes"));
     }
-    throw error;
-  }
-  for (const { path, trashed: inTrash } of all) {
-    rmSync(path, { force: true });
-    store.track(path);
-    pruneEmpty(dirname(path), join(store.home, inTrash ? "trash" : "notes"));
-  }
-  moveRepo(store, from, to);
-  afterWrite(store, `kb: move the scope ${from} to ${to} (${all.length})`);
-  logWrites(store, "update", [...result.notes, ...result.trashed]);
-  return result;
+    moveRepo(store, from, to);
+    afterWrite(store, `kb: move the scope ${from} to ${to} (${all.length})`);
+    logWrites(store, "update", [...result.notes, ...result.trashed]);
+    return result;
+  });
 }
 
 /** Remove the folders that a move left empty, up to the root. Git keeps no empty folder, so they would differ per machine. */
@@ -327,9 +343,11 @@ export function pruneEmpty(dir: string, root: string): void {
 
 /** Remove every note of a project for good, active and in the trash. Only when the user wants the project gone now. */
 export function deleteProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const notes = [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
-  return removeNotes(store, notes, `kb: delete the project ${scope} (${notes.length})`).sort();
+  return locked(store, "delete the project", () => {
+    requireProject(store, scope);
+    const notes = [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
+    return removeNotes(store, notes, `kb: delete the project ${scope} (${notes.length})`).sort();
+  });
 }
 
 const DAY_MS = 86_400_000;
@@ -342,10 +360,33 @@ export function clearsAt(trashedAt: string, days: number): string {
 /**
  * Housekeeping before a command: give a note in the trash with no time one (a file moved there
  * by hand), and delete the notes whose time in the trash is up. One commit, and only when
- * something changed. Returns the ids deleted.
+ * something changed. Also deletes the receipts of audits that are older than the trash keeps notes.
+ * A quick look finds out whether any of that is due, so a command with nothing to tidy takes no
+ * lock. Returns the ids deleted.
  */
 export function tidyTrash(store: Store, now = nowIso()): string[] {
   const days = store.config().trashDays;
+  const due = store.notes({ trashed: true }).some((note) => !note.trashed_at || (!note.conflict_of && clearsAt(note.trashed_at, days) <= now)) || hasExpiredReceipts(store);
+  let cleared: string[] = [];
+  if (due) {
+    try {
+      cleared = locked(store, "tidy the trash", () => tidyLocked(store, now, days));
+    } catch (error) {
+      // A write that holds the lock for a long time is not a failure: the trash clears on the next command.
+      if (!(error instanceof LockBusy)) throw error;
+    }
+  }
+  try {
+    pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
+  } catch {
+    // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
+  }
+  return cleared;
+}
+
+/** The tidy itself, with the lock held: it reads the trash again, since a write may have changed it since the quick look. */
+function tidyLocked(store: Store, now: string, days: number): string[] {
+  dropExpiredReceipts(store);
   const expired: StoredNote[] = [];
   let stamped = 0;
   for (const note of store.notes({ trashed: true })) {
@@ -360,10 +401,5 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   let cleared: string[] = [];
   if (expired.length > 0) cleared = removeNotes(store, expired, `kb: clear ${expired.length} from the trash after ${days} days: ${expired.map((n) => n.id).join(" ")}`);
   else if (stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
-  try {
-    pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
-  } catch {
-    // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
-  }
   return cleared;
 }

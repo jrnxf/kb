@@ -26,9 +26,10 @@ import { existsSync, readFileSync, rmSync, mkdtempSync, writeFileSync, accessSyn
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { type Journal, type JournalFile, clearJournal, perform } from "./audit-journal.ts";
-import { type AppliedNote, type Final, canUndo, exclusive, readAll, settle, uncommitted } from "./audit.ts";
+import { type Journal, type JournalFile, JournalKept, clearJournal, gitBusy, perform } from "./audit-journal.ts";
+import { type AppliedNote, type Final, canUndo, readAll, settle, uncommitted } from "./audit.ts";
 import { unsplice } from "./instructions.ts";
+import { locked } from "./locked.ts";
 import { KbError, type Note, parseNote, serializeNote } from "./note.ts";
 import { type Store, type StoredNote, git } from "./store.ts";
 import { kickSync } from "./sync.ts";
@@ -42,7 +43,6 @@ export class StaleApplyError extends KbError {}
 const LATER = ["last_verified", "verified_at_commit", "anchor_hashes", "trashed_at"] as const;
 
 /** The state of git that stops an undo: a merge, a rebase or a revert that waits for the user. */
-const OPERATIONS = ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"];
 
 /** A merge of three texts with `git merge-file`. Returns the merged text, or undefined when the changes overlap. */
 function merge3(store: Store, current: string, base: string, other: string): string | undefined {
@@ -96,7 +96,7 @@ function mergeNote(store: Store, current: string, applied: AppliedNote, staysInT
 }
 
 export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
-  return exclusive(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
+  return locked(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
 }
 
 function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome {
@@ -111,13 +111,8 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (!canUndo(applied)) return nothing(`nothing to undo for ${scope}: the last Apply, at ${applied.at}, changed no note`);
 
   // A merge, a rebase or a revert that waits for the user holds files that an undo must not touch.
-  if (store.isGitRepo()) {
-    const busy = OPERATIONS.find((name) => {
-      const path = git(store.home, "rev-parse", "--git-path", name).out;
-      return path !== "" && existsSync(resolve(store.home, path));
-    });
-    if (busy) throw new KbError(`cannot undo the Apply of ${scope}: git has an operation in progress in the store (${busy}). Finish or abort it, then undo again.`);
-  }
+  const busy = gitBusy(store);
+  if (busy) throw new KbError(`cannot undo the Apply of ${scope}: git has an operation in progress in the store (${busy}). Finish or abort it, then undo again.`);
 
   // Find each note by its id, in every scope and in the trash. A path in the receipt is where the note was, not where it is.
   const stored = [...store.notes(), ...store.notes({ trashed: true })];
@@ -204,7 +199,8 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     try {
       ({ committed } = perform(store, journal, `kb: undo the apply of the audit of ${scope}\n\n${trailer}`));
     } catch (error) {
-      throw new KbError(`cannot undo the Apply of ${scope}: ${(error as Error).message}\nNothing changed. The undo can run again.`);
+      const kept = error instanceof JournalKept;
+      throw new KbError(`cannot undo the Apply of ${scope}: ${(error as Error).message}${kept ? "" : "\nNothing changed. The undo can run again."}`);
     }
   }
   // The receipt counts as used only now, with the commit in the history. It then holds no text.

@@ -8,8 +8,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { relative } from "node:path";
-import { type Journal, type JournalFile, clearJournal, perform, recover } from "./audit-journal.ts";
+import { type Journal, type JournalFile, JournalKept, clearJournal, perform } from "./audit-journal.ts";
 import { budgetOf } from "./context.ts";
+import { locked } from "./locked.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf } from "./instructions.ts";
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
@@ -109,17 +110,38 @@ const FILE = "audits.json";
 
 const DAY_MS = 86_400_000;
 
-/** The audits of this machine. A receipt older than the trash keeps its notes is dropped: the texts in it are old, and its notes may be gone. */
-export function readAll(store: Store): Record<string, Audit> {
-  let all: Record<string, Audit>;
+const readRaw = (store: Store): Record<string, Audit> => {
   try {
-    all = JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
+    return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
   } catch {
     return {};
   }
-  const limit = Date.now() - store.config().trashDays * DAY_MS;
-  for (const audit of Object.values(all)) if (audit.applied && Date.parse(audit.applied.at) < limit) delete audit.applied;
+};
+
+/** A receipt is kept as long as the trash keeps notes (`trashDays`): a note that an undo needs may be in the trash until then. */
+const expired = (store: Store, applied: Applied | undefined) => applied !== undefined && Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
+
+/** The audits of this machine, without a receipt that is older than the trash keeps notes. */
+export function readAll(store: Store): Record<string, Audit> {
+  const all = readRaw(store);
+  for (const audit of Object.values(all)) if (expired(store, audit.applied)) delete audit.applied;
   return all;
+}
+
+/** True when the audits file holds a receipt that is expired. */
+export const hasExpiredReceipts = (store: Store): boolean => Object.values(readRaw(store)).some((audit) => expired(store, audit.applied));
+
+/** Delete the expired receipts from the audits file, not only from the list. Call it inside the lock. */
+export function dropExpiredReceipts(store: Store): void {
+  const all = readRaw(store);
+  let changed = false;
+  for (const audit of Object.values(all)) {
+    if (expired(store, audit.applied)) {
+      delete audit.applied;
+      changed = true;
+    }
+  }
+  if (changed) writeAll(store, all);
 }
 
 /** What an Apply or an undo sets in the audits once its commit exists. The journal keeps it until then. */
@@ -141,22 +163,6 @@ export function settle(store: Store, final: Final): void {
   }
   writeAll(store, all);
   clearStaleCache(store);
-}
-
-/**
- * Run `fn` while this process holds the store's lock, from the first read to the last write: an
- * Apply, an undo, a sync and every commit take turns. A journal that a stopped process left is
- * settled first. Throws when the lock stays taken.
- */
-export function exclusive<T>(store: Store, what: string, fn: () => T): T {
-  const box: { value?: T } = {};
-  const ran = store.withGitLock(() => {
-    recover<Final>(store, (final) => settle(store, final));
-    box.value = fn();
-    return true;
-  });
-  if (!ran) throw new KbError(`cannot ${what}: another kb command holds the store's lock. Try again in a moment.`);
-  return box.value as T;
 }
 
 export function writeAll(store: Store, audits: Record<string, Audit>): void {
@@ -207,9 +213,13 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audi
   const raw = input as { items?: unknown } | null;
   if (raw === null || typeof raw !== "object" || !Array.isArray(raw.items)) throw new KbError('kb audit propose reads {"items": [...]}, from --file <path> or on stdin');
   const scope = repo.scope ?? "global";
+  return locked(store, `save the audit of ${scope}`, () => proposeLocked(store, raw.items as unknown[], scope, repo));
+}
+
+function proposeLocked(store: Store, rawItems: unknown[], scope: string, repo: RepoInfo): Audit {
   const active = activeNotes(store);
   const seen = new Set<string>();
-  const items = raw.items.map((value, i): AuditItem => {
+  const items = rawItems.map((value, i): AuditItem => {
     const item = value as Record<string, unknown>;
     if (item === null || typeof item !== "object") throw new KbError(`items[${i}]: must be an object`);
     const id = item.id;
@@ -264,15 +274,13 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audi
     };
   });
   if (items.length === 0) throw new KbError("the audit has no items. Say there is nothing to change instead.");
-  return exclusive(store, `save the audit of ${scope}`, () => {
-    const all = readAll(store);
-    // The new audit replaces the old one, but the last Apply can still be taken back.
-    const applied = all[scope]?.applied;
-    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
-    all[scope] = audit;
-    writeAll(store, all);
-    return audit;
-  });
+  const all = readAll(store);
+  // The new audit replaces the old one, but the last Apply can still be taken back.
+  const applied = all[scope]?.applied;
+  const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
+  all[scope] = audit;
+  writeAll(store, all);
+  return audit;
 }
 
 /** What the page shows: each card with its note as it is now, and the index as it is now. */
@@ -356,7 +364,7 @@ const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResul
  * refuses puts every file back.
  */
 export function applyAudit(store: Store, scope: string, input: unknown): AuditResult {
-  return exclusive(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
+  return locked(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
 }
 
 function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
@@ -454,7 +462,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     for (const { rule, item } of promotes) {
       if (hasRule(content, rule!)) continue;
       const after = insertRule(content, rule!, item.section).content;
-      splices.push(spliceOf(content, after));
+      splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/) });
       content = after;
     }
     if (splices.length > 0) {
@@ -472,6 +480,8 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     for (const note of written) {
       const was = active.get(note.id)!;
       const text = serializeNote(note);
+      // A pick that changes no byte (a checked keep in the second of the last check) is no change: it makes no commit and no receipt.
+      if (text === beforeText.get(note.id)) continue;
       files.push({ path: rel(was.path), before: beforeText.get(note.id)!, after: text });
       afterOf.set(note.id, { path: rel(was.path), text });
     }
@@ -507,7 +517,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     }
   }
   const trashed = [...result.merged.flatMap((m) => m.trashed), ...result.trashed];
-  const notes: AppliedNote[] = [...touched.values()].map((note) => ({ id: note.id, before: { path: rel(note.path), text: beforeText.get(note.id)! }, after: afterOf.get(note.id)! }));
+  const notes: AppliedNote[] = [...touched.values()].filter((note) => afterOf.has(note.id)).map((note) => ({ id: note.id, before: { path: rel(note.path), text: beforeText.get(note.id)! }, after: afterOf.get(note.id)! }));
   const id = randomBytes(6).toString("hex");
   const applied: Applied = { id, at: result.at, wrote: notes.length > 0, notes, ...(instructions ? { instructions } : {}) };
   audit.result = result;
@@ -519,7 +529,8 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     try {
       ({ committed } = perform(store, journal, `kb: apply the audit of ${scope}\n\n${trailer}`));
     } catch (error) {
-      throw new KbError(`cannot apply the audit of ${scope}: ${(error as Error).message}\nNothing changed. Apply again when the cause is gone.`);
+      const kept = error instanceof JournalKept;
+      throw new KbError(`cannot apply the audit of ${scope}: ${(error as Error).message}${kept ? "" : "\nNothing changed. Apply again when the cause is gone."}`);
     }
     writeAll(store, all);
     clearJournal(store);

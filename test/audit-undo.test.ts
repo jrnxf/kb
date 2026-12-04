@@ -2,10 +2,11 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAudit, auditData, proposeAudit, readAudit } from "../cli/audit.ts";
+import { applyAudit, auditData, openAudits, proposeAudit, readAudit } from "../cli/audit.ts";
+import { syncNow } from "../cli/sync.ts";
 import { undoAudit, undoText } from "../cli/audit-undo.ts";
 import { readLog } from "../cli/log.ts";
-import { moveNotes, moveScope, updateNote } from "../cli/write.ts";
+import { moveNotes, moveScope, tidyTrash, updateNote } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
 import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
@@ -279,8 +280,9 @@ describe("kb audit undo", () => {
     applyAudit(store, "global", { picks });
     writeFileSync(file, readFileSync(file, "utf8").replace("Keep sentences short.", "Keep sentences very short."));
     const outcome = undoAudit(store, "global");
-    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 1, left: 1 } } });
-    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n- Keep sentences very short.\n`);
+    // The rule of the second promote sits right below the edited rule, so its neighbour is not the line that the Apply saw.
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 0, left: 2 } } });
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences very short.");
   });
 
   test("a file the Apply created goes away with its rules, and the CLI prints what it did", () => {
@@ -578,5 +580,165 @@ describe("kb audit undo with other work in the way", () => {
     old.applied = { ...old.applied!, at: daysAgo(31) };
     writeFileSync(store.statePath("audits.json"), JSON.stringify({ global: old }));
     expect(readAudit(store, "global")!.applied).toBeUndefined();
+  });
+});
+
+/** A kb command in its own process, with no pause. It waits on the store's lock as any other command does. */
+function spawnKb(store: Store, args: string[], stdin?: string) {
+  return Bun.spawn([process.execPath, MAIN, ...args], {
+    cwd: plain(),
+    env: { ...process.env, KB_HOME: store.home },
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
+  });
+}
+
+describe("every writer takes the lock and settles a stopped transaction first", () => {
+  test("a sync after an undo that stopped before its commit does not commit the undo's files, and the undo can run again", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "before:commit");
+    run.child.kill(9);
+    await run.child.exited;
+    run.go();
+
+    expect(syncNow(store).status).toBe("no-remote");
+    expect(sh(store.home, "git", "log", "--format=%s")).not.toContain("kb: sync");
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(subjects(store, 1)).toContain("kb-undo:");
+  });
+
+  test("a restored note that the user edited since a stopped undo keeps the journal, and no writer writes", async () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "before:commit");
+    run.child.kill(9);
+    await run.child.exited;
+    run.go();
+    // The stopped undo wrote the restored note b and removed its trash copy. The user edits the restored note.
+    const restored = join(store.home, "notes/global/b.md");
+    const edited = `${readFileSync(restored, "utf8")}\na line that the user wrote\n`;
+    writeFileSync(restored, edited);
+
+    const journal = join(store.home, ".state/audit-journal.json");
+    expect(() => undoAudit(store, "global")).toThrow(/notes\/global\/b\.md changed after it[\s\S]*keeps the journal/);
+    expect(() => moveNotes(store, ["c"], true)).toThrow(/notes\/global\/b\.md changed after it/);
+    expect(syncNow(store).status).toBe("error");
+    expect(existsSync(journal)).toBe(true);
+    expect(readFileSync(restored, "utf8")).toBe(edited);
+    expect(existsSync(join(store.home, "trash/global/b.md"))).toBe(false);
+    expect(store.find("c")!.trashed).toBeFalsy();
+  });
+
+  test("an Apply stops while a conflicted merge waits, and leaves the merge, the index and HEAD as they were", () => {
+    const { store, file, picks } = setup();
+    putNote(store, { id: "m", kind: "convention", body: "base" });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "m");
+    const note = join(store.home, "notes/global/m.md");
+    const trunk = sh(store.home, "git", "branch", "--show-current").trim();
+    sh(store.home, "git", "checkout", "-q", "-b", "side");
+    writeFileSync(note, readFileSync(note, "utf8").replace("base", "side"));
+    sh(store.home, "git", "commit", "-q", "-am", "side");
+    sh(store.home, "git", "checkout", "-q", trunk);
+    writeFileSync(note, readFileSync(note, "utf8").replace("base", "main"));
+    sh(store.home, "git", "commit", "-q", "-am", "main");
+    expect(Bun.spawnSync(["git", "merge", "side"], { cwd: store.home, stdout: "pipe", stderr: "pipe" }).exitCode).not.toBe(0);
+    const head = sh(store.home, "git", "rev-parse", "HEAD");
+    const status = sh(store.home, "git", "status", "--porcelain");
+    const before = snapshot(store, file);
+
+    expect(() => applyAudit(store, "global", { picks })).toThrow(/operation in progress[\s\S]*MERGE_HEAD/);
+    expect(existsSync(join(store.home, ".git/MERGE_HEAD"))).toBe(true);
+    expect(sh(store.home, "git", "rev-parse", "HEAD")).toBe(head);
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe(status);
+    expect(status).toContain("UU notes/global/m.md");
+    expect(snapshot(store, file)).toBe(before);
+    expect(existsSync(join(store.home, ".state/audit-journal.json"))).toBe(false);
+  });
+
+  test("an index that git cannot reset after the commit keeps the journal and the receipt, and the next command finishes it", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "after:commit");
+    // Another process holds the index just after the commit.
+    const lock = join(store.home, ".git/index.lock");
+    writeFileSync(lock, "");
+    run.go();
+    expect(await run.child.exited).not.toBe(0);
+    expect(await new Response(run.child.stderr).text()).toMatch(/the commit is made, but git could not set the index/);
+    expect(existsSync(join(store.home, ".state/audit-journal.json"))).toBe(true);
+    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+    // While the lock stays, no writer goes on.
+    expect(() => moveNotes(store, ["c"], true)).toThrow(/could not set the index/);
+
+    rmSync(lock);
+    expect(undoAudit(store, "global")).toMatchObject({ status: "nothing", reason: expect.stringContaining("taken back") });
+    expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+    expect(existsSync(join(store.home, ".state/audit-journal.json"))).toBe(false);
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
+  test("a proposal and a kb add that wait for an undo read the notes after it", async () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "before:rev-parse:--git-path");
+    const proposal = spawnKb(store, ["audit", "propose"], JSON.stringify({ items: [{ id: "a", action: "rewrite", why: "x", body: "a proposal after the undo" }] }));
+    const add = spawnKb(store, ["add", "--json"], JSON.stringify({ id: "e", body: "a late edit" }));
+    await Bun.sleep(600);
+    expect(proposal.exitCode).toBeNull();
+    expect(add.exitCode).toBeNull();
+    expect(store.find("e")!.body.trim()).toBe("body of e");
+    run.go();
+    expect(await run.child.exited).toBe(0);
+    expect(await proposal.exited).toBe(0);
+    expect(await add.exited).toBe(0);
+
+    // The hashes of the proposal are of the notes as the undo left them, so the card is live. The late edit is its own commit after the undo.
+    expect(openAudits(store)).toEqual(["global"]);
+    expect(store.find("e")!.body.trim()).toBe("a late edit");
+    expect(sh(store.home, "git", "log", "--format=%s%n%b", "-3")).toMatch(/kb: update e[\s\S]*kb: undo the apply/);
+    expect(sh(store.home, "git", "show", "HEAD~1:notes/global/e.md")).not.toContain("a late edit");
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+  });
+});
+
+describe("receipts", () => {
+  test("a checked keep that changes no byte keeps the receipt of the last Apply that changed notes", () => {
+    const { store, picks } = setup();
+    setSystemTime(new Date("2030-01-01T00:00:00Z"));
+    try {
+      applyAudit(store, "global", { picks });
+      const receipt = readAudit(store, "global")!.applied!.id;
+      const commits = sh(store.home, "git", "rev-list", "--count", "HEAD");
+      // The note e was checked in this second already, so a second check writes the same bytes.
+      proposeAudit(store, { items: [{ id: "e", action: "keep", why: "x", checked: true }] }, GLOBAL);
+      applyAudit(store, "global", { picks: [{ id: "e", action: "keep" }] });
+      expect(readAudit(store, "global")!.applied!.id).toBe(receipt);
+      expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe(commits);
+      expect(undoAudit(store, "global").status).toBe("undone");
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("a receipt older than the trash keeps notes is deleted from the audits file", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const path = store.statePath("audits.json");
+    const all = JSON.parse(readFileSync(path, "utf8"));
+    all.global.applied.at = daysAgo(40);
+    writeFileSync(path, JSON.stringify(all));
+    expect(readAudit(store, "global")!.applied).toBeUndefined();
+    expect(JSON.parse(readFileSync(path, "utf8")).global.applied).toBeDefined();
+
+    tidyTrash(store);
+    expect(JSON.parse(readFileSync(path, "utf8")).global.applied).toBeUndefined();
   });
 });

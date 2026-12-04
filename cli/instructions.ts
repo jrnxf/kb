@@ -242,6 +242,8 @@ export interface Splice {
   below?: string;
   /** The last line of the file had no line end, and the Apply gave it one. The undo takes it off again. */
   eofAdded?: true;
+  /** The lines of the rule itself, without the heading that the Apply may have added. The rule must be in the file once, or the undo leaves it. */
+  rule?: string[];
 }
 
 /** The lines of a text, each with its line end, so the lines joined again are the text. */
@@ -269,27 +271,34 @@ export function spliceOf(before: string, after: string): Splice {
   return { inserted, ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...(eofAdded ? { eofAdded: true as const } : {}) };
 }
 
+/** How many times `want` is in `lines`, one line after the other, with the spaces at each end ignored. Code blocks count too. */
+function countLines(lines: string[], want: string[]): number {
+  let n = 0;
+  for (let i = 0; i + want.length <= lines.length; i++) if (want.every((line, j) => lines[i + j]!.trim() === line.trim())) n++;
+  return n;
+}
+
 /**
  * Take the splices back, the last one first. A splice goes only where all of its inserted lines are
  * still in the file, whole and unchanged, one after the other, only when that is the one place in
  * the file that has them, and only when the line above and the line below are the ones that the
- * Apply saw. `left` counts the splices that did not go: an edited line, a line that went, lines that
+ * Apply saw, exactly: a neighbour that an earlier splice of the same Apply put there counts as any
+ * other line, so an edit of it keeps the rule next to it. A receipt with the rule's own lines also
+ * needs those lines in the file once, so a copy of the rule outside the generated heading is a
+ * duplicate. `left` counts the splices that did not go: an edited line, a line that went, lines that
  * the file has twice, or a rule that the user moved next to other lines.
  */
 export function unsplice(content: string, splices: Splice[]): { content: string; undone: number; left: number } {
   let undone = 0;
   const order = [...splices].reverse();
-  for (const [index, { inserted, above, below, eofAdded }] of order.entries()) {
-    // A line above that an earlier splice of the same Apply put there may be edited by the user. It still sits next to the run.
-    const earlier = new Set(order.slice(index + 1).flatMap((splice) => splice.inserted));
+  for (const { inserted, above, below, eofAdded, rule } of order) {
     const lines = linesOf(content);
     const at: number[] = [];
     if (inserted.length > 0) for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
     if (at.length !== 1) continue;
     const i = at[0]!;
-    const edgeAbove = i > 0 ? lines[i - 1] : undefined;
-    const aboveKept = edgeAbove === above || (above !== undefined && earlier.has(above) && edgeAbove !== undefined);
-    if (!aboveKept || lines[i + inserted.length] !== below) continue;
+    if ((i > 0 ? lines[i - 1] : undefined) !== above || lines[i + inserted.length] !== below) continue;
+    if (rule && rule.length > 0 && countLines(lines, rule) !== 1) continue;
     const kept = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];
     if (eofAdded) kept[i - 1] = kept[i - 1]!.replace(/\r?\n$/, "");
     content = kept.join("");

@@ -108,15 +108,24 @@ describe("unsplice", () => {
     expect(unsplice(example, [splice])).toEqual({ content: example, undone: 0, left: 1 });
   });
 
-  test("an edited rule does not keep the rule that the Apply put below it", () => {
+  test("an edited rule keeps the rule that the Apply put right below it", () => {
     const one = insertRule(FILE, "- One more.", "style").content;
-    const two = insertRule(one, "- Other.", "other").content;
+    const two = insertRule(one, "- Other.", "style").content;
     const splices = [spliceOf(FILE, one), spliceOf(one, two)];
+    expect(two).toContain("- One more.\n- Other.");
     const edited = two.replace("- One more.", "- One more, edited.");
-    const result = unsplice(edited, splices);
-    expect(result.undone).toBe(1);
-    expect(result.content).toContain("- One more, edited.");
-    expect(result.content).not.toContain("- Other.");
+    // The neighbour of the second rule must be the line that the Apply saw, also when an earlier splice put it there.
+    expect(unsplice(edited, splices)).toEqual({ content: edited, undone: 0, left: 2 });
+    expect(unsplice(two, splices)).toEqual({ content: FILE, undone: 2, left: 0 });
+  });
+
+  test("a rule that another place of the file has too is a duplicate, also without the heading the Apply added", () => {
+    const rule = "- Never use X.";
+    const after = insertRule(FILE, rule, "brand new section").content;
+    const splice = { ...spliceOf(FILE, after), rule: [rule] };
+    expect(unsplice(after, [splice]).undone).toBe(1);
+    const copied = `${after}\n## Notes\n\n${rule}\n`;
+    expect(unsplice(copied, [splice])).toEqual({ content: copied, undone: 0, left: 1 });
   });
 
   test("the line endings of the file stay", () => {

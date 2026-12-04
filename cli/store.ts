@@ -669,6 +669,11 @@ export class Store {
   /** How many `withGitLock` calls of this process are open. A call inside another one takes no second lock. */
   private lockDepth = 0;
 
+  /** True inside `withGitLock`: this process holds the lock now. */
+  holdsLock(): boolean {
+    return this.lockDepth > 0;
+  }
+
   /**
    * Run `fn` while no other kb process changes the store's git index or its notes. A call inside
    * `fn` takes the lock again without a wait, so a command can hold it from its first read to its
@@ -694,7 +699,8 @@ export class Store {
    * Commit exactly `paths` (relative to the store), from a temporary index that holds HEAD plus
    * those paths. The real index is never read, so work that the user staged stays staged and out of
    * this commit. Hooks run. A caller makes sure that no path has a change that is not committed, so
-   * the real index holds the old version of each path, and this call then sets it to the new one.
+   * the real index holds the old version of each path. The caller then sets it to the new one with
+   * `syncIndex`, and keeps its journal until that worked.
    * Returns `committed: false` with no `error` when the store does not commit or nothing differs.
    */
   commitPaths(message: string, paths: string[]): { committed: boolean; error?: string } {
@@ -723,7 +729,6 @@ export class Store {
             const who = git(this.home, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"];
             const made = run(...who, "commit", "-q", "-m", message);
             if (!made.ok) return fail("commit", made);
-            this.syncIndex(paths);
             return { committed: true };
           } finally {
             rmSync(file, { force: true });
@@ -735,9 +740,17 @@ export class Store {
     }
   }
 
-  /** Set the real index to HEAD for `paths` only, after a commit that bypassed it. */
-  syncIndex(paths: string[]): void {
-    if (this.isGitRepo() && paths.length > 0) git(this.home, "reset", "-q", "--", ...paths.map((path) => `:(literal)${path}`));
+  /**
+   * Set the real index to HEAD for `paths` only, after a commit that bypassed it. Returns why it
+   * failed (an index that another process holds), or null once the index holds what HEAD holds for
+   * each path.
+   */
+  syncIndex(paths: string[]): string | null {
+    if (!this.isGitRepo() || paths.length === 0) return null;
+    const specs = paths.map((path) => `:(literal)${path}`);
+    const reset = gitRaw(this.home, "reset", "-q", "--", ...specs);
+    if (!reset.ok) return reset.err.trim() || "git reset failed";
+    return gitRaw(this.home, "diff", "--cached", "--quiet", "--", ...specs).ok ? null : "the index still differs from HEAD";
   }
 
   /** True when the history of the store has a commit whose message holds `line`. */

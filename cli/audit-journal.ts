@@ -2,16 +2,18 @@
 // that stops between two of those steps would leave files that git does not hold, or a commit that
 // the receipt does not know. So the command writes the journal first: every file that it will change,
 // with the text before and after, and the line that its commit message will carry. Then it writes
-// the files, commits, and clears the journal.
+// the files, commits, sets the real index, and clears the journal.
 //
-// The next Apply or undo reads a journal that is left over. When the commit exists in the history,
-// the command finishes the work that came after it. Otherwise it puts every file back, as far as
-// the file still holds the text that the command wrote.
+// Every command that writes the store takes the store's lock, and settles a journal that is left over
+// as its first step. When the commit exists in the history, the command finishes the work that came
+// after it. Otherwise it puts every file back, as one unit. A file that holds neither its text before
+// nor its text after was changed since. Then nothing is written, the journal stays, and the error
+// names the files.
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { KbError } from "./note.ts";
-import { type Store, writeAtomic } from "./store.ts";
+import { type Store, git, writeAtomic } from "./store.ts";
 import { pruneEmpty } from "./write.ts";
 
 /** One file of the plan. `path` is relative to the store. `null` means no file. */
@@ -35,12 +37,34 @@ export interface Journal<F = unknown> {
 
 const journalPath = (store: Store) => store.statePath("audit-journal.json");
 
+/** An error that leaves the journal in place: the command wrote nothing more, and a later command settles the journal. */
+export class JournalKept extends KbError {}
+
 export function readJournal<F>(store: Store): Journal<F> | null {
+  const path = journalPath(store);
+  if (!existsSync(path)) return null;
   try {
-    return JSON.parse(readFileSync(journalPath(store), "utf8")) as Journal<F>;
+    return JSON.parse(readFileSync(path, "utf8")) as Journal<F>;
   } catch {
-    return null;
+    throw new JournalKept("an earlier kb command left a journal that kb cannot read (.state/audit-journal.json). Nothing was written. Check the files of that command, then delete the journal.");
   }
+}
+
+const OPERATIONS = ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"];
+
+/** The git operation that waits for the user in the store (a merge, a rebase, a revert, a cherry-pick), or undefined. */
+export function gitBusy(store: Store): string | undefined {
+  if (!store.isGitRepo()) return undefined;
+  return OPERATIONS.find((name) => {
+    const path = git(store.home, "rev-parse", "--git-path", name).out;
+    return path !== "" && existsSync(resolve(store.home, path));
+  });
+}
+
+/** Stop before a write while git has an operation in progress: its files and index are not the command's to change. */
+export function checkNotBusy(store: Store): void {
+  const busy = gitBusy(store);
+  if (busy) throw new KbError(`git has an operation in progress in the store (${busy}). Finish or abort it, then run the command again.`);
 }
 
 const saveJournal = (store: Store, journal: Journal) => writeAtomic(journalPath(store), `${JSON.stringify(journal)}\n`);
@@ -62,16 +86,29 @@ function put(store: Store, path: string, text: string | null, inStore: boolean):
   }
 }
 
+/** Every file of the journal, instruction file last. `shown` is the name in a message. */
+function entries(store: Store, journal: Journal) {
+  return [
+    ...journal.files.map((file) => ({ ...file, shown: file.path, path: join(store.home, file.path), inStore: true })),
+    ...(journal.instruction ? [{ ...journal.instruction, shown: journal.instruction.path, inStore: false }] : []),
+  ];
+}
+
 /**
- * Put every file of the journal back to its text before, in the reverse order of the writes. A file
- * that holds neither the text after nor is gone as planned is left alone: the user changed it since.
+ * Put every file of the journal back to its text before, as one unit, in the reverse order of the
+ * writes. A file that holds neither its text before nor its text after was changed since. Then
+ * nothing is written, and the error names those files.
  */
 export function rollBack(store: Store, journal: Journal): void {
-  const files = [
-    ...(journal.instruction ? [{ ...journal.instruction, inStore: false }] : []),
-    ...journal.files.map((file) => ({ ...file, path: join(store.home, file.path), inStore: true })),
-  ].reverse();
-  for (const file of files) if (textOf(file.path) === file.after) put(store, file.path, file.before, file.inStore);
+  const all = entries(store, journal);
+  const changed = all.filter((file) => {
+    const now = textOf(file.path);
+    return now !== file.before && now !== file.after;
+  });
+  if (changed.length > 0) {
+    throw new JournalKept(`an earlier kb command stopped before its commit, and ${changed.map((file) => file.shown).join(", ")} changed after it. kb wrote nothing and keeps the journal (.state/audit-journal.json). Put ${changed.length === 1 ? "that file" : "those files"} in the state you want by hand, then delete the journal.`);
+  }
+  for (const file of all.reverse()) if (textOf(file.path) === file.after && file.after !== file.before) put(store, file.path, file.before, file.inStore);
 }
 
 /**
@@ -81,13 +118,11 @@ export function rollBack(store: Store, journal: Journal): void {
  * the error says why. After a commit the caller sets its own state and clears the journal.
  */
 export function perform(store: Store, journal: Journal, message: string): { committed: boolean } {
-  const read = [
-    ...(journal.instruction ? [journal.instruction] : []),
-    ...journal.files.map((file) => ({ ...file, path: join(store.home, file.path) })),
-  ];
-  const changed = read.filter((file) => textOf(file.path) !== file.before).map((file) => file.path.startsWith(`${store.home}/`) ? file.path.slice(store.home.length + 1) : file.path);
+  checkNotBusy(store);
+  const changed = entries(store, journal).filter((file) => textOf(file.path) !== file.before).map((file) => file.shown);
   if (changed.length > 0) throw new KbError(`a note changed while the command ran (${[...new Set(changed)].join(", ")}). Try again.`);
   saveJournal(store, journal);
+  let committed: boolean;
   try {
     if (journal.instruction) put(store, journal.instruction.path, journal.instruction.after, false);
     for (const file of journal.files) put(store, join(store.home, file.path), file.after, true);
@@ -95,13 +130,23 @@ export function perform(store: Store, journal: Journal, message: string): { comm
     store.writeIndex();
     const made = store.commitPaths(message, journal.files.map((file) => file.path));
     if (made.error !== undefined) throw new KbError(`git refused the commit.\n${made.error}`);
-    return { committed: made.committed };
+    committed = made.committed;
   } catch (error) {
-    rollBack(store, journal);
+    try {
+      rollBack(store, journal);
+    } catch (refused) {
+      throw new JournalKept(`${(error as Error).message}\n${(refused as Error).message}`);
+    }
     clearJournal(store);
     store.writeIndex();
     throw error;
   }
+  // The commit exists. The journal stays until the real index holds what the commit holds for these paths.
+  if (committed) {
+    const failed = store.syncIndex(journal.files.map((file) => file.path));
+    if (failed) throw new JournalKept(`the commit is made, but git could not set the index for its files (${failed}). kb keeps the journal, and the next kb command that writes finishes the work.`);
+  }
+  return { committed };
 }
 
 /**
@@ -111,10 +156,12 @@ export function perform(store: Store, journal: Journal, message: string): { comm
 export function recover<F>(store: Store, finish: (final: F) => void): void {
   const journal = readJournal<F>(store);
   if (!journal) return;
+  checkNotBusy(store);
   const commits = store.isGitRepo() && store.config().autocommit;
   const committed = commits ? store.hasCommit(journal.trailer) : journal.phase === "written";
   if (committed) {
-    store.syncIndex(journal.files.map((file) => file.path));
+    const failed = store.syncIndex(journal.files.map((file) => file.path));
+    if (failed) throw new JournalKept(`an earlier kb command made its commit, but git could not set the index for its files (${failed}). kb wrote nothing and keeps the journal (.state/audit-journal.json). Fix the cause, then run the command again.`);
     finish(journal.final);
   } else {
     rollBack(store, journal);

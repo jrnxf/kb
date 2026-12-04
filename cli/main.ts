@@ -26,6 +26,7 @@ import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
+import { locked } from "./locked.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
 import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
@@ -1018,21 +1019,30 @@ function cmdSync(store: Store): Output {
 }
 
 /** Each command that runs, by name. The words that print the help or the version are in main(). */
-const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Output | Promise<Output>> = {
+type Handler = (store: Store, args: Args, json: boolean) => Output | Promise<Output>;
+
+/** A command that writes the store's notes holds the store's lock from its first read to its last write, and settles an Apply or undo that a stopped process left. */
+const writing = (what: string, run: (store: Store, args: Args) => Output): Handler => (store, args) => locked(store, what, () => run(store, args));
+
+const HANDLERS: Record<string, Handler> = {
   context: cmdContext,
-  scope: cmdScope,
-  add: async (store, args) => cmdAdd(store, args, await inputText(args, "add")),
+  scope: (store, args) => (args.positional[0] === "move" ? locked(store, "move the scope", () => cmdScope(store, args)) : cmdScope(store, args)),
+  add: async (store, args) => {
+    // The input is read first: a slow pipe must not hold the lock.
+    const text = await inputText(args, "add");
+    return locked(store, "add a note", () => cmdAdd(store, args, text));
+  },
   show: cmdShow,
   search: cmdSearch,
   list: cmdList,
   verdict: (store, args) => cmdVerdict(store, args.positional[0], args.positional.slice(1), sessionOf(args.flags.get("session"))),
   log: cmdLog,
-  trash: (store, args) => cmdMove(store, args, true),
-  restore: (store, args) => cmdMove(store, args, false),
-  delete: cmdDelete,
-  "empty-trash": cmdEmptyTrash,
+  trash: writing("trash a note", (store, args) => cmdMove(store, args, true)),
+  restore: writing("restore a note", (store, args) => cmdMove(store, args, false)),
+  delete: writing("delete a note", cmdDelete),
+  "empty-trash": writing("empty the trash", cmdEmptyTrash),
   stale: cmdStale,
-  verify: cmdVerify,
+  verify: writing("verify a note", cmdVerify),
   budget: cmdBudget,
   instructions: cmdInstructions,
   saved: cmdSaved,
