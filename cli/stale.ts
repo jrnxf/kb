@@ -2,7 +2,7 @@
 // reason to look at a note, never a verdict.
 
 import { readFileSync, rmSync } from "node:fs";
-import { type AnchorReader, anchorFile, anchorReader, hashChanged, splitAnchor } from "./anchors.ts";
+import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
 import { NOT_NEEDED_SESSIONS, judgments, lastActivity } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
@@ -75,7 +75,8 @@ function movedAnchors(note: Pick<StoredNote, "anchors">, changed: Set<string>, g
   const moved = note.anchors
     .filter((anchor) => !gone.has(anchor))
     .map((anchor) => splitAnchor(anchor).path)
-    .filter((path) => [...changed].some((file) => file === path || file.startsWith(`${path.replace(/\/+$/, "")}/`)));
+    // git names each file in one form, and an anchor may say "./src/a.ts".
+    .filter((path) => [...changed].some((file) => file === samePath(path) || file.startsWith(`${samePath(path)}/`)));
   return [...new Set(moved)];
 }
 
@@ -259,7 +260,7 @@ export const CHANGED_LINES = "The lines that changed since the last check (- the
 
 /** What `kb show` says of anchors whose changed lines kb cannot tell. It does not guess them. */
 export const changedUnknown = (anchors: string[]) =>
-  `kb cannot show the changed lines of ${anchors.join(", ")}: no commit holds the text that the last check saw, or the file is binary or too large.`;
+  `kb cannot show the changed lines of ${anchors.join(", ")}: no commit holds the text that the last check saw, or the file is binary, too large or outside the checkout.`;
 
 /**
  * A file apart from the count. A write to the store clears the count. This file stays, because

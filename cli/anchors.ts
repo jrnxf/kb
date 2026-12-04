@@ -3,9 +3,9 @@
 // any machine and with no git, that the code is not what the check saw.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
-import { maskSecrets } from "./secrets.ts";
+import { maskToolText } from "./secrets.ts";
 import { git } from "./store.ts";
 
 /** An anchor's path, and its symbol after "#" or "". */
@@ -143,118 +143,9 @@ export function hashChanged(note: { anchors: string[]; anchor_hashes?: AnchorHas
   return Object.keys(now).filter((anchor) => now[anchor] !== hashes[anchor]);
 }
 
-// ---- symbol anchors at a write: a note that names a symbol of its file anchors on that symbol ----
-
 /** An anchor path in one form: "./src//a.ts" and "src/a.ts" are the same file. */
 export function samePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^(?:\.\/)+/, "").replace(/\/(?:\.\/)+/g, "/").replace(/\/$/, "");
-}
-
-/** A language that kb can read the top-level names of: the lines that declare one, and the quote of a string that can span lines. */
-interface Language {
-  declares: RegExp;
-  quotes: string[];
-}
-
-const NAME = String.raw`([A-Za-z_$][\w$]*)`;
-/**
- * The top-level declarations of the languages kb sees most. kb parses no language, so a
- * declaration is a keyword at column 0. An indented line is a method or a local, and its name may
- * be in the file more than once, so it never counts.
- */
-const LANGUAGES: [RegExp, Language][] = [
-  [/\.(?:[cm]?[jt]sx?)$/, { declares: new RegExp(String.raw`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|class|interface|enum|const\s+enum|const|let|var|type|namespace)\s+${NAME}`), quotes: ["`"] }],
-  [/\.py$/, { declares: new RegExp(String.raw`^(?:async\s+)?(?:def|class)\s+${NAME}`), quotes: ['"""', "'''"] }],
-  [/\.rs$/, { declares: new RegExp(String.raw`^(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|struct|enum|trait|type|const|static|mod|union)\s+${NAME}`), quotes: [] }],
-  [/\.go$/, { declares: new RegExp(String.raw`^(?:func\s+(?:\([^)]*\)\s*)?|type\s+|const\s+|var\s+)${NAME}`), quotes: ["`"] }],
-];
-
-/**
- * The names that a file declares once at its top level. A name declared twice (two receivers of a
- * Go method, an overload) is left out: an anchor on it would not say which one. A line inside a
- * string that spans lines, such as a template, declares nothing. null for a language kb does not read.
- */
-export function declaredNames(path: string, text: string): Set<string> | null {
-  const language = LANGUAGES.find(([ext]) => ext.test(path))?.[1];
-  if (!language) return null;
-  const count = new Map<string, number>();
-  let open: string | null = null;
-  for (const line of text.split("\n")) {
-    const name = open === null ? language.declares.exec(line)?.[1] : undefined;
-    if (name) count.set(name, (count.get(name) ?? 0) + 1);
-    for (const quote of language.quotes) {
-      if (open !== null && open !== quote) continue;
-      // A quote after a backslash is part of the string.
-      const seen = line.split(quote).length - 1 - (line.split(`\\${quote}`).length - 1);
-      if (seen % 2 === 1) open = open === null ? quote : null;
-    }
-  }
-  return new Set([...count].filter(([, n]) => n === 1).map(([name]) => name));
-}
-
-/** A code span that is one name, or a call of one: `total`, `total()`, `total(rows)`. A path, a member or a sentence is no such span. */
-const NAME_SPAN = /^([A-Za-z_$][\w$]*)(?:\([^()]*\))?$/;
-
-/** The names that a note's text gives as code: each code span that is one name. */
-export function namesInText(text: string): Set<string> {
-  const names = new Set<string>();
-  for (const [, span] of text.matchAll(/`([^`\n]+)`/g)) {
-    const name = NAME_SPAN.exec(span!.trim())?.[1];
-    if (name) names.add(name);
-  }
-  return names;
-}
-
-/** A note that names more symbols of one file than this is about the file, so its anchor stays on the file. */
-export const SYMBOLS_PER_FILE = 3;
-
-/** One anchor on a whole file that a write turned into anchors on symbols. */
-export interface Narrowed {
-  from: string;
-  to: string[];
-}
-
-/** The text of an anchor path, or null: a folder, a file that is not there, or a file kb does not read. */
-export type PathText = (path: string) => string | null;
-
-/** The text of each anchor path in the checkout at root. */
-export const checkoutText = (root: string, read: AnchorReader = anchorReader()): PathText => (path) => {
-  const full = anchorFile(root, path);
-  return full === null ? null : read(full);
-};
-
-/** The text of each anchor path as it was at a commit. */
-export const commitText = (root: string, commit: string): PathText => (path) => textAt(root, commit, path);
-
-/**
- * The anchors of a note, with each anchor on a whole file that the note's text names a symbol of
- * turned into `path#symbol`, one per symbol. An anchor on a symbol gives no mark for a change
- * elsewhere in the file: a comment, another function. kb narrows only when it is sure: the note
- * names the symbol in a code span, and the file declares it once at its top level in a language
- * kb reads. A path in `keep` stays whole: the writer gave it on purpose. So does a path that the
- * note already anchors on a symbol, and a file of which the note names more than SYMBOLS_PER_FILE.
- */
-export function narrowAnchors(anchors: string[], text: string, textOf: PathText, keep: ReadonlySet<string> = new Set()): { anchors: string[]; narrowed: Narrowed[] } {
-  const named = namesInText(text);
-  const narrowed: Narrowed[] = [];
-  if (named.size === 0) return { anchors, narrowed };
-  const onSymbol = new Set(anchors.map(splitAnchor).filter((each) => each.symbol).map((each) => samePath(each.path)));
-  const out: string[] = [];
-  for (const anchor of anchors) {
-    const { path, symbol } = splitAnchor(anchor);
-    const whole = !symbol && !keep.has(samePath(path)) && !onSymbol.has(samePath(path));
-    const content = whole ? textOf(path) : null;
-    const declared = content === null ? null : declaredNames(path, content);
-    const defined = declared === null ? [] : [...declared].filter((name) => named.has(name) && hashText(content!, name) !== null);
-    const to = defined.map((name) => `${path}#${name}`).filter((each) => !out.includes(each));
-    if (to.length === 0 || defined.length > SYMBOLS_PER_FILE) {
-      out.push(anchor);
-      continue;
-    }
-    out.push(...to);
-    narrowed.push({ from: anchor, to });
-  }
-  return { anchors: out, narrowed };
 }
 
 // ---- the lines that changed, so the session that gets the mark can judge the note in place ----
@@ -269,8 +160,8 @@ function hashedLines(text: string, symbol: string): string[] | null {
 const DIFF_CELLS = 250_000;
 /** A file over this size gets no changed lines: masking its secrets would slow a hook. */
 const PREVIEW_MAX_CHARS = 256_000;
-/** A text with a NUL, a control character or a byte that is no UTF-8 is not shown. */
-const BINARY = /[\u0000-\u0008\u000E-\u001F�]/;
+/** A text with a control character other than a tab, a line feed or a carriage return, or a byte that is no UTF-8, is not shown. */
+const BINARY = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\uFFFD]/;
 
 /**
  * The lines that left and the lines that came, as "- line" and "+ line", in the order of the text.
@@ -301,13 +192,34 @@ export function lineDiff(before: string[], after: string[]): string[] | null {
   return out;
 }
 
-/** The text of a file at a commit, as a checkout gives it. null when the commit or the file is not there, or the path leaves the repo or names a folder. */
+/** Git's mode of a symbolic link. Its blob is the target path, never the text that a checkout reads through it. */
+const SYMLINK_MODE = "120000";
+
+/**
+ * The text of a file at a commit, as a checkout gives it. null when the commit or the file is not
+ * there, or the path leaves the repo, names a folder or is a symbolic link.
+ */
 function textAt(root: string, commit: string, path: string): string | null {
   const clean = samePath(path);
   if (clean === "" || clean.split("/").includes("..")) return null;
-  if (git(root, "cat-file", "-t", `${commit}:${clean}`).out !== "blob") return null;
+  // "<mode> <type> <object>\t<path>": one entry, the path itself.
+  const entry = git(root, "ls-tree", "-z", commit, "--", clean);
+  const [info, named] = entry.ok ? entry.out.replace(/\0$/, "").split("\t") : [];
+  const [mode, type] = info ? info.split(" ") : [];
+  if (named !== clean || type !== "blob" || mode === SYMLINK_MODE) return null;
   const shown = git(root, "cat-file", "--filters", `${commit}:${clean}`);
   return shown.ok && Buffer.byteLength(shown.out) <= READ_MAX_BYTES ? shown.out : null;
+}
+
+/** True when a file is in the checkout at root once every link on its way is followed. */
+function inCheckout(root: string, full: string): boolean {
+  try {
+    const home = realpathSync(root);
+    const real = realpathSync(full);
+    return real === home || real.startsWith(home + sep);
+  } catch {
+    return false;
+  }
 }
 
 /** The changed lines of a note, and the anchors that changed but whose lines kb cannot tell. */
@@ -321,8 +233,14 @@ export interface ChangedLines {
  * hash is compared by commit and named by its path, so `file#limit` keeps its symbol here.
  */
 function changedAnchors(note: { anchors: string[]; anchor_hashes?: AnchorHashes }, changed: string[]): string[] {
-  const named = new Set(changed);
-  return note.anchors.filter((anchor) => named.has(anchor) || (note.anchor_hashes?.[anchor] === undefined && named.has(splitAnchor(anchor).path)));
+  const named = new Set(changed.map(sameAnchor));
+  return note.anchors.filter((anchor) => named.has(sameAnchor(anchor)) || (note.anchor_hashes?.[anchor] === undefined && named.has(samePath(splitAnchor(anchor).path))));
+}
+
+/** An anchor in one form: its path as `samePath` gives it, and its symbol. */
+function sameAnchor(anchor: string): string {
+  const { path, symbol } = splitAnchor(anchor);
+  return symbol ? `${samePath(path)}#${symbol}` : samePath(path);
 }
 
 /**
@@ -330,7 +248,8 @@ function changedAnchors(note: { anchors: string[]; anchor_hashes?: AnchorHashes 
  * the anchor, then its lines that left ("- ") and came ("+ "), with each secret masked. The text
  * of the check is the file at `verified_at_commit`, and only when it is the text the check saw:
  * for an anchor with a hash, the hash of that text must match. Else the anchor is in `unknown`:
- * a check of text that no commit holds, no commit, a binary or too large file. The text is cut at
+ * a check of text that no commit holds, no commit, a binary or too large file, a symbolic link
+ * at the commit, or a file that is outside the checkout once its links are followed. The text is cut at
  * `max` characters with "\n..." in them. Each anchor costs a git call, so the work stops when the
  * text is full or after `anchorsMax` anchors.
  */
@@ -349,12 +268,18 @@ export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHa
     // A file that is gone, or a folder, has its own reason and no lines.
     if (now === null) continue;
     tried++;
+    // The hash reads through a link, but no text from outside the checkout is shown.
+    if (!inCheckout(root, full!)) {
+      result.unknown.push(anchor);
+      continue;
+    }
     const then = commit ? textAt(root, commit, path) : null;
     const hash = note.anchor_hashes?.[anchor];
     const known = then !== null && then.length <= PREVIEW_MAX_CHARS && now.length <= PREVIEW_MAX_CHARS && !BINARY.test(then) && !BINARY.test(now) && (hash === undefined || hashText(then, symbol) === hash);
     // The secrets go before the diff, so a key over several lines is still seen whole.
-    const before = known ? hashedLines(maskSecrets(then), symbol) : null;
-    const after = known ? hashedLines(maskSecrets(now), symbol) ?? [] : null;
+    // The masks are those of a tool's output: code says `password = "x"` with a value of any length.
+    const before = known ? hashedLines(maskToolText(then), symbol) : null;
+    const after = known ? hashedLines(maskToolText(now), symbol) ?? [] : null;
     const diff = before && after ? lineDiff(before, after) : null;
     if (diff === null) {
       result.unknown.push(anchor);

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { changedLines, declaredNames, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
+import { changedLines, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
 import { buildContext } from "../cli/context.ts";
 import { OUTPUT_CHARS, afterRead, beforeCommand } from "../cli/fire.ts";
 import { parseNote } from "../cli/note.ts";
@@ -206,67 +206,6 @@ describe("a note with hashes is compared with the files as they are", () => {
   });
 });
 
-describe("kb add anchors on the symbols that a note names", () => {
-  test("a symbol in a code span narrows the file anchor, so a comment elsewhere gives no mark and a change to the symbol does", () => {
-    const { repo, store } = fixture();
-    const made = add(store, repo, { title: "Append returns the count", body: "`append()` gives the new length of rows.", anchors: ["src/ledger.ts", "src/rates.ts"] });
-    expect(made.json.symbol_anchors).toEqual([{ from: "src/ledger.ts", to: ["src/ledger.ts#append"] }]);
-    expect(kb(store, ["add"], { cwd: repo, stdin: JSON.stringify({ title: "Append twice", kind: "gotcha", scope: "repo", body: "See `append`.", anchors: ["src/ledger.ts"] }) }).stdout).toContain("anchored src/ledger.ts#append for src/ledger.ts");
-    const id = made.json.id as string;
-    // rates.ts defines no name that the note gives, so its anchor stays on the file.
-    expect(store.find(id)!.anchors).toEqual(["src/ledger.ts#append", "src/rates.ts"]);
-    edit(repo, "export const total", "// totals are cached\nexport const total");
-    expect(hashChanged(store.find(id)!, repo)).toEqual([]);
-    edit(repo, "rows.push(row)", "rows.unshift(row)");
-    expect(hashChanged(store.find(id)!, repo)).toEqual(["src/ledger.ts#append"]);
-  });
-
-  test("a plain word is no symbol, too many symbols keep the file, and an update can take the whole file back", () => {
-    const { repo, store } = fixture();
-    // "append" and "total" are words of the prose here, not code.
-    const prose = add(store, repo, { title: "We append rows and keep a total", anchors: ["src/ledger.ts"] }).json;
-    expect([prose.symbol_anchors, store.find(prose.id)!.anchors]).toEqual([undefined, ["src/ledger.ts"]]);
-    writeFileSync(join(repo, "src/limits.ts"), "export const MAX_ROWS = 9;\nexport const MIN_ROWS = 1;\nexport const MAX_COLS = 4;\nexport const MIN_COLS = 1;\n");
-    const many = add(store, repo, { title: "The limits are `MAX_ROWS`, `MIN_ROWS`, `MAX_COLS` and `MIN_COLS`", anchors: ["src/limits.ts"] }).json;
-    expect(store.find(many.id)!.anchors).toEqual(["src/limits.ts"]);
-    writeFileSync(join(repo, "src/sum.ts"), "export function sum(all: number[]) {\n  const count = all.length;\n  return count;\n}\n");
-    const local = add(store, repo, { title: "Sum reads `count` first", anchors: ["src/sum.ts"] }).json;
-    expect(store.find(local.id)!.anchors).toEqual(["src/sum.ts"]);
-    // A name that only code writes is still no symbol outside a code span.
-    expect(store.find(add(store, repo, { title: "Every row passes appendAll", anchors: ["src/ledger.ts"] }).json.id)!.anchors).toEqual(["src/ledger.ts"]);
-    const narrow = add(store, repo, { title: "Rows go through `appendAll`", anchors: ["src/ledger.ts"] }).json.id as string;
-    expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts#appendAll"]);
-    // The note named the file before, so the whole file is what the writer wants now, also as "./src/ledger.ts".
-    const wide = kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ id: narrow, anchors: ["./src/ledger.ts"] }) }).json;
-    expect(wide.symbol_anchors).toBeUndefined();
-    expect(store.find(narrow)!.anchors).toEqual(["./src/ledger.ts"]);
-  });
-
-  test("only a name declared once at the top level counts: no path part, no template line, no method name twice", () => {
-    const { repo, store } = fixture();
-    writeFileSync(join(repo, "src/ts.ts"), "export function ts() {}\nconst page = `\nfunction fake() {}\n`;\n");
-    for (const body of ["It lives in `src/ts.ts`.", "`fake` is markup."]) expect(store.find(add(store, repo, { title: "The ts file", body, anchors: ["src/ts.ts"] }).json.id)!.anchors).toEqual(["src/ts.ts"]);
-    // The writer gave a symbol of the file, so the anchor on the whole file is on purpose.
-    expect(store.find(add(store, repo, { title: "Ts", body: "`ts` is empty.", anchors: ["src/ts.ts#ts", "src/ts.ts"] }).json.id)!.anchors).toEqual(["src/ts.ts#ts", "src/ts.ts"]);
-    expect(declaredNames("a.rs", "impl A {\n    pub fn size() {}\n}\nimpl B {\n    pub fn size() {}\n}\npub const MAX: u8 = 1;\npub(crate) fn run() {}\n")).toEqual(new Set(["MAX", "run"]));
-    expect(declaredNames("a.go", "func (a *A) Size() int {}\nfunc (b B) Size() int {}\nfunc (c *C) Close() {}\nfunc main() {}\n")).toEqual(new Set(["Close", "main"]));
-    expect(declaredNames("a.py", 'def pay():\n    def inner():\n        pass\nDOC = """\ndef fake():\n"""\nclass Order:\n    pass\n')).toEqual(new Set(["pay", "Order"]));
-    expect(declaredNames("a.txt", "function x() {}\n")).toBeNull();
-  });
-
-  test("a recovery with --as-of narrows by the file as it was then", () => {
-    const { repo, store } = fixture();
-    const then = sh(repo, "git", "log", "-1", "--format=%cI");
-    Bun.sleepSync(1100);
-    edit(repo, "export const total", "export function refund() {}\nexport const total");
-    commit(repo, "add refund");
-    const made = kb(store, ["add", "--json", "--as-of", then], { cwd: repo, stdin: JSON.stringify({ title: "Refunds", kind: "decision", scope: "repo", new: true, body: "`refund` and `append` share rows.", anchors: ["src/ledger.ts"] }) }).json;
-    const note = store.find(made.id)!;
-    expect(note.anchors).toEqual(["src/ledger.ts#append"]);
-    expect(note.anchor_hashes).toEqual({ "src/ledger.ts#append": hashText(LEDGER, "append")! });
-  });
-});
-
 describe("the changed lines come with the mark", () => {
   test("a line diff keeps the order, and gives only what left and what came", () => {
     expect(lineDiff(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])).toEqual(["- b", "+ x", "+ e"]);
@@ -340,12 +279,60 @@ describe("the changed lines come with the mark", () => {
     expect(fired.text).not.toContain("The lines that changed");
   });
 
-  test("the changed lines never take a hook text past its budget", () => {
+  test("a password that came or left is masked at a load and in kb show --json", () => {
     const { repo, store } = fixture();
-    for (let i = 0; i < 12; i++) add(store, repo, { title: `Never run make wipe ${i} ${"t".repeat(200)}`, kind: "gotcha", body: "b".repeat(700), anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
-    edit(repo, "rows.push(row)", `rows.unshift(${"x".repeat(400)})`);
+    edit(repo, "rows.push(row);", "rows.push(row);\n  // dsn: db://ledger?password=orchid");
+    commit(repo, "a password");
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, "rows.push(row);\n  // dsn: db://ledger?password=orchid", "rows.unshift(row);\n  // dsn: db://ledger?password=violet");
+    const loaded = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(loaded).toContain("The lines that changed");
+    // Masked, the two password lines are the same, so only the real change is left.
+    expect(shown.changed_lines).toBe("src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
+    for (const text of [loaded, JSON.stringify(shown)]) for (const word of ["orchid", "violet"]) expect(text).not.toContain(word);
+  });
+
+  test("a stop refuses at once with no git read, and points at kb show for the lines", () => {
+    const { repo, store } = fixture();
+    // A filter that takes 3 s on every read of a blob from git.
+    writeFileSync(join(repo, ".gitattributes"), "*.ts filter=slow\n");
+    sh(repo, "git", "config", "filter.slow.smudge", "sleep 3; cat");
+    commit(repo, "a slow filter");
+    add(store, repo, { title: "Never run make wipe", kind: "gotcha", body: "It wipes the ledger.", anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const start = performance.now();
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(fired.stop).toBe(true);
+    expect(fired.text).toContain("`kb show <id>` prints the lines that changed.");
+    expect(fired.text).not.toContain("The lines that changed");
+  });
+
+  test("a file that became a symlink to a file outside the checkout gives no lines", () => {
+    const { repo, store } = fixture();
+    writeFileSync(join(repo, "src/conf.ts"), "export const mode = 1;\n");
+    commit(repo, "a conf");
+    const id = add(store, repo, { title: "The mode is one", kind: "gotcha", body: "Keep it.", anchors: ["src/conf.ts"], triggers: ["cmd: make conf"] }).json.id as string;
+    const outside = join(tempRepo(), "private.txt");
+    writeFileSync(outside, "outside-only-text\n");
+    rmSync(join(repo, "src/conf.ts"));
+    symlinkSync(outside, join(repo, "src/conf.ts"));
+    expect(hashChanged(store.find(id)!, repo)).toEqual(["src/conf.ts"]);
+    const fired = beforeCommand(store, "make conf", repo, { session_id: "s1" })!;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(fired.text).toContain("The mode is one");
+    expect(shown.changed_lines_unknown).toEqual(["src/conf.ts"]);
+    for (const text of [fired.text, JSON.stringify(shown)]) expect(text).not.toContain("outside-only-text");
+  });
+
+  test("a refusal by many stop notes stays under the hook cap, and says how many it left out", () => {
+    const { repo, store } = fixture();
+    for (let i = 0; i < 36; i++) add(store, repo, { title: `Never run make wipe ${i} ${"t".repeat(200)}`, kind: "gotcha", body: "b".repeat(700), anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
     const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
     expect(fired.stop).toBe(true);
     expect(fired.text.length).toBeLessThanOrEqual(OUTPUT_CHARS);
+    expect(fired.text).toMatch(/\n\d+ more notes stop this command too, and did not fit here\. `kb log --session s1` lists them\./);
   });
 });

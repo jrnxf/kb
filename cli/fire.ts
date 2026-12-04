@@ -33,17 +33,20 @@ export const STOP_WINDOW_MS = 3000;
 const CHANGED_PATHS = 3;
 /** Under the notes of a call, when one has the mark. It comes with the note, so the session that uses the note checks it. */
 const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
+/** A refusal reads no file at a commit, so it must not wait on git: it points at the lines instead. */
+const CHANGED_STOP_NOTE = `${CHANGED_NOTE} \`kb show <id>\` prints the lines that changed.`;
 /**
- * The changed lines under a note with the mark are cut at this length, and at most DIFFS_PER_CALL
- * notes get them, from at most DIFF_ANCHORS anchors each: each anchor costs a git call. They come
- * last, and only while the whole text stays under OUTPUT_CHARS.
+ * The changed lines under a note with the mark, with their heading, are cut at this length, and
+ * at most DIFFS_PER_CALL notes get them, from at most DIFF_ANCHORS anchors each: each anchor costs
+ * a git call. They come last, and only while the whole text stays under OUTPUT_CHARS. A refusal
+ * gets none.
  */
 export const DIFF_CHARS = 300;
 const DIFFS_PER_CALL = 2;
 const DIFF_ANCHORS = 3;
 /** Changed lines shorter than this say too little to be worth their place. */
 const MIN_DIFF_CHARS = 60;
-/** The changed lines never take a text past this length. Claude Code caps a hook text at 10,000 characters. */
+/** No text is longer than this: title lines are left out to fit. Claude Code caps a hook text at 10,000 characters. */
 export const OUTPUT_CHARS = 9_800;
 
 /** A title longer than this is cut. With the caps above, the text stays far under the 10,000 character limit of a hook. */
@@ -248,18 +251,35 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
   }
   if (fires.length === 0 && again.length === 0) return null;
   const first = fires.some((fire) => fire.kind === "stop");
+  const stop = first || again.length > 0;
+  // The title lines that did not fit in OUTPUT_CHARS. The log of the session still names them.
+  let cutStops = 0;
+  let cutLines = 0;
+  const log = typeof reader.session_id === "string" && reader.session_id ? `kb log --session ${reader.session_id}` : "kb log";
   const compose = () => {
     const parts = again.length > 0 ? [stopAgain(again)] : [];
     if (blocks.length > 0) parts.push(first ? STOP_LEAD : shape.lead(fires.length), ...blocks);
     if (stopLines.length > 0) parts.push(`${STOP_TITLES}\n${stopLines.join("\n")}`);
+    if (cutStops > 0) parts.push(`${cutStops} more ${cutStops === 1 ? "note stops" : "notes stop"} this command too, and did not fit here. \`${log}\` lists them.`);
     if (lines.length > 0) parts.push(`${blocks.length === 0 ? shape.onlyTitles : shape.titles}\n${lines.join("\n")}`);
+    if (cutLines > 0) parts.push(`${cutLines} more ${cutLines === 1 ? "note" : "notes"} did not fit here. \`${log}\` lists them.`);
     let text = parts.join("\n\n");
     if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
-    if (fires.some((fire) => fire.changed)) text += `\n\n${CHANGED_NOTE}`;
+    if (fires.some((fire) => fire.changed)) text += `\n\n${stop ? CHANGED_STOP_NOTE : CHANGED_NOTE}`;
     return text;
   };
-  if (marked.length > 0) addChangedLines(blocks, marked, OUTPUT_CHARS - compose().length);
-  return { text: compose(), stop: first || again.length > 0, scope, fires };
+  while (compose().length > OUTPUT_CHARS && lines.length + stopLines.length > 0) {
+    if (lines.length > 0) {
+      lines.pop();
+      cutLines++;
+    } else {
+      stopLines.pop();
+      cutStops++;
+    }
+  }
+  // A refusal waits on no git read: the changed lines come with a note that loads, never with a refusal.
+  if (marked.length > 0 && !stop) addChangedLines(blocks, marked, OUTPUT_CHARS - compose().length);
+  return { text: compose(), stop, scope, fires };
 }
 
 /**
@@ -272,7 +292,7 @@ function addChangedLines(blocks: string[], marked: { block: number; note: Note; 
   const read = anchorReader();
   for (const { block, note, changed, root } of marked.slice(0, DIFFS_PER_CALL)) {
     const heading = `\n${CHANGED_LINES}\n`;
-    const max = Math.min(DIFF_CHARS, room - heading.length);
+    const max = Math.min(DIFF_CHARS, room) - heading.length;
     if (max < MIN_DIFF_CHARS) return;
     let text = "";
     try {
