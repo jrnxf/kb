@@ -209,18 +209,24 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   note ids, never `--scope`. An unconfirmed note stays out of the session-start index and briefs.
   It loads at its trigger or anchored file and in a search. `kb verdict helped <id>` or
   `kb verify <id>` from another session confirms it, and so do an edit in `kb serve` and a checked
-  keep, a rewrite or a merge in an audit. The session that wrote the note cannot confirm it. Each
-  such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
-  note, `kb restore <id>` for a trashed one, and `kb revert <id> <op>` for an update.
+  keep, a rewrite or a merge in an audit. The session that wrote the note cannot confirm it: its
+  `kb verify` writes nothing to the note and says why. Each such write prints one command that
+  takes it back, and shows in `kb status` with it: `kb trash <id>` for a new note,
+  `kb restore <id>` for a trashed one, and `kb revert <id> <op>` for an update. When the log
+  cannot take the write, kb prints a warning, and the printed undo is the only copy.
 - **The undo of an update is by bytes.** Before kb writes an update by itself, it saves a receipt:
   the exact bytes of the file before, and the exact bytes it will write, under a random operation
   id. When the receipt cannot be saved, kb changes nothing. A revert writes the old bytes back
   only while the file holds the bytes kb wrote. When the file holds the old bytes, it says so and
-  writes nothing. Any other text is a later change, and the revert is refused. The receipts are
-  kept per machine and clear with the trash.
+  writes nothing. Any other bytes are a later change, and the revert is refused. kb compares bytes,
+  not decoded text, and the receipt keeps them in base64. The receipts are kept per machine and
+  clear with the trash. A known limit: an update without `--auto` writes before it takes the store
+  lock, so a hand edit can land between the compare and the write of a revert.
 - **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
-  kb commands and the save skill. `kb add --auto` and `kb trash --auto` refuse the same way.
+  kb commands and the save skill. A shell line counts as kb only when each part between `&&`,
+  `||`, `;` and `|` is a kb command. A write of a file that a kb command reads, such as the draft
+  of `kb add --file`, is part of the save. `kb add --auto` and `kb trash --auto` refuse the same way.
 - **A trash that clears itself.** `kb trash` moves a note to `trash/`, and `kb restore` brings it
   back. A note in the trash for more than `trashDays` (30) is deleted for good, before the next
   command. `kb delete` removes a note now, and `kb empty-trash` removes the whole trash. A new

@@ -120,8 +120,8 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
   } else {
     const held = store.withGitLock(() => {
       const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
-      const before = readFileSync(existing.path, "utf8");
-      const after = serializeNote(note);
+      const before = readFileSync(existing.path);
+      const after = Buffer.from(serializeNote(note), "utf8");
       const op = saveReceipt(store, note.id, before, after);
       writeAtomic(existing.path, after);
       store.track(existing.path);

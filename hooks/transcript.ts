@@ -473,12 +473,29 @@ export function promptAfter(path: string, since: string): { offset?: number } | 
   return typed ? { offset: first } : null;
 }
 
-/** A tool call that is part of a save, or a kb command: no new work to save. */
-const SAVE_WORK = /^\s*(kb|kb-transcript)(\s|$)/;
-const ownCall = (block: Block): boolean => {
-  const input = block.input as { skill?: unknown; command?: unknown } | undefined;
+/** One kb command, with no other program in the same shell line. */
+const KB_CALL = /^\s*(kb|kb-transcript)(\s|$)/;
+/** The parts of a shell line: a list joined by `&&`, `||`, `;`, `|` or a new line. Quotes are not read, so a part can be cut short and count as work. */
+const shellParts = (command: string): string[] => command.split(/&&|\|\||;|\||\n/).filter((part) => part.trim() !== "");
+/** A shell line that runs only kb: every part of it is a kb command. */
+const onlyKb = (command: string): boolean => {
+  const parts = shellParts(command);
+  return parts.length > 0 && parts.every((part) => KB_CALL.test(part));
+};
+
+/**
+ * A tool call that is part of a save, or a kb command: no new work to save. `kbLines` is each kb
+ * shell line of the same stretch. A Write or an Edit of a file that one of them names, such as the
+ * JSON draft of `kb add --file`, is a step of the save.
+ */
+const ownCall = (block: Block, kbLines: string[]): boolean => {
+  const input = block.input as { skill?: unknown; command?: unknown; file_path?: unknown } | undefined;
   if (block.name === "Skill") return typeof input?.skill === "string" && /(^|:)save$/.test(input.skill);
-  if (block.name === "Bash") return typeof input?.command === "string" && SAVE_WORK.test(input.command);
+  if (block.name === "Bash") return typeof input?.command === "string" && onlyKb(input.command);
+  if (block.name === "Write" || block.name === "Edit") {
+    const path = input?.file_path;
+    return typeof path === "string" && path !== "" && kbLines.some((line) => line.includes(path));
+  }
   return false;
 };
 
@@ -487,9 +504,10 @@ const ownCall = (block: Block): boolean => {
  * agent made a tool call that is not a kb command and not the save skill. False when it did none,
  * so a second save has nothing to save. Null for a transcript with no times, or one that cannot be
  * read. It reads only the last TAIL_BYTES. When even the first line there is after the save, the
- * session went on far past it: true.
+ * session went on far past it: true. `files` are the files that the kb command which asks reads,
+ * such as the draft of `kb add --file`: a write of one of them is a step of the save.
  */
-export function workAfter(path: string, since: string): boolean | null {
+export function workAfter(path: string, since: string, files: string[] = []): boolean | null {
   const at = Date.parse(since);
   if (Number.isNaN(at)) return null;
   let bytes: Buffer;
@@ -507,7 +525,9 @@ export function workAfter(path: string, since: string): boolean | null {
   }
   let timed = false;
   let before = false;
-  let work = false;
+  let typed = false;
+  /** The tool calls after the save. */
+  let calls: Block[] = [];
   const none = new Set<string>();
   while (pos < bytes.length) {
     const nl = bytes.indexOf(10, pos);
@@ -526,20 +546,28 @@ export function workAfter(path: string, since: string): boolean | null {
     timed = true;
     if (time <= at) {
       before = true;
-      work = false;
+      typed = false;
+      calls = [];
       continue;
     }
     if (line.isMeta || line.isSidechain || line.isCompactSummary) continue;
     if (line.type === "assistant") {
       const content = line.message?.content;
-      if (Array.isArray(content) && content.some((block) => block?.type === "tool_use" && !ownCall(block))) work = true;
+      if (Array.isArray(content)) calls.push(...content.filter((block): block is Block => block?.type === "tool_use"));
     } else if (line.type === "user") {
-      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) work = true;
+      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) typed = true;
     }
   }
   if (!timed) return null;
   if (!before && start > 0) return true;
-  return work;
+  // A draft can come before the kb command that reads it, so the kb lines are known first.
+  // The kb command that asks is not in the transcript yet, so it names its own file in `files`.
+  const kbLines = [...files, ...calls].flatMap((block) => {
+    if (typeof block === "string") return [block];
+    const command = (block.input as { command?: unknown } | undefined)?.command;
+    return block.name === "Bash" && typeof command === "string" && onlyKb(command) ? [command] : [];
+  });
+  return typed || calls.some((block) => !ownCall(block, kbLines));
 }
 
 /**
