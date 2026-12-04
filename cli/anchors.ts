@@ -155,7 +155,7 @@ export function hashChanged(note: { anchors: string[]; anchor_hashes?: AnchorHas
  * so a local inside a body is no symbol of the file.
  */
 const DEFINITION = /^\s*(?:(?:export|default|declare|async|pub(?:\([^)]*\))?|public|private|protected|static|abstract|readonly|final)\s+)*(?:function\*?|class|interface|enum|def|fn|func|struct|trait|module|namespace)\s+([A-Za-z_$][\w$]*)/;
-const TOP_DEFINITION = /^(?:(?:export|declare)\s+)*(?:const|let|var|type)\s+([A-Za-z_$][\w$]*)/;
+const TOP_DEFINITION = /^(?:(?:export|declare|pub(?:\([^)]*\))?)\s+)*(?:const|let|var|type)\s+([A-Za-z_$][\w$]*)/;
 
 /** The names that a text defines. */
 export function definedNames(text: string): Set<string> {
