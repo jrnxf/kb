@@ -313,7 +313,8 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
     // The note that stays loads where each merged note loaded, so it takes the triggers of all of them.
     const triggers = [...new Set([note, ...partners].flatMap((each) => each.triggers ?? []))];
     const fields: Partial<Note> | null =
-      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note) } : null)
+      // A checked keep is a person's review, so it also confirms a note that kb wrote by itself.
+      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note), unconfirmed: undefined, unconfirmed_by: undefined } : null)
       : pick.action === "rewrite" ? { ...text, last_verified: now, ...verifiedAt(note) }
       : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
       : null;

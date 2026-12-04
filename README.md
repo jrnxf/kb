@@ -203,14 +203,23 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
   No person read a note that `kb add --auto` wrote, so kb marks it `unconfirmed: true` in its front
-  matter. `kb trash --auto` sets no mark: it only lists the move with its `kb restore` undo, so a
-  restore brings the note back as it was. An unconfirmed note stays out of the session-start index
-  and briefs. It loads at its trigger or anchored file and in a search. `kb verdict helped <id>` or
-  `kb verify <id>` confirms it. Each
-  such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
-  note, `kb restore <id>` for a trashed one, and `kb revert <id> <version>` for an update. A revert
-  writes back the text from before the change, and is refused when the note changed after kb
-  wrote it. The old texts are kept per machine and clear with the trash.
+  matter, with `unconfirmed_by`: the session that wrote it. `kb trash --auto` sets no mark: it only
+  lists the move with its `kb restore` undo, so a restore brings the note back as it was. It takes
+  note ids, never `--scope`. An unconfirmed note stays out of the session-start index and briefs.
+  It loads at its trigger or anchored file and in a search. `kb verdict helped <id>` or
+  `kb verify <id>` from another session confirms it, and so do an edit in `kb serve` and a checked
+  keep in an audit. The session that wrote the note cannot confirm it. Each such write shows in
+  `kb status` with one command that takes it back: `kb trash <id>` for a new note,
+  `kb restore <id>` for a trashed one, and `kb revert <id> <op>` for an update.
+- **The undo of an update is by bytes.** Before kb writes an update by itself, it saves a receipt:
+  the exact bytes of the file before, and the exact bytes it will write, under a random operation
+  id. When the receipt cannot be saved, kb changes nothing. A revert writes the old bytes back
+  only while the file holds the bytes kb wrote. When the file holds the old bytes, it says so and
+  writes nothing. Any other text is a later change, and the revert is refused. The receipts are
+  kept per machine and clear with the trash.
+- **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
+  fails when the session saved and did nothing since: no prompt of the user, and no tool call but
+  kb commands and the save skill. `kb add --auto` and `kb trash --auto` refuse the same way.
 - **A trash that clears itself.** `kb trash` moves a note to `trash/`, and `kb restore` brings it
   back. A note in the trash for more than `trashDays` (30) is deleted for good, before the next
   command. `kb delete` removes a note now, and `kb empty-trash` removes the whole trash. A new
@@ -476,7 +485,7 @@ kb add --as-of <ISO time>    the same for a fact from an earlier time: the note 
 kb add --recovered-from <session-id>   also record the note in that unsaved session
 kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
 kb trash <id> --auto         a trash the agent started by itself: no mark, listed with its kb restore
-kb revert <id> <version>     write back the text a note had before kb changed it by itself
+kb revert <id> <op>          write back the exact bytes a note had before kb changed it by itself
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...
 kb trash <id>...             kb restore <id>...
@@ -488,7 +497,7 @@ kb scope [--repo .]          kb serve     (local page: read, edit and trash note
 kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id (--dry-run is a preview)
 kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
-kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time>]
+kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time> | --check]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
 kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks

@@ -274,6 +274,36 @@ export function logEnd(store: Store): LogMark {
   }
 }
 
+/**
+ * The place before the first event of kind `ev` at or after `since`, or null when the log has
+ * none. A start with no earlier window counts from there, so a first action in a new store is
+ * still reported.
+ */
+export function markBeforeFirst(store: Store, ev: Logged["ev"], since: Date): LogMark | null {
+  const from = stamp(since);
+  for (const file of logFiles(store)) {
+    if (file.slice(0, 7) < from.slice(0, 7)) continue; // a monthly file from before `since`
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(logDir(store), file));
+    } catch {
+      continue;
+    }
+    let at = 0;
+    while (at < bytes.length) {
+      const newline = bytes.indexOf(10, at);
+      if (newline === -1) break; // an append in flight belongs to the next window
+      const line = bytes.subarray(at, newline).toString("utf8");
+      if (line.includes(`"ev":"${ev}"`)) {
+        const event = parseLine(line);
+        if (event && event.ev === ev && event.t >= from) return { file, at, sig: sigAt(bytes, at) };
+      }
+      at = newline + 1;
+    }
+  }
+  return null;
+}
+
 /** True when the place is where the file says it is: the file still has the bytes that the place saw. */
 function holds(bytes: Buffer | null, mark: LogMark): boolean {
   if (mark.at === 0) return true;

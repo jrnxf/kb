@@ -1,91 +1,104 @@
-// The text a note had before kb changed it by itself, so one command takes the change back.
-// `kb add --auto` keeps the old text of a note it updates. `kb revert <id> <version>` writes it back.
-// The copies are per machine, in .state/versions/, and age out with the trash.
+// The receipt of a change that kb made to a note by itself, so one command takes the change back.
+// Before `kb add --auto` writes an update, it saves the exact bytes of the file before and the
+// exact bytes it will write, under a random operation id. `kb revert <id> <op>` compares the file
+// with them. The receipts are per machine, in .state/versions/, and age out with the trash.
 
-import { mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { KbError, parseNote } from "./note.ts";
+import { KbError } from "./note.ts";
 import type { Store } from "./store.ts";
 import { writeAtomic } from "./store.ts";
 
 const VERSIONS = "versions";
+const OP = /^[0-9a-f]{16}$/;
 
-/** A kept version: the file as it was, and the file as kb wrote it. */
-interface Kept {
+/** A receipt: the file as it was, the file as kb wrote it, and when. */
+interface Receipt {
   before: string;
   after: string;
+  at: string;
 }
 
-const dirOf = (store: Store, id: string) => store.statePath(join(VERSIONS, id));
-const pathOf = (store: Store, id: string, version: string) => join(dirOf(store, id), `${version}.json`);
+const pathOf = (store: Store, id: string, op: string) => store.statePath(join(VERSIONS, id, `${op}.json`));
 
 /**
- * Keep the text of a note before kb changed it, and the text kb wrote. Returns the name of the
- * version, which `kb revert` takes. The name is the time, so two in one second get a suffix.
+ * Save the receipt of a change before kb writes it. Returns the operation id, which `kb revert`
+ * takes. The id is random, so two changes never share one. When the receipt cannot be saved,
+ * this throws, and the caller writes nothing.
  */
-export function keepVersion(store: Store, id: string, before: string, after: string, now = new Date()): string {
-  const dir = dirOf(store, id);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const base = now.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
-  let version = base;
-  for (let n = 2; existsVersion(store, id, version); n++) version = `${base}-${n}`;
-  writeAtomic(pathOf(store, id, version), JSON.stringify({ before, after } satisfies Kept));
-  return version;
-}
-
-function existsVersion(store: Store, id: string, version: string): boolean {
+export function saveReceipt(store: Store, id: string, before: string, after: string, now = new Date()): string {
+  const op = randomBytes(8).toString("hex");
   try {
-    readFileSync(pathOf(store, id, version));
-    return true;
-  } catch {
-    return false;
+    writeAtomic(pathOf(store, id, op), JSON.stringify({ before, after, at: now.toISOString() } satisfies Receipt));
+  } catch (error) {
+    throw new KbError(`kb could not save the undo of the change to ${id}, so it changed nothing: ${error instanceof Error ? error.message : String(error)}`);
   }
+  return op;
 }
 
 /**
- * Write back the text that a note had before the change of `version`. Refused when the note
- * changed after that change: a revert then would lose the newer text. The version goes after the
- * revert, so a second revert cannot run.
+ * Take back the change of `op` by the bytes of its receipt. The caller holds the git lock.
+ * - The file holds the bytes that kb wrote: the bytes before go back, exactly.
+ * - The file holds the bytes before: the change is taken back already, and nothing is written.
+ * - Anything else: a later change is in the file, and a revert would lose it. Refused.
+ * The receipt stays, so a second run says "done" and cannot hit a later change.
  */
-export function revertVersion(store: Store, id: string, version: string): { path: string } {
-  if (!/^[0-9TZ-]+$/.test(version)) throw new KbError(`no version "${version}" of ${id}`);
-  let kept: Kept;
+export function revertReceipt(store: Store, id: string, op: string): { path: string; done: boolean } {
+  if (!OP.test(op)) throw new KbError(`no change ${op} of ${id}. \`kb status\` prints the undo of each change that kb made by itself.`);
+  let receipt: Receipt;
   try {
-    kept = JSON.parse(readFileSync(pathOf(store, id, version), "utf8")) as Kept;
+    receipt = JSON.parse(readFileSync(pathOf(store, id, op), "utf8")) as Receipt;
   } catch {
-    throw new KbError(`no version ${version} of ${id} on this machine. It was reverted already, or it aged out with the trash.`);
+    throw new KbError(`no change ${op} of ${id} on this machine. It aged out with the trash, or kb made it on another machine.`);
   }
   const note = store.find(id);
   if (!note || note.trashed) throw new KbError(`${id} is not an active note. Restore it first, with kb restore ${id}.`);
-  const now = readFileSync(note.path, "utf8");
-  if (now !== kept.after) {
-    throw new KbError(`${id} changed after kb wrote it, so a revert would lose that change. Nothing was written. \`kb show ${id}\` prints the note now. The text before kb's change is in ${pathOf(store, id, version)}.`);
+  let now: string;
+  try {
+    now = readFileSync(note.path, "utf8");
+  } catch {
+    throw new KbError(`kb could not read ${id}. Nothing was written.`);
   }
-  const path = store.writeNote(parseNote(kept.before));
-  rmSync(pathOf(store, id, version), { force: true });
-  return { path };
+  if (now === receipt.before) return { path: note.path, done: true };
+  if (now !== receipt.after) {
+    throw new KbError(`${id} changed after kb wrote it, so a revert would lose that change. Nothing was written. \`kb show ${id}\` prints the note now. The text before kb's change is in ${pathOf(store, id, op)}.`);
+  }
+  writeAtomic(note.path, receipt.before);
+  store.track(note.path);
+  return { path: note.path, done: false };
 }
 
-/** Remove the versions older than `days`, by the time in their name. */
+/** Remove the receipts older than `days`, by the time of the file. */
 export function pruneVersions(store: Store, days: number, now = Date.now()): void {
   const root = store.statePath(VERSIONS);
-  const at = now - days * 86_400_000;
-  if (!Number.isFinite(at) || Math.abs(at) > 8.64e15) return; // a number of days that no date can hold: nothing is old enough
-  const oldest = new Date(at).toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
+  const oldest = now - days * 86_400_000;
+  if (!Number.isFinite(oldest)) return; // a number of days that no date can hold: nothing is old enough
   let ids: string[];
   try {
     ids = readdirSync(root);
   } catch {
-    return; // kb never kept a version on this machine
+    return; // kb never kept a receipt on this machine
   }
   for (const id of ids) {
+    const dir = join(root, id);
     let names: string[] = [];
     try {
-      names = readdirSync(join(root, id));
+      names = readdirSync(dir);
     } catch {
       continue;
     }
-    for (const name of names) if (name.slice(0, oldest.length) < oldest) rmSync(join(root, id, name), { force: true });
-    if (readdirSync(join(root, id)).length === 0) rmSync(join(root, id), { recursive: true, force: true });
+    for (const name of names) {
+      try {
+        if (statSync(join(dir, name)).mtimeMs < oldest) rmSync(join(dir, name), { force: true });
+      } catch {
+        // gone already
+      }
+    }
+    try {
+      if (readdirSync(dir).length === 0) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // gone already
+    }
   }
 }

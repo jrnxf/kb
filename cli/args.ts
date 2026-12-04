@@ -34,7 +34,7 @@ export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
   delete: { scope: "value" },
   "empty-trash": { scope: "value" },
   audit: { file: "value", "no-wait": "switch" },
-  saved: { ended: "value" },
+  saved: { ended: "value", check: "switch" },
   log: { since: "value" },
   unsaved: { all: "switch", forget: "value" },
   serve: { port: "value", "no-open": "switch" },

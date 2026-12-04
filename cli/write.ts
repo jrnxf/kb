@@ -1,6 +1,6 @@
 // Changes to stored notes, shared by the CLI commands and `kb serve`.
 
-import { existsSync, readdirSync, rmdirSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
@@ -9,7 +9,7 @@ import { moveRepo } from "./repos.ts";
 import { type RepoInfo, commitAt } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { pruneMemoryBackups } from "./session.ts";
-import { pruneVersions } from "./versions.ts";
+import { pruneVersions, saveReceipt } from "./versions.ts";
 import { clearStaleCache } from "./stale.ts";
 import { type Store, type StoredNote, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
@@ -104,20 +104,57 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * With `asOf`, the content comes from an earlier time (a session recovered later): the note is
  * verified at that time and at the commit of that time, never now. The caller refuses an `asOf`
  * before the note's last check, so old content never goes under a newer check. `from` is the
- * unsaved session that a recovery read, for the log. `unconfirmed`: kb writes the change by
- * itself, so the note gets the mark of a note that no person read (Note.unconfirmed).
+ * unsaved session that a recovery read, for the log.
+ *
+ * `auto`: kb writes the change by itself. The note gets the mark of a note that no person read
+ * (Note.unconfirmed), with the session that wrote it. Under the git lock, from the read of the
+ * file to the write, kb saves a receipt of the exact bytes before and after, and only then writes.
+ * `op` names the receipt, which `kb revert` takes. When the receipt or the lock fails, nothing is written.
+ * `confirm`: a person made the change, in the page, so it ends the mark.
  */
-export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { unconfirmed = false }: { unconfirmed?: boolean } = {}): { id: string; path: string } {
-  // Only kb sets or ends the mark of a note that no person read: `unconfirmed` from a writer is left out.
-  const { unconfirmed: _mark, ...input } = given;
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false }: { auto?: { by?: string }; confirm?: boolean } = {}): { id: string; path: string; op?: string } {
+  let written: { id: string; path: string; op?: string };
+  if (!auto) {
+    const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
+    written = { id: note.id, path: store.writeNote(note) };
+  } else {
+    const held = store.withGitLock(() => {
+      const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
+      const before = readFileSync(existing.path, "utf8");
+      const after = serializeNote(note);
+      const op = saveReceipt(store, note.id, before, after);
+      writeAtomic(existing.path, after);
+      store.track(existing.path);
+      return { id: note.id, path: existing.path, op };
+    });
+    if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
+    written = held;
+  }
+  // The commit takes the git lock itself, so it runs after the lock above is free.
+  afterWrite(store, `kb: update ${written.id}`);
+  logWrites(store, "update", [written.id], [], from);
+  return written;
+}
+
+/** The note that an update makes: the given fields merged over the active note. Nothing is written. */
+function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false): { note: Note; existing: StoredNote } {
+  // Only kb sets or ends the mark of a note that no person read: the mark from a writer is left out.
+  const { unconfirmed: _mark, unconfirmed_by: _by, ...input } = given;
   const existing = store.notes().find((n) => n.id === input.id);
   if (!existing) throw new KbError(`no active note with id "${input.id}"`);
   rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
   const { path: _path, trashed: _trashed, ...stored } = existing;
   // A write that names no triggers keeps them: `stored` has them.
   // Only kb writes the hashes: the ones of the note stay until a check in its repo gives new ones.
-  // A note that kb changes by itself is unread again. A change by anyone else keeps the mark it has.
-  const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes, unconfirmed: unconfirmed || existing.unconfirmed };
+  // A note that kb changes by itself is unread again, by the session that changed it. A change by anyone else keeps the mark it has.
+  const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes };
+  if (auto) {
+    merged.unconfirmed = true;
+    merged.unconfirmed_by = auto.by;
+  } else if (confirm) {
+    delete merged.unconfirmed;
+    delete merged.unconfirmed_by;
+  }
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
   // Only a change of content says that somebody looked at the fact again. A trigger says when the
   // note loads, not what is true, so new triggers alone verify nothing.
@@ -129,11 +166,7 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
     // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
     if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
   }
-  const note = validateNote(merged);
-  const path = store.writeNote(note);
-  afterWrite(store, `kb: update ${note.id}`);
-  logWrites(store, "update", [note.id], [], from);
-  return { id: note.id, path };
+  return { note: validateNote(merged), existing };
 }
 
 /**

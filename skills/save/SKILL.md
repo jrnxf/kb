@@ -14,11 +14,18 @@ Save what a future session cannot get back from the code.
 
 The arguments are: $ARGUMENTS
 
-When they are `auto`, you started this save, and the user did not ask for it. No person reads these notes before they are stored. Follow every step below, with these changes:
+When they are `auto`, you started this save, and the user did not ask for it. No person reads these notes before they are stored. First run this:
+
+```bash
+kb saved ${CLAUDE_SESSION_ID} --check
+```
+
+When it fails, the session did nothing since its last save. Stop: write `kb: nothing new to save`, and nothing else. Else follow every step below, with these changes:
 
 - Add `--auto` to every `kb add` and every `kb trash`. kb then marks the note unconfirmed, and lists each write with the command that takes it back.
 - Skip "Move Claude Code's auto memory into kb" and "Write a rule". They wait for a save that the user types.
 - Never ask the user a question. Skip a candidate that needs an answer.
+- In step 5, run no `kb verify`. Give verdicts only. A note that this session wrote stays unconfirmed, whatever the verdict.
 - In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>`. Leave out a count that is 0. When nothing was worth a note, write `kb: nothing new to save`. Then go on with the work of the session.
 
 ## 1. Find what is worth a note

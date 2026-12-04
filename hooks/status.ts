@@ -192,7 +192,7 @@ const did: Kind = {
   id: "did",
   part: "did",
   find({ store, window, notes }) {
-    // With no earlier start there is nothing to count from, so the window has no stretch.
+    // With no earlier start, the window starts at the first `did` event of the last week, if any.
     const items: Item[] = [];
     let reset = false;
     for (const { from, to } of window?.stretches ?? []) {

@@ -2,11 +2,11 @@
 // these notes, so each write is listed with one command that takes it back, and the note stays out
 // of the session-start index until a session confirms it.
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { beforeCommand } from "../cli/fire.ts";
-import { kb, logged, putNote, tempRepo, tempStore } from "./helpers.ts";
+import { kb, logged, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
 
 const add = (store: ReturnType<typeof tempStore>, note: object, flags: string[] = ["--auto"]) => kb(store, ["add", "--json", ...flags], { stdin: JSON.stringify(note) });
 const dids = (store: ReturnType<typeof tempStore>) => logged(store).filter((event) => event.ev === "did") as { what: string; command: string }[];
@@ -43,8 +43,41 @@ describe("the undo of a write that kb made by itself", () => {
     expect(did.command).toStartWith("kb revert zorp ");
     expect(run(store, did.command).code).toBe(0);
     expect(readFileSync(store.find("zorp")!.path, "utf8")).toBe(before);
-    // A second run of the same undo has nothing to take back.
-    expect(run(store, did.command).code).not.toBe(0);
+    // A second run of the same undo finds the old bytes, and changes nothing.
+    const again = run(store, did.command);
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain("Nothing to do");
+    expect(readFileSync(store.find("zorp")!.path, "utf8")).toBe(before);
+  });
+
+  // Review of PR #89: kb read the bytes it had written after the commit, so a hand edit made
+  // during the commit became the text that the revert expected, and the revert replaced it.
+  test("a hand edit made while kb commits its update is never overwritten by the revert", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", body: "The old text." });
+    const path = store.find("zorp")!.path;
+    sh(store.home, "git", "config", "core.hooksPath", ".git/hooks");
+    const hook = join(store.home, ".git", "hooks", "pre-commit");
+    writeFileSync(hook, `#!/bin/sh\nsed -i.bak 's/The text of the agent./A person fixed the text./' '${path}' && rm -f '${path}.bak'\n`);
+    chmodSync(hook, 0o755);
+    expect(add(store, { id: "zorp", body: "The text of the agent." }).code).toBe(0);
+    rmSync(hook);
+    const edited = readFileSync(path, "utf8");
+    expect(edited).toContain("A person fixed the text.");
+    const result = run(store, onlyDid(store).command);
+    expect(result.code).not.toBe(0);
+    expect(readFileSync(path, "utf8")).toBe(edited);
+  });
+
+  // Review of PR #89: the update was written before its undo, so a failed undo left a change that nothing could take back.
+  test("when kb cannot save the undo of an update, it changes nothing", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", body: "The old text." });
+    const before = readFileSync(store.find("zorp")!.path, "utf8");
+    writeFileSync(store.statePath("versions"), "not a folder");
+    expect(add(store, { id: "zorp", body: "The text of the agent." }).code).not.toBe(0);
+    expect(readFileSync(store.find("zorp")!.path, "utf8")).toBe(before);
+    expect(dids(store)).toEqual([]);
   });
 
   test("a revert is refused when the note changed after kb wrote it, so the newer text is not lost", () => {
@@ -127,5 +160,19 @@ describe("an unconfirmed note", () => {
     expect(store.find("two")!.unconfirmed).toBeUndefined();
     expect(store.find("three")!.unconfirmed).toBe(true);
     expect(buildContext(store, tempRepo()).index).toEqual(expect.arrayContaining(["one", "two"]));
+  });
+
+  // Review of PR #89: a save gave helped to a note it had opened, then updated by itself. That
+  // confirmed its own write, and the undo of the write was refused.
+  test("the session that wrote a note cannot confirm it, and another session can", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", body: "The old text." });
+    const writer = { env: { KB_SESSION: "writer" } };
+    expect(kb(store, ["add", "--json", "--auto"], { stdin: JSON.stringify({ id: "zorp", body: "The text of the agent." }), ...writer }).code).toBe(0);
+    kb(store, ["verdict", "helped", "zorp"], writer);
+    kb(store, ["verify", "zorp"], writer);
+    expect(store.find("zorp")!.unconfirmed).toBe(true);
+    kb(store, ["verdict", "helped", "zorp"], { env: { KB_SESSION: "reader" } });
+    expect(store.find("zorp")!.unconfirmed).toBeUndefined();
   });
 });

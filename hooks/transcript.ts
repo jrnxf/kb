@@ -6,8 +6,10 @@
 // wider masks for tool text. An error is text that a tool wrote, so it stands in a marked block.
 // `kb-transcript <session id>` (hooks/kb-transcript.ts) writes the result for /kb:recover.
 
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { maskKeys, maskSecrets, maskToolText } from "../cli/secrets.ts";
+import { claudeConfigDir } from "./auto-memory.ts";
 
 /** How much a session holds. A later session start measures it once, and the mark keeps it. */
 export interface Size {
@@ -469,4 +471,96 @@ export function promptAfter(path: string, since: string): { offset?: number } | 
   if (!timed) return null;
   if (!before && start > 0) return {};
   return typed ? { offset: first } : null;
+}
+
+/** A tool call that is part of a save, or a kb command: no new work to save. */
+const SAVE_WORK = /^\s*(kb|kb-transcript)(\s|$)/;
+const ownCall = (block: Block): boolean => {
+  const input = block.input as { skill?: unknown; command?: unknown } | undefined;
+  if (block.name === "Skill") return typeof input?.skill === "string" && /(^|:)save$/.test(input.skill);
+  if (block.name === "Bash") return typeof input?.command === "string" && SAVE_WORK.test(input.command);
+  return false;
+};
+
+/**
+ * True when the session did new work after a save at `since`: the user typed a prompt, or the
+ * agent made a tool call that is not a kb command and not the save skill. False when it did none,
+ * so a second save has nothing to save. Null for a transcript with no times, or one that cannot be
+ * read. It reads only the last TAIL_BYTES. When even the first line there is after the save, the
+ * session went on far past it: true.
+ */
+export function workAfter(path: string, since: string): boolean | null {
+  const at = Date.parse(since);
+  if (Number.isNaN(at)) return null;
+  let bytes: Buffer;
+  let start: number;
+  try {
+    start = Math.max(0, statSync(path).size - TAIL_BYTES);
+    bytes = readBytes(path, start);
+  } catch {
+    return null;
+  }
+  let pos = 0;
+  if (start > 0) {
+    const nl = bytes.indexOf(10);
+    pos = nl < 0 ? bytes.length : nl + 1;
+  }
+  let timed = false;
+  let before = false;
+  let work = false;
+  const none = new Set<string>();
+  while (pos < bytes.length) {
+    const nl = bytes.indexOf(10, pos);
+    const end = nl < 0 ? bytes.length : nl;
+    const lineStart = pos;
+    pos = end + 1;
+    let line: Line | null;
+    try {
+      line = JSON.parse(bytes.subarray(lineStart, end).toString("utf8")) as Line | null;
+    } catch {
+      continue;
+    }
+    if (!line || typeof line !== "object" || typeof line.timestamp !== "string") continue;
+    const time = Date.parse(line.timestamp);
+    if (Number.isNaN(time)) continue;
+    timed = true;
+    if (time <= at) {
+      before = true;
+      work = false;
+      continue;
+    }
+    if (line.isMeta || line.isSidechain || line.isCompactSummary) continue;
+    if (line.type === "assistant") {
+      const content = line.message?.content;
+      if (Array.isArray(content) && content.some((block) => block?.type === "tool_use" && !ownCall(block))) work = true;
+    } else if (line.type === "user") {
+      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) work = true;
+    }
+  }
+  if (!timed) return null;
+  if (!before && start > 0) return true;
+  return work;
+}
+
+/**
+ * The transcript of a session, from a command that runs in it, where Claude Code gives no path.
+ * It is `<config>/projects/<folder>/<session>.jsonl`. The folder of this directory comes first,
+ * then each other folder, as the session may have started in another directory. Null when none has it.
+ */
+export function transcriptOf(session: string, env: Record<string, string | undefined> = process.env): string | null {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(session)) return null;
+  const projects = join(claudeConfigDir(env), "projects");
+  const file = `${session}.jsonl`;
+  try {
+    const here = join(projects, realpathSync(env.CLAUDE_PROJECT_DIR || process.cwd()).replace(/[^a-zA-Z0-9]/g, "-"), file);
+    if (existsSync(here)) return here;
+  } catch {
+    // no such directory: look in every folder
+  }
+  try {
+    for (const folder of readdirSync(projects)) if (existsSync(join(projects, folder, file))) return join(projects, folder, file);
+  } catch {
+    // no projects folder
+  }
+  return null;
 }

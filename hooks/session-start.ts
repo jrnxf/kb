@@ -16,7 +16,7 @@ import { type Window, openWindow, settle } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
-import { promptAfter } from "./transcript.ts";
+import { workAfter } from "./transcript.ts";
 
 /** Claude Code shows SessionStart output above 10,000 characters as a file preview. */
 const OUTPUT_LIMIT = 9900;
@@ -78,7 +78,8 @@ try {
       // A checkpoint before the compaction saves only what came before it. What it did not save
       // now lives only in the summary, so `kb status` lists the session until it saves again.
       const at = savedAt(store, session);
-      const went = at !== null && typeof input.transcript_path === "string" && promptAfter(input.transcript_path, at) !== null;
+      // A prompt of the user or a tool call that is not kb is new work, which the save did not hold.
+      const went = at !== null && typeof input.transcript_path === "string" && workAfter(input.transcript_path, at) === true;
       if (at === null || went) {
         recordCompacted(store, session, cwd);
         behind = true;
