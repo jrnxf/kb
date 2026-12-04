@@ -19,10 +19,11 @@
 // by itself at MAX_TURNS. A runner that dies leaves its helper to run until that turn limit, and
 // its claim blocks a second helper of that session until the claim is stale (CLAIM_MS).
 //
-// Each write of a helper is fenced (runFence): the claim must still hold the token of its runner,
-// and the mark of the session must still have the end that the runner read. A helper whose claim
-// was taken over, after a long sleep of the machine or after its runner died, can run on, but it
-// writes nothing. Each write is verified at that end, never at the time of a later mark.
+// Each write of a helper is fenced (runFence): the claim must still hold the token of its runner
+// and the end that the runner read, and the mark of the session must still have that end. A
+// helper whose claim was taken over, after a long sleep of the machine or after its runner died,
+// can run on, but it writes nothing. Each write is verified at that end, never at the time of a
+// later mark.
 
 import { spawn } from "node:child_process";
 import type { Subprocess } from "bun";

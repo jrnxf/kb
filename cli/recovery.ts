@@ -385,11 +385,12 @@ export function dropClaim(store: Store, session: string, token: string): void {
 
 /**
  * The fence of a write in an automatic run. The write goes on only while the claim of the session
- * still holds the token of this run's runner, and the mark of the session still has the end that
- * the runner read. A helper whose claim was taken over, or whose session ran again after it read
- * the conversation, writes nothing. Returns that end: each write of the run is verified then, so
- * old text never gets the time of a later mark. The caller holds the lock of the recovery lists
- * to the end of the write, so a takeover never comes between the fence and the write.
+ * still holds the token of this run's runner and the end that the runner read, and the mark of the
+ * session still has that end. A run that lacks one of its variables, a helper whose claim was taken
+ * over, or one whose session ran again after it read the conversation, writes nothing. Returns
+ * that end: each write of the run is verified then, so old text never gets the time of a later
+ * mark. The caller holds the lock of the recovery lists to the end of the write, so a takeover
+ * never comes between the fence and the write.
  */
 export function runFence(store: Store, mark: UnsavedSession | null): string {
   const run = process.env[RECOVER_ENV];
