@@ -1232,14 +1232,18 @@ describe("kb trash, delete, list", () => {
     expect(kb(store, ["list", "--trash", "--json"]).json.map((n: { id: string }) => n.id)).toEqual(["fresh", "older", "oldest"]);
   });
 
-  test("every command gives JSON with --json, also on an error", () => {
-    const store = tempStore();
-    putNote(store, { id: "a" });
-    for (const args of [["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["restore", "a"], ["empty-trash"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["unsaved"], ["unsaved", "--forget", "s"], ["show", "zzz"], ["bogus"]]) {
-      const result = kb(store, [...args, "--json"]);
-      expect(result.json, args.join(" ")).toBeDefined();
-    }
-  });
+  // One test for each command: all of them in one test took about 2.6 s alone and over 5 s on a busy machine.
+  const jsonCommands: { args: string[]; trashed?: boolean }[] = [
+    ...[["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["empty-trash"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["unsaved"], ["unsaved", "--forget", "s"], ["show", "zzz"], ["bogus"]].map((args) => ({ args })),
+    { args: ["restore", "a"], trashed: true },
+  ];
+  for (const { args, trashed } of jsonCommands) {
+    test(`kb ${args.join(" ")} gives JSON with --json, also on an error`, () => {
+      const store = tempStore();
+      putNote(store, { id: "a" }, trashed);
+      expect(kb(store, [...args, "--json"]).json, args.join(" ")).toBeDefined();
+    });
+  }
 });
 
 // A note in a scope that no repo resolves to never loads in a session, and nothing says so.
