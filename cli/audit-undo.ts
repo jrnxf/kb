@@ -3,7 +3,8 @@
 // because a sync can squash or rewrite that commit. It works per note, in memory first.
 //
 // The undo holds the store's lock from the first read to the last write, so a second undo, a new
-// Apply and a sync wait for it. It finds each note by its id, in any scope and in the trash, so a
+// Apply, a new proposal and a sync wait for it. A note write of another command does not take that
+// lock, so a file that changed since the undo read it stops the undo before its first write. It finds each note by its id, in any scope and in the trash, so a
 // note that the user moved or renamed since is still found. A note that no file has, or that two
 // files have, stops the undo before any write.
 //

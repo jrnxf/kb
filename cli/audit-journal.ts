@@ -75,11 +75,18 @@ export function rollBack(store: Store, journal: Journal): void {
 }
 
 /**
- * Write the files of the journal, commit them, and return what the commit did. The journal is on
+ * Write the files of the journal, commit them, and return what the commit did. A file that no longer
+ * holds the text that the plan read stops the command before any write. The journal is on
  * disk before the first file changes. When a step fails, every file goes back, the journal goes, and
  * the error says why. After a commit the caller sets its own state and clears the journal.
  */
 export function perform(store: Store, journal: Journal, message: string): { committed: boolean } {
+  const read = [
+    ...(journal.instruction ? [journal.instruction] : []),
+    ...journal.files.map((file) => ({ ...file, path: join(store.home, file.path) })),
+  ];
+  const changed = read.filter((file) => textOf(file.path) !== file.before).map((file) => file.path.startsWith(`${store.home}/`) ? file.path.slice(store.home.length + 1) : file.path);
+  if (changed.length > 0) throw new KbError(`a note changed while the command ran (${[...new Set(changed)].join(", ")}). Try again.`);
   saveJournal(store, journal);
   try {
     if (journal.instruction) put(store, journal.instruction.path, journal.instruction.after, false);

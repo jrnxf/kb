@@ -336,12 +336,12 @@ describe("kb audit undo with other work in the way", () => {
   test("a stopped undo holds the lock: a second undo, a new Apply and a sync wait for it and do not overwrite", async () => {
     const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });
+    putNote(store, { id: "x1", kind: "convention", body: "x1" });
+    proposeAudit(store, { items: [{ id: "x1", action: "trash", why: "x" }] }, GLOBAL);
     const run = await pausedUndo(store, "before:rev-parse:--git-path");
     try {
       store.gitLockWaitMs = 300;
       expect(() => undoAudit(store, "global")).toThrow(BUSY);
-      putNote(store, { id: "x1", kind: "convention", body: "x1" });
-      proposeAudit(store, { items: [{ id: "x1", action: "trash", why: "x" }] }, GLOBAL);
       expect(() => applyAudit(store, "global", { picks: [{ id: "x1", action: "trash" }] })).toThrow(BUSY);
       // A sync takes this same lock around its rebase.
       expect(store.withGitLock(() => true)).toBeUndefined();
@@ -353,6 +353,34 @@ describe("kb audit undo with other work in the way", () => {
     expect(store.find("a")!.body.trim()).toBe("body of a");
     expect(readFileSync(file, "utf8")).toBe(RULES);
     expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+  });
+
+  test("a new proposal waits for a stopped undo, so the undo cannot write over it", async () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "before:rev-parse:--git-path");
+    try {
+      store.gitLockWaitMs = 300;
+      expect(() => proposeAudit(store, { items: [{ id: "e", action: "trash", why: "x" }] }, GLOBAL)).toThrow(BUSY);
+    } finally {
+      run.go();
+    }
+    expect(await run.child.exited).toBe(0);
+  });
+
+  test("a note that another command writes while the undo runs stops the undo, and the note keeps that text", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const path = join(store.home, "notes/global/a.md");
+    const run = await pausedUndo(store, "after:status");
+    const edited = `${readFileSync(path, "utf8")}\na line of another command\n`;
+    writeFileSync(path, edited);
+    run.go();
+    expect(await run.child.exited).not.toBe(0);
+    expect(await new Response(run.child.stderr).text()).toMatch(/a note changed while the command ran \(notes\/global\/a\.md\)[\s\S]*Nothing changed/);
+    expect(readFileSync(path, "utf8")).toBe(edited);
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
   });
 
   test("an undo that stops after the file writes and before the commit is put right by the next one", async () => {

@@ -264,13 +264,15 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audi
     };
   });
   if (items.length === 0) throw new KbError("the audit has no items. Say there is nothing to change instead.");
-  const all = readAll(store);
-  // The new audit replaces the old one, but the last Apply can still be taken back.
-  const applied = all[scope]?.applied;
-  const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
-  all[scope] = audit;
-  writeAll(store, all);
-  return audit;
+  return exclusive(store, `save the audit of ${scope}`, () => {
+    const all = readAll(store);
+    // The new audit replaces the old one, but the last Apply can still be taken back.
+    const applied = all[scope]?.applied;
+    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
+    all[scope] = audit;
+    writeAll(store, all);
+    return audit;
+  });
 }
 
 /** What the page shows: each card with its note as it is now, and the index as it is now. */
