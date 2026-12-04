@@ -3,7 +3,7 @@
 import { readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { idsWithHistory, rollUp } from "./log.ts";
-import { type Note, parseNote, serializeNote } from "./note.ts";
+import { type Note, parseNote, serializeNote, trashRev } from "./note.ts";
 import { clearStaleCache } from "./stale.ts";
 import { type Store, userHome, withLock, writeAtomic } from "./store.ts";
 
@@ -120,7 +120,9 @@ function syncLocked(store: Store, now: Date): SyncResult {
     } else if (hasRemoteBranch) {
       return fail("error", `the store has no commit yet but the remote has. Move ${short(store)} away, clone the remote to it, then run \`kb sync\`.`);
     }
-    if (hasLocal) {
+    // A write that holds the lock now is no fault: the next sync keeps the edited notes.
+    const kept = store.withGitLock(() => keepEdited(store)) ?? [];
+    if (hasLocal || kept.length > 0) {
       const push = run(store, "push", "-q", "-u", remote, "HEAD");
       if (!push.ok) return fail("error", `the push was refused. Run \`git -C ${short(store)} push\` to see why, then \`kb sync\`.`);
     }
@@ -137,6 +139,25 @@ function syncLocked(store: Store, now: Date): SyncResult {
   } finally {
     touch(store.statePath("sync-last"));
   }
+}
+
+/**
+ * A note that the weekly audit trashed on one machine, while another machine changed it: git follows
+ * the move, so the edit lands in the trash. The edit is newer than the audit's pick, so the note goes
+ * back to notes/ with it, marked for kb status (kept_from_audit). Returns the ids it kept.
+ */
+function keepEdited(store: Store): string[] {
+  const live = new Set(store.notes().map((note) => note.id));
+  const kept: string[] = [];
+  for (const note of store.notes({ trashed: true })) {
+    if (!note.trashed_by_audit || !note.trashed_rev || trashRev(note) === note.trashed_rev || live.has(note.id)) continue;
+    const { path: _path, trashed: _trashed, trashed_at: _at, trashed_by_audit: by, trashed_rev: _rev, ...rest } = note;
+    store.move(note, false, "");
+    store.writeNote({ ...rest, kept_from_audit: by });
+    kept.push(note.id);
+  }
+  if (kept.length > 0) store.commit(`kb: keep ${kept.join(", ")}, which another machine changed after the weekly audit trashed it`);
+  return kept;
 }
 
 /** The store's folder as the user types it, with ~ for the home folder. */
@@ -302,7 +323,9 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
   if (movedNote.id !== present.id) return null;
   const base = stage(store, 1, file);
   const at = movedNote.trashed_at ?? now.toISOString().replace(/\.\d{3}Z$/, "Z");
-  const place = (note: Note): Note => (moved.startsWith("trash/") ? { ...note, trashed_at: at } : withoutTime(note));
+  // A note that the weekly audit trashed keeps its mark, so keepEdited sees an edit from the other side.
+  const mark = { trashed_by_audit: movedNote.trashed_by_audit, trashed_rev: movedNote.trashed_rev };
+  const place = (note: Note): Note => (moved.startsWith("trash/") ? { ...note, trashed_at: at, ...mark } : withoutTime(note));
   // Only the move: the note takes the change.
   if (base && JSON.stringify(withoutTime(base)) === JSON.stringify(withoutTime(movedNote))) return { keptPath: moved, kept: place(present), other: null, remove: file, localWins: remote === null };
   // Both changed it: the mover is the remote side when the remote removed the file.

@@ -198,6 +198,19 @@ const auditBlocked: Kind = {
   },
 };
 
+/** A note that the weekly audit trashed while another machine changed it. The sync kept it with the edit, and a person decides. */
+const auditKept: Kind = {
+  id: "audit-kept",
+  part: "wait",
+  find({ store, repo }) {
+    const scopes = [repo.scope ?? "global", "global"];
+    return store
+      .notes()
+      .filter((note) => note.kept_from_audit && scopes.includes(note.scope))
+      .map((note) => ({ kind: "audit-kept", part: "wait" as const, what: `The weekly audit ${note.kept_from_audit} trashed ${note.id}, but another machine changed it, so kb kept the note with the change.`, command: `kb show ${note.id}, then kb verify ${note.id} to keep it or kb trash ${note.id}` }));
+  },
+};
+
 /** A scope whose weekly audit failed too often in a row. kb does not run it again by itself until the user audits it. */
 const auditFailed: Kind = {
   id: "audit-failed",
@@ -293,7 +306,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditFailed, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditKept, auditFailed, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
