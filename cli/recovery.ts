@@ -3,7 +3,7 @@
 // (hooks/recover-run.ts), and /kb:recover runs one when the user types it.
 // - recovered/<session>.json: the notes it wrote, so `kb trash --recovered-from` takes it back.
 // - recover-claims/<session>.json: the claim of the runner whose helper works on the session now.
-// - recover-attempts/<session>.json: the attempts of the automatic run, and its last error.
+// - recover-attempts/<session>.json: the attempts of the automatic run on one mark, and its last error.
 // - recover-rules/<session>.json: the rules it found, which wait for the user's yes.
 // - recover-count.json: how many automatic runs started today.
 // Nothing here is synced: a recovery is of a transcript on this machine.
@@ -30,6 +30,10 @@ export const RECOVER_SESSION_ENV = "KB_RECOVER_SESSION";
 export const RECOVER_DIR_ENV = "KB_RECOVER_DIR";
 /** The checkout of the old session, or empty when it is gone. kb takes it in place of `--repo`. */
 export const RECOVER_REPO_ENV = "KB_RECOVER_REPO";
+/** The token of the runner's claim. A write of the run needs the claim to still hold it (runFence). */
+export const RECOVER_TOKEN_ENV = "KB_RECOVER_TOKEN";
+/** The end of the session in the mark that the runner read. Each write of the run is verified then. */
+export const RECOVER_ENDED_ENV = "KB_RECOVER_ENDED";
 
 /** What a `kb` command in a run may be: read notes, and write the notes of that one recovery. */
 const RUN_COMMANDS = ["add", "search", "show", "help", "--help", "-h"];
@@ -273,33 +277,45 @@ export const MAX_ATTEMPTS = 2;
 /**
  * A claim older than this is stale, and a later runner may take it over. It is far above any real
  * run: a runner ends its helper after 10 minutes (RUN_MS), and a helper whose runner died ends at
- * its turn limit. A measured run took 26 seconds and 12 turns.
+ * its turn limit. A measured run took 26 seconds and 12 turns. A machine that sleeps longer, or a
+ * runner that died, can leave a helper that runs on after the takeover: the fence of its writes
+ * (runFence) keeps it from writing then.
  */
 export const CLAIM_MS = 60 * 60_000;
 
 /**
  * The claim that one runner starts the helper of a session. The runner makes it with an exclusive
  * create before the spawn, and removes it when the helper ended. No process is looked up by it:
- * only its age makes it stale.
+ * only its age makes it stale. The token is new for each claim, and the helper writes only while
+ * the claim holds it.
  */
 export interface Claim {
   session: string;
   created: string;
+  token: string;
 }
 
-/** The automatic attempts of a session, and the last error. Kept until the session is saved or forgotten. */
+/**
+ * The automatic attempts of one mark of a session, and the last error. A session that runs again
+ * gets a new mark with a new end, and its attempts start again. Kept until the session is saved or forgotten.
+ */
 export interface Attempts {
   attempts: number;
+  /** The end of the session in the mark that the attempts read. */
+  ended: string;
   /** Why the last attempt failed. With no error, the last attempt did not finish. */
   error?: string;
 }
 
+type MarkKey = Pick<UnsavedSession, "session" | "ended">;
 const claimPath = (store: Store, session: string) => sessionFile(store, CLAIMS, session);
 export const readClaim = (store: Store, session: string) => readFile<Claim>(claimPath(store, session));
-export const dropClaim = (store: Store, session: string) => rmSync(claimPath(store, session), { force: true });
-export const readAttempts = (store: Store, session: string) => readFile<Attempts>(sessionFile(store, ATTEMPTS, session));
-export const writeAttempts = (store: Store, session: string, attempts: Attempts) => writeAtomic(sessionFile(store, ATTEMPTS, session), `${JSON.stringify(attempts)}\n`);
-export const dropAttempts = (store: Store, session: string) => rmSync(sessionFile(store, ATTEMPTS, session), { force: true });
+/** The attempts of this mark: none when the record is of an earlier mark of the session. */
+export function readAttempts(store: Store, mark: MarkKey): Attempts | null {
+  const attempts = readFile<Attempts>(sessionFile(store, ATTEMPTS, mark.session));
+  return attempts && typeof attempts.ended === "string" && sameTime(attempts.ended, mark.ended) ? attempts : null;
+}
+export const writeAttempts = (store: Store, mark: MarkKey, attempts: Omit<Attempts, "ended">) => writeAtomic(sessionFile(store, ATTEMPTS, mark.session), `${JSON.stringify({ ...attempts, ended: mark.ended } satisfies Attempts)}\n`);
 
 /**
  * A runner holds the claim of this session now: the claim is younger than CLAIM_MS. A claim that
@@ -320,30 +336,75 @@ export function inProgress(store: Store, session: string, now = Date.now()): boo
 }
 
 /**
- * Take the claim of a session with an exclusive create, before its helper starts. A stale claim is
- * removed and taken over. False when a runner holds it now. Only the runner calls this, under its lock.
+ * Take the claim of a session with an exclusive create, before its helper starts. Returns its new
+ * token, or null when a runner holds it now. A stale claim is taken over under the lock of the
+ * recovery lists, which each write of a run holds from its fence to its end: the old helper's
+ * write is then done, and its next one is refused. Only the runner calls this, under its lock.
  */
-export function takeClaim(store: Store, session: string, now = Date.now()): boolean {
+export function takeClaim(store: Store, session: string, now = Date.now()): string | null {
   const path = claimPath(store, session);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  for (const _ of [1, 2]) {
+  const token = randomBytes(16).toString("hex");
+  const create = () => {
     try {
-      writeFileSync(path, `${JSON.stringify({ session, created: isoTime(now) } satisfies Claim)}\n`, { flag: "wx" });
+      writeFileSync(path, `${JSON.stringify({ session, created: isoTime(now), token } satisfies Claim)}\n`, { flag: "wx" });
       return true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || inProgress(store, session, now)) return false;
-      rmSync(path, { force: true });
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      return false;
     }
-  }
-  return false;
+  };
+  if (create()) return token;
+  if (inProgress(store, session, now)) return null;
+  return withLedgerLock(store, () => {
+    if (inProgress(store, session, now)) return null;
+    rmSync(path, { force: true });
+    return create() ? token : null;
+  });
 }
 
+/** Drop the claim, if it still holds this token: a runner whose claim was taken over leaves the new one. */
+export function dropClaim(store: Store, session: string, token: string): void {
+  try {
+    withLedgerLock(store, () => {
+      if (readClaim(store, session)?.token === token) rmSync(claimPath(store, session), { force: true });
+    });
+  } catch (error) {
+    // A lock that stays busy leaves the claim, which goes stale after CLAIM_MS.
+    if (!(error instanceof KbError)) throw error;
+  }
+}
+
+/**
+ * The fence of a write in an automatic run. The write goes on only while the claim of the session
+ * still holds the token of this run's runner, and the mark of the session still has the end that
+ * the runner read. A helper whose claim was taken over, or whose session ran again after it read
+ * the conversation, writes nothing. Returns that end: each write of the run is verified then, so
+ * old text never gets the time of a later mark. The caller holds the lock of the recovery lists
+ * to the end of the write, so a takeover never comes between the fence and the write.
+ */
+export function runFence(store: Store, mark: UnsavedSession | null): string {
+  const session = process.env[RECOVER_SESSION_ENV];
+  const token = process.env[RECOVER_TOKEN_ENV];
+  const ended = process.env[RECOVER_ENDED_ENV];
+  if (!session || !token || !ended) throw new KbError("an automatic recovery writes only with the claim of its runner, and this run has none.");
+  if (readClaim(store, session)?.token !== token) throw new KbError(`another runner took over the recovery of the session ${session}, so this run writes nothing.`);
+  if (!mark || !sameTime(mark.ended, ended)) throw new KbError(`the mark of the session ${session} changed after this run read it (the session ran again, or a save took it), so this run writes nothing.`);
+  return ended;
+}
+
+/**
+ * The fields of a note that say when or how it was checked. Only kb sets them, so a write of an
+ * automatic run drops them from its input: its time is the end of the session (runFence).
+ */
+export const CHECK_FIELDS = ["created", "last_verified", "verified_at_commit", "anchor_hashes", "confidence", "trashed_at", "conflict_of", "unconfirmed", "unconfirmed_by"] as const;
+
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
-export const givenUp = (store: Store, session: string, now = Date.now()) => (readAttempts(store, session)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, session, now);
+export const givenUp = (store: Store, mark: MarkKey, now = Date.now()) => (readAttempts(store, mark)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, mark.session, now);
 
 /** The sessions whose automatic recovery failed too often, with the last error of each. */
 export function givenUpSessions(store: Store, unsaved: UnsavedSession[]): { session: UnsavedSession; error: string }[] {
-  return unsaved.flatMap((session) => (givenUp(store, session.session) ? [{ session, error: readAttempts(store, session.session)?.error ?? "the run stopped before it finished" }] : []));
+  return unsaved.flatMap((session) => (givenUp(store, session) ? [{ session, error: readAttempts(store, session)?.error ?? "the run stopped before it finished" }] : []));
 }
 
 // --- The count of the day ---
@@ -501,7 +562,7 @@ export const worthIt = (mark: UnsavedSession): boolean => mark.logged === true |
 
 /** The sessions that a session start may still recover: not the live one, maybe worth it, and not given up. */
 export function candidates(store: Store, marks: UnsavedSession[], session: string | undefined, now = Date.now()): UnsavedSession[] {
-  return marks.filter((mark) => mark.session !== session && (worthIt(mark) || !mark.size) && !givenUp(store, mark.session, now));
+  return marks.filter((mark) => mark.session !== session && (worthIt(mark) || !mark.size) && !givenUp(store, mark, now));
 }
 
 /** The sessions that no note can be written for (`placeOf`), with no git call. A session start does not try them; `kb status` lists them. */

@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger } from "../cli/recovery.ts";
-import { allUnsaved, recordUnsaved, recordWorth } from "../cli/session.ts";
+import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
+import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
@@ -20,6 +20,8 @@ function lost(store: Store, session: string, cwd: string, ended: string, scope: 
 }
 
 const unsaved = (store: Store) => allUnsaved(store).map((mark) => mark.session).sort();
+/** The attempts of the mark that the session has now. */
+const attemptsOf = (store: Store, session: string) => readAttempts(store, unsavedSession(store, session)!);
 
 let saved: Record<string, string | undefined>;
 beforeEach(() => {
@@ -44,7 +46,7 @@ describe("the automatic recovery", () => {
     for (const attempt of [1, 2]) {
       const [done] = await runRecovery(store, { cwd: dir, by: "now" });
       expect(done).toMatchObject({ session: "s1", saved: false, notes: 0, error: "API Error: the usage limit is reached" });
-      expect(readAttempts(store, "s1")).toMatchObject({ attempts: attempt, error: "API Error: the usage limit is reached" });
+      expect(attemptsOf(store, "s1")).toMatchObject({ attempts: attempt, error: "API Error: the usage limit is reached" });
     }
     expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([]);
     expect(wanted(store, "now")).toBe(false);
@@ -65,7 +67,7 @@ describe("the automatic recovery", () => {
     expect(done).toMatchObject({ session: "s1", saved: false });
     expect(done?.error).toContain("no report, rules or failed field");
     expect(unsaved(store)).toEqual(["s1"]);
-    expect(readAttempts(store, "s1")).toMatchObject({ attempts: 1 });
+    expect(attemptsOf(store, "s1")).toMatchObject({ attempts: 1 });
   });
 
   // A recovery takes the mark of the session aside while it marks it saved. A process that dies in that step must not lose the mark.
@@ -109,6 +111,18 @@ describe("the automatic recovery", () => {
       return false;
     }
   };
+
+  // Each end of a session is a new mark with a new conversation. The failures of an older mark say nothing of it.
+  test("the failed attempts of an older mark of a session do not use up the attempts of its newer mark", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    // Two failed runs read the mark that the session had before it was resumed.
+    mkdirSync(store.statePath("recover-attempts"), { recursive: true });
+    writeFileSync(store.statePath("recover-attempts/s1.json"), JSON.stringify({ attempts: 2, ended: "2026-01-04T10:00:00Z", error: "API Error: the usage limit is reached" }));
+    process.env.FAKE_RECOVER = "save";
+    expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([expect.objectContaining({ session: "s1", saved: true })]);
+  });
 
   // A runner can die at any point while its helper works. A second helper for the same session would
   // write the same notes twice, and no runner may signal a process that it did not start.
@@ -159,7 +173,7 @@ describe("the automatic recovery", () => {
       expect(done).toMatchObject({ session: "s1", saved: false, error: expect.stringContaining("the run was stopped after") });
       expect(runs(Number(readFileSync(pids, "utf8").trim()))).toBe(false);
       expect(readClaim(store, "s1")).toBeNull();
-      expect(readAttempts(store, "s1")).toMatchObject({ attempts: 1 });
+      expect(attemptsOf(store, "s1")).toMatchObject({ attempts: 1 });
     } finally {
       delete process.env.FAKE_PIDS;
       delete process.env.FAKE_SLEEP;
@@ -445,7 +459,9 @@ describe("the limits of a kb command in a run", () => {
       writeFileSync(path, JSON.stringify({ title: "A fact of the old session", kind: "gotcha", scope: "global", new: true, body: "The old session found it." }));
       return path;
     };
-    const env = { KB_RECOVER_RUN: "run1", KB_RECOVER_SESSION: "s1", KB_RECOVER_DIR: dir, KB_RECOVER_REPO: repo };
+    // The runner's claim, and the end of the mark that it read.
+    const token = takeClaim(store, "s1")!;
+    const env = { KB_RECOVER_RUN: "run1", KB_RECOVER_SESSION: "s1", KB_RECOVER_TOKEN: token, KB_RECOVER_ENDED: "2026-01-05T10:00:00Z", KB_RECOVER_DIR: dir, KB_RECOVER_REPO: repo };
     return { store, repo, id, dir, outside, note, env };
   }
 
@@ -512,6 +528,48 @@ describe("the limits of a kb command in a run", () => {
     // The time of the mark, in any form or left out, finds the newer check and changes nothing.
     for (const flags of [[], ["--as-of", "2026-01-05T11:00:00+01:00"]]) expect(add(...flags).json).toMatchObject({ status: "newer", id: "checked-later" });
     expect(store.find("checked-later")!.body).toBe("Checked after the session.");
+  });
+
+  // After a long sleep of the machine, or after its runner died, a helper can run on when another runner took its claim over.
+  test("kb add in a run writes nothing once another runner took over the claim", () => {
+    const { store, dir, note, env } = setup();
+    const before = store.notes().length;
+    // The claim is stale an hour later, and the next runner takes it over.
+    expect(takeClaim(store, "s1", Date.now() + CLAIM_MS + 60_000)).toBeTruthy();
+    const refused = kb(store, ["add", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env });
+    expect(refused.code).toBe(1);
+    expect(refused.stdout + refused.stderr).toContain("another runner took over the recovery of the session s1");
+    expect(store.notes().length).toBe(before);
+    expect(readLedger(store, "s1")).toBeNull();
+  });
+
+  // The user resumes the session and ends it again while the helper works: old text must not get the new time.
+  test("kb add in a run writes nothing once the session has a newer mark", () => {
+    const { store, repo, dir, note, env } = setup();
+    const before = store.notes().length;
+    lost(store, "s1", repo, "2026-02-01T10:00:00Z");
+    const refused = kb(store, ["add", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env });
+    expect(refused.code).toBe(1);
+    expect(refused.stdout + refused.stderr).toContain("the mark of the session s1 changed after this run read it");
+    expect(store.notes().length).toBe(before);
+  });
+
+  // An update can carry a time of its own. Only kb says when a note was checked.
+  test("kb add in a run drops the time fields of its input and writes as of the end of the session", () => {
+    const { store, dir, env } = setup();
+    putNote(store, { id: "older", body: "Checked before the session.", last_verified: "2026-01-01T00:00:00Z" });
+    const update = (fields: Record<string, unknown>) => {
+      writeFileSync(join(dir, "update.json"), JSON.stringify({ id: "older", ...fields }));
+      return kb(store, ["add", "--json", "--file", join(dir, "update.json"), "--recovered-from", "s1"], { cwd: dir, env });
+    };
+    const only = update({ last_verified: "2026-06-01T00:00:00Z" });
+    expect(only.code).toBe(1);
+    expect(only.stdout + only.stderr).toContain("so this update of older changes nothing");
+    expect(store.find("older")!.last_verified).toBe("2026-01-01T00:00:00Z");
+    expect(update({ body: "The advice of the session.", last_verified: "2026-06-01T00:00:00Z", verified_at_commit: "abc1234" }).code).toBe(0);
+    const note = store.find("older")!;
+    expect(note).toMatchObject({ body: "The advice of the session.", last_verified: "2026-01-05T10:00:00Z", confidence: "low", unconfirmed: true });
+    expect(note.verified_at_commit).not.toBe("abc1234");
   });
 
   // A /kb:recover of the same session may write while the run works. The run must not claim that write as its own.

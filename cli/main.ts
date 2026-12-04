@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -327,12 +327,23 @@ function addNote(store: Store, args: Args, text: string): Output {
   const flag = args.flags.get("recovered-from");
   const from = typeof flag === "string" ? flag : undefined;
   const mark = from === undefined ? null : unsavedSession(store, from);
+  // An automatic run writes only while its runner holds the claim and the mark is the one it read.
+  // Its time is the end in that mark: a later mark would give old text a newer time.
+  const fenced = process.env[RECOVER_ENV] ? runFence(store, mark) : undefined;
   if (from !== undefined && !mark) throw new KbError(`no unsaved session ${from}. \`kb unsaved\` lists them.`);
   // A fact from an earlier time, such as a session recovered later, is verified then and not now.
-  const asOf = args.flags.has("as-of") ? asOfTime(String(args.flags.get("as-of")), clock) : mark ? asOfTime(mark.ended, clock) : undefined;
-  // An automatic run takes the time from the mark. A later time would put the old text over a newer check of the note.
-  if (mark && process.env[RECOVER_ENV] && asOf !== undefined && !sameTime(asOf, asOfTime(mark.ended, clock))) {
-    throw new KbError(`an automatic recovery writes as of the end of the session, ${mark.ended}. Pass \`--as-of ${mark.ended}\` or no --as-of.`);
+  const given = args.flags.has("as-of") ? asOfTime(String(args.flags.get("as-of")), clock) : undefined;
+  const asOf = fenced !== undefined ? asOfTime(fenced, clock) : (given ?? (mark ? asOfTime(mark.ended, clock) : undefined));
+  // A later time would put the old text over a newer check of the note.
+  if (fenced !== undefined && given !== undefined && !sameTime(given, asOf!)) {
+    throw new KbError(`an automatic recovery writes as of the end of the session, ${fenced}. Pass \`--as-of ${fenced}\` or no --as-of.`);
+  }
+  // Only kb says when a note was checked. A run's own time fields would undo the fence above.
+  if (fenced !== undefined) {
+    for (const field of CHECK_FIELDS) delete input[field];
+    if (typeof input.id === "string" && Object.keys(input).every((key) => key === "id")) {
+      throw new KbError(`an automatic recovery sets no time or check of a note (kb drops ${CHECK_FIELDS.join(", ")}), so this update of ${input.id} changes nothing.`);
+    }
   }
   // A recovery records each write in the old session, so a second recovery does not add it again,
   // and in its list, so `kb trash --recovered-from` can take the whole recovery back. Both come

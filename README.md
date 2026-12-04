@@ -333,18 +333,25 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     but not the call that then worked. In a test run, the note of a fix then said the port but
     lost the name of the variable that set it.
   - A machine starts at most `recoverPerDay` runs per day (local.json, 15 by default, local time).
-    A clock that goes back by up to 2 days still counts the runs of the days it left.
+    A clock that goes back by up to 2 days still counts the runs of the days it left. A clock
+    that steps forward during a run can let one extra helper start on that day.
     `0` turns the recovery by itself off, and `kb status` then lists the sessions for `/kb:recover`.
     A measured run took 26 s and 11 turns: 3,200 output tokens and 371,000 input tokens, most of
     them cached, or $0.17 at list price.
   - A failed run (no network, a quota, an older Claude Code with no `--json-schema`) records its
-    error, and the session stays unsaved. After 2 failed runs kb does not try it again by itself:
-    `kb status` lists it with the error, for `/kb:recover all`. The runner makes a claim of the
-    session before it starts the helper, so two helpers never work on the same session. The
-    runner stops its own helper after 10 minutes, and the helper stops at its turn limit (40). No
-    runner signals a process that it did not start. When a runner dies, its helper can work on to
-    its turn limit, and its claim blocks a second helper for 60 minutes. Then a later runner
-    takes the claim over.
+    error, and the session stays unsaved. After 2 failed runs on the same mark kb does not try it
+    again by itself: `kb status` lists it with the error, for `/kb:recover all`. When the session
+    runs and ends again, its new mark gets its own 2 runs. The runner makes a claim of the session
+    before it starts the helper. The runner stops its own helper after 10 minutes, and the helper
+    stops at its turn limit (40). No runner signals a process that it did not start. When a runner
+    dies, or the machine sleeps, its claim blocks a second helper for 60 minutes. Then a later
+    runner takes the claim over.
+  - Each write of a run is fenced. The claim holds a random token, and the runner gives the
+    helper that token and the end time of the mark it read. `kb add` in the run writes only
+    while the claim still holds that token and the mark still has that end time. So an old helper
+    whose claim was taken over, or that read a session which then ran again, writes nothing.
+    Each note is verified at that end time, and kb drops any time or check field that the run
+    passes (`last_verified`, `verified_at_commit` and the like). `kb trash` is not allowed in a run.
   - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
     session confirms it), has low confidence, and is verified at the time the old session ended.
     Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the

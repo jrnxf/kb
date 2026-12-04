@@ -18,6 +18,11 @@
 // runner that started a helper ends it, through its own handle, after RUN_MS. The helper also ends
 // by itself at MAX_TURNS. A runner that dies leaves its helper to run until that turn limit, and
 // its claim blocks a second helper of that session until the claim is stale (CLAIM_MS).
+//
+// Each write of a helper is fenced (runFence): the claim must still hold the token of its runner,
+// and the mark of the session must still have the end that the runner read. A helper whose claim
+// was taken over, after a long sleep of the machine or after its runner died, can run on, but it
+// writes nothing. Each write is verified at that end, never at the time of a later mark.
 
 import { spawn } from "node:child_process";
 import type { Subprocess } from "bun";
@@ -26,7 +31,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_DIR_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, candidates, dropAttempts, dropClaim, givenUp, inProgress, operationId, placeOf, readAttempts, readLedger, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
+import { type Place, RECOVER_DIR_ENV, RECOVER_ENDED_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, candidates, dropClaim, givenUp, inProgress, operationId, placeOf, readAttempts, readClaim, readLedger, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
@@ -113,7 +118,7 @@ export function pickSessions(store: Store, marks: UnsavedSession[], { cwd, root 
   const here = endedHere(cwd, root);
   const newest = (a: UnsavedSession, b: UnsavedSession) => b.ended.localeCompare(a.ended);
   const open = marks.filter((mark) => mark.session !== by && mark.logged).filter((mark) => {
-    return !inProgress(store, mark.session, now) && !givenUp(store, mark.session, now);
+    return !inProgress(store, mark.session, now) && !givenUp(store, mark, now);
   });
   const ordered = [...open.filter(here).sort(newest), ...open.filter((mark) => !here(mark)).sort(newest)];
   const picked: { mark: UnsavedSession; place: Place }[] = [];
@@ -252,7 +257,7 @@ const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).
  * session it recovers. The runner ends it after `runMs`, through its own handle. Returns its
  * answer, or the error of a failed run.
  */
-async function runAgent(prompt: string, dir: string, store: Store, run: string, mark: UnsavedSession, place: Place, runMs: number): Promise<{ answer: RunAnswer } | { error: string }> {
+async function runAgent(prompt: string, dir: string, store: Store, run: string, token: string, mark: UnsavedSession, place: Place, runMs: number): Promise<{ answer: RunAnswer } | { error: string }> {
   const fake = process.env[RECOVER_AGENT_ENV];
   const claude = fake || Bun.which("claude");
   if (!claude) return { error: "the claude CLI is not on PATH" };
@@ -273,7 +278,7 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
       // The Bash tool loads the functions and aliases of the user's shell. A zsh function named `kb`
       // that runs another copy of kb wins over PATH, and an older kb writes no undo list. Bash reads
       // no zsh file, so the `kb` of this plugin runs (measured on Claude Code 2.1.322).
-      env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: run, [RECOVER_SESSION_ENV]: mark.session, [RECOVER_DIR_ENV]: dir, [RECOVER_REPO_ENV]: place.dir ?? "", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
+      env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: run, [RECOVER_SESSION_ENV]: mark.session, [RECOVER_TOKEN_ENV]: token, [RECOVER_ENDED_ENV]: mark.ended, [RECOVER_DIR_ENV]: dir, [RECOVER_REPO_ENV]: place.dir ?? "", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
     });
   } catch (error) {
     return { error: oneLine(`claude did not start: ${error instanceof Error ? error.message : String(error)}`) };
@@ -303,9 +308,17 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
  */
 async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined, clock: () => Date, runMs: number): Promise<{ notes: number; saved: boolean; error?: string } | "taken" | "full"> {
   // The claim comes before the spawn, so a runner that dies at any point leaves it to block a second helper.
-  if (!takeClaim(store, mark.session, clock().getTime())) return "taken";
+  let token: string | null;
   try {
-    const attempts = (readAttempts(store, mark.session)?.attempts ?? 0) + 1;
+    token = takeClaim(store, mark.session, clock().getTime());
+  } catch (error) {
+    // The lock of the recovery lists stayed busy: another kb command writes there now.
+    if (!(error instanceof KbError)) throw error;
+    token = null;
+  }
+  if (token === null) return "taken";
+  try {
+    const attempts = (readAttempts(store, mark)?.attempts ?? 0) + 1;
     const run = operationId();
     let dir: string | null = null;
     let outcome: { answer: RunAnswer } | { error: string };
@@ -320,8 +333,8 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
       // The limit is read again too, as the user can lower it during a run.
       if (!reserveRun(store, clock())) return "full";
       // Counted before the spawn: a runner that dies leaves an attempt that did not finish.
-      writeAttempts(store, mark.session, { attempts });
-      outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, mark, place, runMs);
+      writeAttempts(store, mark, { attempts });
+      outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, token, mark, place, runMs);
     } catch (error) {
       outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
     } finally {
@@ -341,10 +354,12 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
         command: `kb trash --recovered-from ${mark.session}`,
       });
     }
+    // Another runner took the claim over while the helper ran: the session is that runner's now.
+    if (readClaim(store, mark.session)?.token !== token) return { notes: wrote, saved: false, error: "another runner took over the claim of the session" };
     const failed = "error" in outcome ? outcome.error : outcome.answer.failed.trim() ? oneLine(outcome.answer.failed) : null;
     if (failed !== null) {
       // The session stays unsaved. After MAX_ATTEMPTS it waits for the user, with this error.
-      writeAttempts(store, mark.session, { attempts, error: failed });
+      writeAttempts(store, mark, { attempts, error: failed });
       return { notes: wrote, saved: false, error: failed };
     }
     const { rules } = (outcome as { answer: RunAnswer }).answer;
@@ -353,14 +368,13 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
       settleSaved(store, mark.session, by, mark.ended);
       return { notes: wrote, saved: true };
     } catch (error) {
-      // The session runs again, or ran again after the read: it gets a new mark and a new try. Not a failure.
+      // The session runs again, or ran again after the read: its new mark starts its own attempts. Not a failure.
       if (!(error instanceof KbError)) throw error;
-      dropAttempts(store, mark.session);
       return { notes: wrote, saved: false };
     }
   } finally {
-    // The helper ended, and the session is settled: the claim goes last.
-    dropClaim(store, mark.session);
+    // The helper ended, and the session is settled: the claim goes last, if it is still this runner's.
+    dropClaim(store, mark.session, token);
   }
 }
 
