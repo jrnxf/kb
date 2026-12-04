@@ -211,7 +211,7 @@ function pointer(triggerOnly: number): string {
 }
 
 /** Under the heading of an index that has a line with "changed". A title in the index reads as a fact, so the line says what the word means. */
-export const CHANGED_LINE = 'A line with "changed" is a note on a file that changed after the last check of the note. Read the code before you act on it.';
+export const CHANGED_LINE = 'A line with "changed" is a note on a file that changed after the last check of the note. Read the code before you act on it. `kb show <id>` prints the lines that changed, when a commit holds the text that the last check saw.';
 
 /** The last line of an index that is cut: how many notes have no line. */
 const overLine = (hidden: number) => `${hidden} more index ${hidden === 1 ? "line is" : "lines are"} over the index budget.`;

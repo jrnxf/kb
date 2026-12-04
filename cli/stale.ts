@@ -2,7 +2,7 @@
 // reason to look at a note, never a verdict.
 
 import { readFileSync, rmSync } from "node:fs";
-import { type AnchorReader, anchorFile, anchorReader, hashChanged, splitAnchor } from "./anchors.ts";
+import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
 import { NOT_NEEDED_SESSIONS, judgments, lastActivity } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
@@ -75,7 +75,8 @@ function movedAnchors(note: Pick<StoredNote, "anchors">, changed: Set<string>, g
   const moved = note.anchors
     .filter((anchor) => !gone.has(anchor))
     .map((anchor) => splitAnchor(anchor).path)
-    .filter((path) => [...changed].some((file) => file === path || file.startsWith(`${path.replace(/\/+$/, "")}/`)));
+    // git names each file in one form, and an anchor may say "./src/a.ts".
+    .filter((path) => [...changed].some((file) => file === samePath(path) || file.startsWith(`${samePath(path)}/`)));
   return [...new Set(moved)];
 }
 
@@ -253,6 +254,13 @@ export const CHANGED_MARK = "changed since the last check";
 export const changedAsk = (note = "such a note", id = "<id>") =>
   `Read the code before you act on ${note}. If the note still holds, run \`kb verify ${id}\`. If it does not, update it with \`kb add\`. If you cannot fix it now, run \`kb verdict wrong ${id}\`.`;
 export const CHANGED_ASK = changedAsk();
+
+/** The line over the lines of an anchor that changed after the last check of a note. */
+export const CHANGED_LINES = "The lines that changed since the last check (- then, + now):";
+
+/** What `kb show` says of anchors whose changed lines kb cannot tell. It does not guess them. */
+export const changedUnknown = (anchors: string[]) =>
+  `kb cannot show the changed lines of ${anchors.join(", ")}: no commit holds the text that the last check saw, or the file is binary, too large or outside the checkout.`;
 
 /**
  * A file apart from the count. A write to the store clears the count. This file stays, because

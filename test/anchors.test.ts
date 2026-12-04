@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { hashAnchors, hashAnchorsAt, hashChanged, hashText, symbolLines } from "../cli/anchors.ts";
+import { changedLines, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
 import { buildContext } from "../cli/context.ts";
-import { afterRead } from "../cli/fire.ts";
+import { OUTPUT_CHARS, afterRead, beforeCommand } from "../cli/fire.ts";
 import { parseNote } from "../cli/note.ts";
 import { changedSinceCheck, findStale } from "../cli/stale.ts";
 import { kb, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
@@ -203,5 +203,150 @@ describe("a note with hashes is compared with the files as they are", () => {
     // The note saw the old file, so it is marked as soon as it is saved.
     expect(note.anchor_hashes).toEqual({ "src/ledger.ts#append": hashText(LEDGER, "append")! });
     expect(hashChanged(note, repo)).toEqual(["src/ledger.ts#append"]);
+  });
+});
+
+describe("the changed lines come with the mark", () => {
+  test("a line diff keeps the order, and gives only what left and what came", () => {
+    expect(lineDiff(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])).toEqual(["- b", "+ x", "+ e"]);
+    expect(lineDiff(["a"], ["a"])).toEqual([]);
+  });
+
+  test("a load and kb show give the lines of the anchor since the check, cut at the cap", () => {
+    const { repo, store } = fixture();
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const lines = "src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);";
+    expect(afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text).toContain(`Rows go to the end.\nThe lines that changed since the last check (- then, + now):\n${lines}\n`);
+    expect(kb(store, ["show", id], { cwd: repo }).stdout).toContain(lines);
+    const long = `rows.unshift(${"x".repeat(400)})`;
+    edit(repo, "rows.unshift(row)", long);
+    const cut = changedLines(store.find(id)!, ["src/ledger.ts#append"], repo, 300).text;
+    expect(cut.length).toBeLessThanOrEqual(300);
+    expect(cut.endsWith("\n...")).toBe(true);
+  });
+
+  test("a secret that came or left is masked at a load and in kb show --json", () => {
+    const { repo, store } = fixture();
+    const old = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5";
+    const now = "ghp_zY9xW7vU5tS3rQ1pN9mL7kJ5hG3fE1dC9bA7";
+    edit(repo, "rows.push(row);", `rows.push(row);\n  const TOKEN = "${old}";`);
+    commit(repo, "a token");
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, `TOKEN = "${old}"`, `NEXT_TOKEN = "${now}"`);
+    const loaded = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(loaded).toContain("- const TOKEN = \"<masked: a GitHub token>\";\n+ const NEXT_TOKEN = \"<masked: a GitHub token>\";");
+    expect(shown.changed_lines).toContain("<masked: a GitHub token>");
+    for (const text of [loaded, JSON.stringify(shown)]) for (const token of [old, now]) expect(text).not.toContain(token);
+  });
+
+  test("no lines when the check saw text that no commit holds, and only the lines of a symbol with no hash", () => {
+    const { repo, store } = fixture();
+    // The check saw a change that is not committed, so the commit is not what it saw.
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const dirty = add(store, repo, { title: "Append unshifts", anchors: ["src/ledger.ts"] }).json.id as string;
+    edit(repo, "rows.length * rate", "rows.length * rate * 2");
+    const shown = kb(store, ["show", dirty, "--json"], { cwd: repo }).json;
+    expect([shown.changed_lines, shown.changed_lines_unknown]).toEqual([undefined, ["src/ledger.ts"]]);
+    sh(repo, "git", "checkout", "-q", "--", "src/ledger.ts");
+    // A note of an older kb has no hash: its symbol still picks the lines.
+    const { path: _path, trashed: _trashed, anchor_hashes: _hashes, ...legacy } = store.find(add(store, repo, { title: "Append", anchors: ["src/ledger.ts#append"] }).json.id)!;
+    store.writeNote(legacy);
+    edit(repo, "rows.length * rate", "rows.length * rate * 2");
+    commit(repo, "double the total");
+    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000)).toEqual({ text: "", unknown: [], late: false });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000).text).toBe("src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
+    // A binary file gives no lines.
+    writeFileSync(join(repo, "src/blob.bin"), "a\u0000b\n");
+    commit(repo, "a blob");
+    const blob = store.find(add(store, repo, { title: "The blob", anchors: ["src/blob.bin"] }).json.id)!;
+    writeFileSync(join(repo, "src/blob.bin"), "a\u0000c\n");
+    expect(changedLines(blob, ["src/blob.bin"], repo, 2000)).toEqual({ text: "", unknown: ["src/blob.bin"], late: false });
+  });
+
+  test("a change too large to diff gives no lines, and a stop still refuses the command", () => {
+    const { repo, store } = fixture();
+    const lines = Array.from({ length: 600_000 }, (_, i) => `x${i % 10}`);
+    writeFileSync(join(repo, "big.txt"), `${lines.join("\n")}\n`);
+    commit(repo, "a big file");
+    add(store, repo, { title: "Never run make wipe", kind: "gotcha", body: "It wipes big.txt.", anchors: ["big.txt"], triggers: ["stop: make wipe"] });
+    writeFileSync(join(repo, "big.txt"), `first\n${lines.slice(1, -1).join("\n")}\nlast\n`);
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(fired.stop).toBe(true);
+    expect(fired.text).toContain("changed since the last check: big.txt\nIt wipes big.txt.");
+    expect(fired.text).not.toContain("The lines that changed");
+  });
+
+  test("a password that came or left is masked at a load and in kb show --json", () => {
+    const { repo, store } = fixture();
+    edit(repo, "rows.push(row);", "rows.push(row);\n  // dsn: db://ledger?password=orchid");
+    commit(repo, "a password");
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, "rows.push(row);\n  // dsn: db://ledger?password=orchid", "rows.unshift(row);\n  // dsn: db://ledger?password=violet");
+    const loaded = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(loaded).toContain("The lines that changed");
+    // Masked, the two password lines are the same, so only the real change is left.
+    expect(shown.changed_lines).toBe("src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
+    for (const text of [loaded, JSON.stringify(shown)]) for (const word of ["orchid", "violet"]) expect(text).not.toContain(word);
+  });
+
+  test("a stop refuses at once with no git read, and points at kb show for the lines", () => {
+    const { repo, store } = fixture();
+    // A filter that takes 3 s on every read of a blob from git.
+    writeFileSync(join(repo, ".gitattributes"), "*.ts filter=slow\n");
+    sh(repo, "git", "config", "filter.slow.smudge", "sleep 3; cat");
+    commit(repo, "a slow filter");
+    add(store, repo, { title: "Never run make wipe", kind: "gotcha", body: "It wipes the ledger.", anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const start = performance.now();
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(fired.stop).toBe(true);
+    expect(fired.text).toContain("`kb show <id>` prints the lines that changed.");
+    expect(fired.text).not.toContain("The lines that changed");
+  });
+
+  test("a slow filter does not hold a load: the note and its lines come in time, from the blob as git stores it", () => {
+    const { repo, store } = fixture();
+    // A filter that takes 3 s on every read of a blob from git, as git-lfs can when it fetches.
+    writeFileSync(join(repo, ".gitattributes"), "*.ts filter=slow\n");
+    sh(repo, "git", "config", "filter.slow.smudge", "sleep 3; cat");
+    commit(repo, "a slow filter");
+    add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const start = performance.now();
+    const text = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(text).toContain("Rows go to the end.\nThe lines that changed since the last check (- then, + now):\nsrc/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
+  });
+
+  test("a file that became a symlink to a file outside the checkout gives no lines", () => {
+    const { repo, store } = fixture();
+    writeFileSync(join(repo, "src/conf.ts"), "export const mode = 1;\n");
+    commit(repo, "a conf");
+    const id = add(store, repo, { title: "The mode is one", kind: "gotcha", body: "Keep it.", anchors: ["src/conf.ts"], triggers: ["cmd: make conf"] }).json.id as string;
+    const outside = join(tempRepo(), "private.txt");
+    writeFileSync(outside, "outside-only-text\n");
+    rmSync(join(repo, "src/conf.ts"));
+    symlinkSync(outside, join(repo, "src/conf.ts"));
+    expect(hashChanged(store.find(id)!, repo)).toEqual(["src/conf.ts"]);
+    const fired = beforeCommand(store, "make conf", repo, { session_id: "s1" })!;
+    const shown = kb(store, ["show", id, "--json"], { cwd: repo }).json;
+    expect(fired.text).toContain("The mode is one");
+    expect(shown.changed_lines_unknown).toEqual(["src/conf.ts"]);
+    for (const text of [fired.text, JSON.stringify(shown)]) expect(text).not.toContain("outside-only-text");
+  });
+
+  test("a refusal by many stop notes stays under the hook cap, and says how many it left out", () => {
+    const { repo, store } = fixture();
+    for (let i = 0; i < 36; i++) add(store, repo, { title: `Never run make wipe ${i} ${"t".repeat(200)}`, kind: "gotcha", body: "b".repeat(700), anchors: ["src/ledger.ts"], triggers: ["stop: make wipe"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const fired = beforeCommand(store, "make wipe", repo, { session_id: "s1" })!;
+    expect(fired.stop).toBe(true);
+    expect(fired.text.length).toBeLessThanOrEqual(OUTPUT_CHARS);
+    expect(fired.text).toMatch(/\n\d+ more notes stop this command too, and did not fit here\. `kb log --session s1` lists them\./);
   });
 });

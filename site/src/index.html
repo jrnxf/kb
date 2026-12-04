@@ -291,12 +291,16 @@ Before you change this file, read the notes that apply with `kb show &lt;id&gt;`
 kb has notes on api/webhooks.ts.
 
 <span class="i">### stripe-signature-check-needs-the-raw-body [gotcha]</span> Stripe signature check needs the raw body
-<span class="c">anchor on api/webhooks.ts#verifySignature</span>
+<span class="c">anchor on api/webhooks.ts</span>
 <span class="e">changed since the last check: api/webhooks.ts#verifySignature</span>
 Check the signature before any JSON parse. A parsed body fails the check, and the error names no cause.
+The lines that changed since the last check (- then, + now):
+api/webhooks.ts#verifySignature:
+<span class="e">- const sig = req.headers["stripe-signature"];</span>
+<span class="e">+ const sig = req.header("stripe-signature");</span>
 
 A note with "changed since the last check" is on a file that changed after the note was last checked. Read the code before you act on such a note. If the note still holds, run `kb verify &lt;id&gt;`. If it does not, update it with `kb add`. If you cannot fix it now, run `kb verdict wrong &lt;id&gt;`.</pre></div></div>
-      <p>I read the function. The check still runs before the parse, so the note holds.</p>
+      <p>The changed lines come with the note. Only the header read changed, and the check still runs before the parse, so the note holds.</p>
       <div class="tool"><div class="h"><b>Bash</b><span class="args">kb verify stripe-signature-check-needs-the-raw-body</span><span class="ok">✓ checked</span></div><div class="b"><pre class="wrap">verified stripe-signature-check-needs-the-raw-body</pre></div></div>
       <div class="cmds">
         <div><b>a hash per anchor</b><span>Each check saves a hash of the code of each anchor. A load compares it with the file on disk.</span></div>

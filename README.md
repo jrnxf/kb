@@ -92,7 +92,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   The agent gets the id, the kind, the title and the body. A body over 700 characters is cut, with
   a pointer to `kb show`. `kb add` warns at the same length. At most three notes load for one tool
   call. A refusal is the exception: it takes every `stop` note of the command, three whole and the
-  others as a title, so a run after the 3 seconds passes. Each note comes once per session and subagent, and
+  others as a title, so a run after the 3 seconds passes. No hook text passes 9,800
+  characters: titles that do not fit are left out, and a line counts them and names
+  `kb log --session <id>`, which lists every note of the session. Each note comes once per session and subagent, and
   again after a compaction or a `/clear`. A global note loads everywhere. A repo note loads for a
   command that can run in its repo: the repo of the session, and the repo of each `cd` in the
   command line that names a real folder. kb runs no shell, so a `cd` to a variable changes
@@ -197,7 +199,19 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   for `path#symbol` the lines of the symbol. At every later load kb hashes the file as it is now
   and compares. A note whose code changed has the word `changed` in its index line, and the line
   `changed since the last check` with the anchors when a command, an error or a file loads it.
-  `kb show` says it too, in the repo of the note. The mark comes with what to do: read the code,
+  Under the note come the lines of the anchors that changed since the commit of the check, with
+  secrets masked as in tool output, at most 300 characters with their heading, for at most 2 notes
+  and 3 anchors of one load. So the session can judge the note in place. kb shows them only when
+  the file at the commit of the check has the hash that the check saved, and the file is text
+  inside the checkout: a check of uncommitted code, a missing commit, a binary file, a symlink, a
+  file outside the checkout or a file over 256,000 characters gives no lines. kb reads the file at
+  the commit as git stores it, with no filter, so a slow filter such as git-lfs never runs, and an
+  LFS file gives no lines. An anchor with no hash gives no lines when its path has
+  a git filter. All the git reads of one hook stop after 300 ms. Then the note loads
+  with a line that says `kb show <id>` prints its lines. A refusal by a
+  `stop:` note carries no lines, so it reads nothing from git. It says that `kb show <id>` prints
+  them. `kb show` says it too, in the repo of the note, with up to 2,000 characters of lines, or a
+  line that says it cannot show them (`changed_lines_unknown` in `--json`). The mark comes with what to do: read the code,
   then `kb verify <id>` when the note still holds, an update with `kb add` when it does not, or
   `kb verdict wrong <id>`. So the session that uses a note checks it, and the audit is the
   backstop. A check takes the new hashes, which ends the mark.
