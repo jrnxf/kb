@@ -63,6 +63,7 @@ describe("kb audit undo", () => {
     // The undo is a commit of its own, so it can be undone too.
     expect(sh(store.home, "git", "log", "-1", "--format=%s")).toBe("kb: undo the apply of the audit of global");
     expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(existsSync(join(store.home, "trash/global"))).toBe(false);
     expect(auditData(store, "global").result).toMatchObject({ undoable: false, undone: { notes: expect.arrayContaining(["a", "b", "c", "d", "e"]) } });
 
     const again = undoAudit(store, "global");
@@ -135,6 +136,16 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
     expect(Number(sh(store.home, "git", "rev-list", "--count", "HEAD"))).toBe(count + 1);
     expect(undoAudit(store, "global").status).toBe("nothing");
+  });
+
+  test("a promoted note the user trashed after the Apply stays in the trash without the promote mark", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    moveNotes(store, ["c"], true);
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(store.find("c")!.trashed).toBe(true);
+    expect(store.find("c")!.promoted_to).toBeUndefined();
   });
 
   test("a note whose trash time ran out comes back from the receipt", () => {

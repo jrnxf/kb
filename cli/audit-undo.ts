@@ -5,8 +5,8 @@
 // For each note, kb takes a three-way merge of text: the note as it is now, with the text after the
 // Apply as the base and the text before the Apply as the other side. A later edit in another part of
 // the note merges. An overlapping edit stops the undo with an error that names the notes, and
-// nothing is written. kb never picks a side. Only the lines of a note's last check can differ in
-// both versions: every kb write sets them, so the later check stays.
+// nothing is written. kb never picks a side. Only the lines of a note's last check and its trash
+// time can differ in both versions: a later kb write sets them, so the later lines stay.
 //
 // When every note merges, kb writes all of them and the instruction file, and makes one commit of
 // only those paths. When the commit fails, every file goes back as it was, and the receipt stays,
@@ -24,13 +24,13 @@ import { clearStaleCache } from "./stale.ts";
 import { type Store, git, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
-import { logWrites, nowIso } from "./write.ts";
+import { logWrites, nowIso, pruneEmpty } from "./write.ts";
 
 /** The page asked to undo an Apply that is not the last one of the scope. The server answers 409. */
 export class StaleApplyError extends KbError {}
 
-/** The lines that say when and at what commit a note was last checked. The Apply sets them, and so does every later kb write of the note. */
-const CHECK = ["last_verified", "verified_at_commit", "anchor_hashes"] as const;
+/** The lines that a later kb write sets next to the marks of the Apply: the last check of the note, and the time a trash moved it. */
+const LATER = ["last_verified", "verified_at_commit", "anchor_hashes", "trashed_at"] as const;
 
 /** The state of git that stops an undo: a merge, a rebase or a revert that waits for the user. */
 const OPERATIONS = ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"];
@@ -52,8 +52,8 @@ function merge3(store: Store, current: string, base: string, other: string): str
 
 /**
  * The text that the undo writes for a note, or undefined when the changes overlap. A later check of
- * the note stays: when only the check lines make the conflict, the merge runs again with the later
- * check in all three texts.
+ * the note stays, and so does a later trash time: when only those lines make the conflict, the merge
+ * runs again with the later lines in all three texts.
  */
 function mergeNote(store: Store, current: string, applied: AppliedNote): string | undefined {
   if (current === applied.before.text) return current;
@@ -66,7 +66,7 @@ function mergeNote(store: Store, current: string, applied: AppliedNote): string 
   } catch {
     return undefined;
   }
-  const later = CHECK.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
+  const later = LATER.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
   if (later.length === 0) return undefined;
   const withLater = (note: Note): string => serializeNote({ ...note, ...Object.fromEntries(later.map((key) => [key, ours[key]])) });
   return merge3(store, serializeNote(ours), withLater(base), withLater(other));
@@ -185,7 +185,10 @@ export function undoAudit(store: Store, scope: string, applyId?: string): UndoOu
   const putBack = () => {
     for (const [path, content] of [...saved].reverse()) {
       if (content === null) rmSync(path, { force: true });
-      else writeFileSync(path, content);
+      else {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, content);
+      }
     }
     // Whatever a failed commit staged of these paths leaves the index too.
     if (store.isGitRepo() && changes.length > 0) git(store.home, "reset", "-q", "--", ...changes.map(({ path }) => `:(literal)${path}`));
@@ -193,8 +196,10 @@ export function undoAudit(store: Store, scope: string, applyId?: string): UndoOu
   const committed = (() => {
     try {
       for (const { path, text } of changes) {
-        if (text === undefined) rmSync(absolute(path), { force: true });
-        else {
+        if (text === undefined) {
+          rmSync(absolute(path), { force: true });
+          pruneEmpty(dirname(absolute(path)), join(store.home, path.split("/")[0]!));
+        } else {
           mkdirSync(dirname(absolute(path)), { recursive: true });
           writeAtomic(absolute(path), text);
         }
