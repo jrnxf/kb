@@ -254,6 +254,9 @@ export const changedAsk = (note = "such a note", id = "<id>") =>
   `Read the code before you act on ${note}. If the note still holds, run \`kb verify ${id}\`. If it does not, update it with \`kb add\`. If you cannot fix it now, run \`kb verdict wrong ${id}\`.`;
 export const CHANGED_ASK = changedAsk();
 
+/** The line over the lines of an anchor that changed after the last check of a note. */
+export const CHANGED_LINES = "The lines that changed since the last check (- then, + now):";
+
 /**
  * A file apart from the count. A write to the store clears the count. This file stays, because
  * each record holds for one commit of one note: a check of the note gives the note a new commit,

@@ -101,7 +101,7 @@ A session with normal permissions refuses a command that sets a shell variable, 
 - `kind`: `gotcha`, `decision`, `convention`, `how-to` or `open-work`.
 - `confidence`: `high` when you verified it in this session, `medium` when it is likely, `low` when it is a guess.
 - `anchors`: repo-relative paths, or `path#symbol`, of the code the fact depends on. kb saves a hash of that code, and marks the note when the code changes. Leave the list empty for a global note.
-  - When the fact is about one function, class, constant or config key, write `path#symbol`. Then only a change to the lines of that symbol marks the note. An anchor on the whole file marks it at every change of the file.
+  - When the fact is about one function, class, constant or config key, write `path#symbol`. Then only a change to the lines of that symbol marks the note. An anchor on the whole file marks it at every change of the file. When the body names the symbol in a code span, `kb add` writes `path#symbol` for a new file anchor by itself, and says so.
   - The symbol is the plain name as the file writes it (`src/pay.ts#chargeCard`), with no brackets and no arguments.
   - Use the whole file only when the fact is about the file as a whole. Do not anchor a folder when a file fits.
 - `triggers`: when the note loads outside the session start. See "Say when the note loads" below.

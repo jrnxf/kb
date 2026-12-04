@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
+import { type Narrowed, changedLines } from "./anchors.ts";
 import { openAudits, proposeAudit, readAudit } from "./audit.ts";
 import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
 import { rememberRepo, repoRoot } from "./repos.ts";
@@ -19,12 +20,12 @@ import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
-import { CHANGED_MARK, changedAsk, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
+import { CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
-import { afterWrite, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { afterWrite, anchorSymbols, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, narrowedLines, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -293,7 +294,8 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
     }
     const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, typeof from === "string" ? from : undefined);
     recovered(updated.id);
-    return added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null);
+    const { narrowed, ...saved } = updated;
+    return added("updated", saved, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null, [], [], narrowed);
   }
 
   const scope = resolveScopeInput(input.scope, repo.scope);
@@ -336,7 +338,10 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   const commit = asOf === undefined ? repo.head : commitAt(repo.root, asOf);
   if (scope !== "global" && repo.scope === scope && commit) raw.verified_at_commit = commit;
   // Only kb writes the hashes: of the files as the writer saw them, or as they were at the time of --as-of.
-  raw.anchor_hashes = scope !== "global" && repo.scope === scope && repo.root ? checkedHashes(raw.anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
+  const inRepo = scope !== "global" && repo.scope === scope && repo.root ? repo.root : null;
+  // A note that names a symbol of an anchored file anchors on that symbol, so that the rest of the file sets no mark.
+  const narrowed = inRepo ? anchorSymbols(raw, inRepo) : [];
+  raw.anchor_hashes = inRepo ? checkedHashes(raw.anchors, inRepo, asOf === undefined ? undefined : commit) : undefined;
   if (input.triggers !== undefined) raw.triggers = requireTriggers(input.triggers);
   const note: Note = validateNote(raw);
 
@@ -363,16 +368,16 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   logWrites(store, "add", [note.id], shown, typeof from === "string" ? from : undefined);
   recovered(note.id);
   const where = noRepo ? [`${noRepoWhy(looked)}, so the note is global: it loads in every repo. That is right for a fact of every repo. For a fact of one repo, trash this note and run kb add inside the repo, or pass --repo <its directory>. Pass "scope": "global" to save a global note with no warning.`] : [];
-  return added("created", { id: note.id, path }, note, repo.scope !== null, neighbors, where);
+  return added("created", { id: note.id, path }, note, repo.scope !== null, neighbors, where, narrowed);
 }
 
 /** The result of a note that `kb add` saved, with what the writer should look at again. */
-function added(status: "created" | "updated", saved: { id: string; path: string }, note: Note, inRepo: boolean, neighbors: Neighbor[] = [], more: string[] = []): Output {
+function added(status: "created" | "updated", saved: { id: string; path: string }, note: Note, inRepo: boolean, neighbors: Neighbor[] = [], more: string[] = [], narrowed: Narrowed[] = []): Output {
   const warnings = [...more, ...noteWarnings(note, inRepo)];
   const close = neighbors.length > 0;
   return {
-    json: { status, ...saved, ...(close ? { neighbors } : {}), ...(warnings.length > 0 ? { warnings } : {}) },
-    text: [`${status} ${saved.id}`, ...warnings.map((warning) => `warning: ${warning}`), ...(close ? ["close notes, not changed:", ...neighbors.map(neighborText)] : [])].join("\n"),
+    json: { status, ...saved, ...(narrowed.length > 0 ? { symbol_anchors: narrowed } : {}), ...(close ? { neighbors } : {}), ...(warnings.length > 0 ? { warnings } : {}) },
+    text: [`${status} ${saved.id}`, ...narrowedLines(narrowed), ...warnings.map((warning) => `warning: ${warning}`), ...(close ? ["close notes, not changed:", ...neighbors.map(neighborText)] : [])].join("\n"),
   };
 }
 
@@ -414,6 +419,9 @@ function scopeFilter(store: Store, args: Args): string | undefined {
 /** Why the command reads: for a task, or as a check (an audit, a look before an update). */
 const whyOf = (args: Args): Why => (args.flags.has("check") ? "check" : "task");
 
+/** `kb show` is one note, so its changed lines may be longer than at a load. */
+const SHOW_DIFF_CHARS = 2000;
+
 function cmdShow(store: Store, args: Args): Output {
   const given = args.positional[0];
   if (!given) throw new KbError("usage: kb show <id> [--check]");
@@ -425,12 +433,15 @@ function cmdShow(store: Store, args: Args): Output {
   // The reader is about to act on the note, so this is the moment to say that its files changed.
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
+  let diff = "";
   if (!note.trashed && note.scope !== "global" && note.anchors.length > 0) {
     const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store, { record: false });
     if (repo.root && repo.scope === note.scope) changed = changedSinceCheck(note, repo.root);
+    if (repo.root && changed.length > 0) diff = changedLines(note, changed, repo.root, SHOW_DIFF_CHARS);
   }
-  const mark = changed.length > 0 ? `\n${CHANGED_MARK}${note.verified_at_commit ? ` (${note.verified_at_commit})` : ""}: ${changed.join(", ")}. ${changedAsk("this note", note.id)}\n` : "";
-  return { json: changed.length > 0 ? { ...note, changed_since_check: changed } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
+  const lines = diff ? `${CHANGED_LINES}\n${diff}\n` : "";
+  const mark = changed.length > 0 ? `\n${CHANGED_MARK}${note.verified_at_commit ? ` (${note.verified_at_commit})` : ""}: ${changed.join(", ")}. ${changedAsk("this note", note.id)}\n${lines}` : "";
+  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...(diff ? { changed_lines: diff } : {}) } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
 }
 
 function cmdSearch(store: Store, args: Args): Output {

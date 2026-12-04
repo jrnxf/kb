@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { hashAnchors, hashAnchorsAt, hashChanged, hashText, symbolLines } from "../cli/anchors.ts";
+import { changedLines, hashAnchors, hashAnchorsAt, hashChanged, hashText, lineDiff, symbolLines } from "../cli/anchors.ts";
 import { buildContext } from "../cli/context.ts";
 import { afterRead } from "../cli/fire.ts";
 import { parseNote } from "../cli/note.ts";
@@ -203,5 +203,58 @@ describe("a note with hashes is compared with the files as they are", () => {
     // The note saw the old file, so it is marked as soon as it is saved.
     expect(note.anchor_hashes).toEqual({ "src/ledger.ts#append": hashText(LEDGER, "append")! });
     expect(hashChanged(note, repo)).toEqual(["src/ledger.ts#append"]);
+  });
+});
+
+describe("kb add anchors on the symbols that a note names", () => {
+  test("a symbol in a code span narrows the file anchor, so a comment elsewhere gives no mark and a change to the symbol does", () => {
+    const { repo, store } = fixture();
+    const made = add(store, repo, { title: "Append returns the count", body: "`append()` gives the new length of rows.", anchors: ["src/ledger.ts", "src/rates.ts"] });
+    expect(made.json.symbol_anchors).toEqual([{ from: "src/ledger.ts", to: ["src/ledger.ts#append"] }]);
+    expect(kb(store, ["add"], { cwd: repo, stdin: JSON.stringify({ title: "Append twice", kind: "gotcha", scope: "repo", body: "See `append`.", anchors: ["src/ledger.ts"] }) }).stdout).toContain("anchored src/ledger.ts#append for src/ledger.ts");
+    const id = made.json.id as string;
+    // rates.ts defines no name that the note gives, so its anchor stays on the file.
+    expect(store.find(id)!.anchors).toEqual(["src/ledger.ts#append", "src/rates.ts"]);
+    edit(repo, "export const total", "// totals are cached\nexport const total");
+    expect(hashChanged(store.find(id)!, repo)).toEqual([]);
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    expect(hashChanged(store.find(id)!, repo)).toEqual(["src/ledger.ts#append"]);
+  });
+
+  test("a plain word is no symbol, too many symbols keep the file, and an update can take the whole file back", () => {
+    const { repo, store } = fixture();
+    // "append" and "total" are words of the prose here, not code.
+    const prose = add(store, repo, { title: "We append rows and keep a total", anchors: ["src/ledger.ts"] }).json;
+    expect([prose.symbol_anchors, store.find(prose.id)!.anchors]).toEqual([undefined, ["src/ledger.ts"]]);
+    writeFileSync(join(repo, "src/limits.ts"), "export const MAX_ROWS = 9;\nexport const MIN_ROWS = 1;\nexport const MAX_COLS = 4;\nexport const MIN_COLS = 1;\n");
+    const many = add(store, repo, { title: "The limits are MAX_ROWS, MIN_ROWS, MAX_COLS and MIN_COLS", anchors: ["src/limits.ts"] }).json;
+    expect(store.find(many.id)!.anchors).toEqual(["src/limits.ts"]);
+    const narrow = add(store, repo, { title: "Rows go through appendAll", anchors: ["src/ledger.ts"] }).json.id as string;
+    expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts#appendAll"]);
+    // The note named the file before, so the whole file is what the writer wants now.
+    const wide = kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ id: narrow, anchors: ["src/ledger.ts"] }) }).json;
+    expect(wide.symbol_anchors).toBeUndefined();
+    expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts"]);
+  });
+});
+
+describe("the changed lines come with the mark", () => {
+  test("a line diff keeps the order, and gives only what left and what came", () => {
+    expect(lineDiff(["a", "b", "c", "d"], ["a", "x", "c", "d", "e"])).toEqual(["- b", "+ x", "+ e"]);
+    expect(lineDiff(["a"], ["a"])).toEqual([]);
+  });
+
+  test("a load and kb show give the lines of the anchor since the check, cut at the cap", () => {
+    const { repo, store } = fixture();
+    const id = add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] }).json.id as string;
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const lines = "src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);";
+    expect(afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text).toContain(`Rows go to the end.\nThe lines that changed since the last check (- then, + now):\n${lines}\n`);
+    expect(kb(store, ["show", id], { cwd: repo }).stdout).toContain(lines);
+    const long = `rows.unshift(${"x".repeat(400)})`;
+    edit(repo, "rows.unshift(row)", long);
+    const cut = changedLines(store.find(id)!, ["src/ledger.ts#append"], repo, 300);
+    expect(cut.length).toBeLessThanOrEqual(304);
+    expect(cut.endsWith("\n...")).toBe(true);
   });
 });
