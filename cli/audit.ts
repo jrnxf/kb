@@ -60,11 +60,17 @@ export interface Audit {
   applied?: Applied;
 }
 
-/** A note file: its path in the store (under notes/ or trash/), and its text. */
+/**
+ * A note file: its path in the store (under notes/ or trash/), and its bytes in base64. An undo
+ * compares bytes, never decoded text: two different files can decode to one text.
+ */
 export interface NoteFile {
   path: string;
-  text: string;
+  bytes: string;
 }
+
+/** The bytes of a note file in a receipt. */
+export const bytesOf = (state: NoteFile): Buffer => Buffer.from(state.bytes, "base64");
 
 /** One note that an Apply changed: its file before and after. A trash moves the file to trash/. */
 export interface AppliedNote {
@@ -422,7 +428,8 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
       : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...confirmed, ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
       : null;
     const moving = pick.action === "promote" ? [note, ...partners] : [];
-    const written = fields ? [next(note, fields, i)] : moving.map((each) => next(each, { promoted_to: promotedTo() }, i));
+    // A moved note keeps the lines of its rule, so an undo of any Apply can tell that it still needs them.
+    const written = fields ? [next(note, fields, i)] : moving.map((each) => next(each, { promoted_to: promotedTo(), promoted_rule: rule!.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) }, i));
     return { pick, item, note, checked, written, rule, leaving };
   });
 
@@ -432,14 +439,15 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   const rel = (path: string) => relative(store.home, path);
   const notes: AppliedNote[] = [];
   const add = (was: StoredNote, after: NoteFile) => {
-    const before = { path: rel(was.path), text: readFileSync(was.path, "utf8") };
-    if (before.path !== after.path || before.text !== after.text) notes.push({ id: was.id, before, after });
+    const before = { path: rel(was.path), bytes: readFileSync(was.path).toString("base64") };
+    if (before.path !== after.path || before.bytes !== after.bytes) notes.push({ id: was.id, before, after });
   };
   for (const { written, leaving } of plan) {
-    for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), text: serializeNote(note) });
+    const bytes = (note: Note) => Buffer.from(serializeNote(note)).toString("base64");
+    for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
     for (const note of leaving) {
       const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
-      add(note, { path: rel(store.notePath(note, true)), text: serializeNote({ ...rest, trashed_at: now }) });
+      add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now }) });
     }
   }
 
@@ -512,7 +520,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     }
     for (const { before, after } of notes) {
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
-      writeAtomic(join(store.home, after.path), after.text);
+      writeAtomic(join(store.home, after.path), bytesOf(after));
       store.track(join(store.home, after.path));
       if (before.path !== after.path) {
         rmSync(join(store.home, before.path), { force: true });

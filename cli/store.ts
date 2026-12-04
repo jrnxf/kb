@@ -174,9 +174,11 @@ export function writeAtomic(path: string, content: string | Uint8Array, mode: nu
 
 /**
  * Write a file that does not exist yet, whole, and never over another file. Returns false, and
- * writes nothing, when a file is at the path. A link makes the full file appear in one step.
+ * writes nothing, when a file is at the path. A link makes the full file appear in one step. On a
+ * file system with no links, an empty file takes the path first, in a step that never replaces a
+ * file, and the full file then moves onto it. A crash in between leaves only that empty file.
  */
-export function writeNew(path: string, content: string, mode: number = FILE_MODE): boolean {
+export function writeNew(path: string, content: string | Uint8Array, mode: number = FILE_MODE): boolean {
   mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   try {
@@ -186,8 +188,8 @@ export function writeNew(path: string, content: string, mode: number = FILE_MODE
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-      // A file system with no links: an exclusive create still never writes over a file.
-      writeFileSync(path, content, { mode, flag: "wx" });
+      writeFileSync(path, "", { mode, flag: "wx" });
+      renameSync(temp, path);
     }
     return true;
   } catch (error) {

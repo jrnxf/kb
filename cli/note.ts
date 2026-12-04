@@ -30,6 +30,12 @@ export interface Note {
   triggers?: string[];
   confidence: Confidence;
   promoted_to?: string;
+  /**
+   * The lines of the rule that the note moved to, as an Apply wrote them. An undo of any Apply keeps
+   * a rule block while a note marked as moved to that file needs one of its lines. A note that an
+   * older kb moved has none, and only the receipt of its Apply holds its rule.
+   */
+  promoted_rule?: string[];
   supersedes?: string[];
   /** When the note moved to trash/. A note in the trash for longer than `trashDays` is deleted. */
   trashed_at?: string;
@@ -160,6 +166,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   need(raw.triggers === undefined || isStringArray(raw.triggers), "triggers: must be a list of texts");
   need(raw.supersedes === undefined || isStringArray(raw.supersedes), "supersedes: must be a list of ids");
   need(raw.promoted_to === undefined || isString(raw.promoted_to), "promoted_to: must be a file name");
+  need(raw.promoted_rule === undefined || isStringArray(raw.promoted_rule), "promoted_rule: must be a list of lines");
   need(raw.conflict_of === undefined || isString(raw.conflict_of), "conflict_of: must be an id");
   need(raw.verified_at_commit === undefined || isString(raw.verified_at_commit), "verified_at_commit: must be a commit");
   need(raw.unconfirmed === undefined || typeof raw.unconfirmed === "boolean", "unconfirmed: must be true or false");
@@ -199,6 +206,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   if (raw.triggers !== undefined && (raw.triggers as string[]).length > 0) note.triggers = raw.triggers as string[];
   if (raw.verified_at_commit !== undefined) note.verified_at_commit = raw.verified_at_commit as string;
   if (raw.promoted_to !== undefined) note.promoted_to = raw.promoted_to as string;
+  if (raw.promoted_to !== undefined && raw.promoted_rule !== undefined && (raw.promoted_rule as string[]).length > 0) note.promoted_rule = raw.promoted_rule as string[];
   if (raw.supersedes !== undefined && (raw.supersedes as string[]).length > 0) note.supersedes = raw.supersedes as string[];
   if (trashedAt) note.trashed_at = trashedAt;
   if (raw.conflict_of !== undefined) note.conflict_of = raw.conflict_of as string;
@@ -298,6 +306,7 @@ export function serializeNote(note: Note): string {
   if (note.unconfirmed) lines.push("unconfirmed: true");
   if (note.unconfirmed && note.unconfirmed_by) lines.push(frontLine("unconfirmed_by", note.unconfirmed_by));
   if (note.promoted_to) lines.push(frontLine("promoted_to", note.promoted_to));
+  if (note.promoted_to && note.promoted_rule?.length) lines.push(frontLine("promoted_rule", note.promoted_rule));
   if (note.supersedes?.length) lines.push(frontLine("supersedes", note.supersedes));
   if (note.trashed_at) lines.push(frontLine("trashed_at", note.trashed_at, true));
   if (note.conflict_of) lines.push(frontLine("conflict_of", note.conflict_of));

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type AppliedNote, applyAudit, auditData, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
+import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import { tidyTrash } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
@@ -255,16 +255,19 @@ async function killWhen(args: string[], store: Store, ready: () => boolean): Pro
   await child.exited;
 }
 
+/** The text of a note file in a receipt. */
+const textOf = (state: NoteFile) => bytesOf(state).toString("utf8");
+
 /** Each note of the receipt has one file, at its place and with its text before the Apply. */
 function expectAllBefore(store: Store, notes: AppliedNote[]): void {
   const wrong = notes.filter(({ id, before }) => {
     const files = filesOf(store, id);
-    return files.length !== 1 || files[0] !== before.path || readFileSync(join(store.home, before.path), "utf8") !== before.text;
+    return files.length !== 1 || files[0] !== before.path || readFileSync(join(store.home, before.path), "utf8") !== textOf(before);
   });
   expect(wrong.map((note) => `${note.id}: ${filesOf(store, note.id).join(", ")}`)).toEqual([]);
 }
 
-const atAfter = (store: Store, notes: AppliedNote[]) => notes.filter(({ after }) => existsSync(join(store.home, after.path)) && readFileSync(join(store.home, after.path), "utf8") === after.text).length;
+const atAfter = (store: Store, notes: AppliedNote[]) => notes.filter(({ after }) => existsSync(join(store.home, after.path)) && readFileSync(join(store.home, after.path), "utf8") === textOf(after)).length;
 
 describe("a stopped Apply or undo converges", () => {
   test("an undo killed half way, then a sync, then a second undo: every note is back, none lost or doubled", async () => {
@@ -277,7 +280,7 @@ describe("a stopped Apply or undo converges", () => {
 
       const first = notes[0]!;
       const path = join(store.home, first.before.path);
-      await killWhen([MAIN, "audit", "undo"], store, () => existsSync(path) && readFileSync(path, "utf8") === first.before.text);
+      await killWhen([MAIN, "audit", "undo"], store, () => existsSync(path) && readFileSync(path, "utf8") === textOf(first.before));
       // The kill came half way: some notes are back, others are still as the Apply left them.
       const left = atAfter(store, notes);
       expect(left).toBeGreaterThan(0);
@@ -356,20 +359,20 @@ describe("kb audit undo leaves what it cannot prove", () => {
     const a = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "a")!;
     const path = join(store.home, a.before.path);
     // A killed undo put a back already. Then, while the next undo reads it, a writer puts the Apply's text there again.
-    writeFileSync(path, a.before.text);
+    writeFileSync(path, textOf(a.before));
     let raced = false;
     const read = ((file: fs.PathOrFileDescriptor, options?: unknown) => {
       const text = realFs.readFileSync(file, options as BufferEncoding);
       if (!raced && file === path && calledFrom("audit-undo.ts")) {
         raced = true;
-        realFs.writeFileSync(path, a.after.text);
+        realFs.writeFileSync(path, textOf(a.after));
       }
       return text;
     }) as typeof fs.readFileSync;
 
     withFs({ readFileSync: read }, () => undoAudit(store, "global"));
     expect(raced).toBe(true);
-    expect(readFileSync(path, "utf8")).toBe(a.after.text);
+    expect(readFileSync(path, "utf8")).toBe(textOf(a.after));
   });
 
   test("a trash that stopped half way and an edit synced from another clone: the edited copy stays, the extra copy goes", () => {
@@ -378,10 +381,10 @@ describe("kb audit undo leaves what it cannot prove", () => {
     const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const trash = join(store.home, b.after.path);
-    const edited = b.before.text.replace("body of b", "body of b, edited on another clone");
+    const edited = textOf(b.before).replace("body of b", "body of b, edited on another clone");
     // Both copies differ from the receipt: the undo cannot say which is the note.
     writeFileSync(active, edited);
-    writeFileSync(trash, b.after.text.replace("body of b", "body of b, edited too"));
+    writeFileSync(trash, textOf(b.after).replace("body of b", "body of b, edited too"));
 
     const first = undoAudit(store, "global");
     expect(filesOf(store, "b").sort()).toEqual([b.before.path, b.after.path].sort());
@@ -389,7 +392,7 @@ describe("kb audit undo leaves what it cannot prove", () => {
     expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("2 files have this id") }], left: expect.stringContaining("b") } });
 
     // The trash copy is the one the Apply wrote: it is the extra copy.
-    writeFileSync(trash, b.after.text);
+    writeFileSync(trash, textOf(b.after));
     const second = undoAudit(store, "global");
     expect(second).toMatchObject({ status: "undone", undone: { kept: [{ id: "b", why: expect.stringContaining(b.after.path) }] } });
     expect(filesOf(store, "b")).toEqual([b.before.path]);
@@ -569,7 +572,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     applyAudit(store, "global", { picks });
     const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
-    const theirs = b.before.text.replace("body of b", "body of b, written by another clone");
+    const theirs = textOf(b.before).replace("body of b", "body of b, written by another clone");
     // Another writer creates the file right after the undo looked for it.
     const exists = ((path: fs.PathLike) => {
       const there = realFs.existsSync(path);
@@ -594,7 +597,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
     const active = join(store.home, b.before.path);
     const trash = join(store.home, b.after.path);
-    const edited = b.after.text.replace("body of b", "body of b, edited in the trash");
+    const edited = textOf(b.after).replace("body of b", "body of b, edited in the trash");
     // Another writer edits the trash copy right after the undo wrote the restored file.
     const write = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
       (realFs.writeFileSync as (...args: unknown[]) => void)(path, ...rest);
@@ -657,5 +660,86 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(elsewhere, "utf8")).toBe(applied);
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, error: expect.stringContaining(elsewhere.split("/").slice(-2).join("/")) }, left: expect.any(String) } });
     expect(readAudit(store, "global")!.applied!.instructions?.splices).toHaveLength(2);
+  });
+
+  test("a rule that a repo note moved to the same file stays when the global Apply is undone", () => {
+    const { store, file } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Style"]]);
+    // The repo's CLAUDE.md is the global file, so the repo audit finds the rule there already.
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    symlinkSync(file, join(dir, "CLAUDE.md"));
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }] }, { scope, root: dir, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+
+    const outcome = undoAudit(store, "global");
+    expect(store.find("c")!.promoted_to).toBeUndefined();
+    expect(store.find("r")!.promoted_to).toBe("CLAUDE.md");
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["r"] }] } } });
+  });
+
+  test("the last copy of a line that another promoted note needs stays, also inside a longer rule of the Apply", () => {
+    const { store, file } = setup();
+    writeFileSync(file, "# Rules\n\n- Never use the em dash.\n\n## Style\n\n- Be brief.\n");
+    // The rule of d is the first line of the rule of c, and the file has it already: only the rule of c goes in.
+    promote(store, [["c", "- Never use the em dash.\n- Prefer plain words.", "Style"], ["d", "- Never use the em dash.", "Style"]]);
+    edit(store, "d");
+    // The user takes out the older copy, so the rule of c holds the only one.
+    writeFileSync(file, readFileSync(file, "utf8").replace("# Rules\n\n- Never use the em dash.\n", "# Rules\n"));
+
+    const outcome = undoAudit(store, "global");
+    expect(store.find("d")!.promoted_to).toBeDefined();
+    expect(readFileSync(file, "utf8")).toContain("- Never use the em dash.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["d"] }] } } });
+  });
+
+  test("an edit that differs from the Apply only in bytes that decode to the same text is kept", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "the new body of a \uFFFD" }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }] });
+    // The user's file has the byte 0xFF where the Apply wrote U+FFFD. Both decode to U+FFFD.
+    const path = join(store.home, "notes/global/a.md");
+    const bytes = readFileSync(path);
+    const at = bytes.indexOf(Buffer.from([0xef, 0xbf, 0xbd]));
+    const edited = Buffer.concat([bytes.subarray(0, at), Buffer.from([0xff]), bytes.subarray(at + 3)]);
+    writeFileSync(path, edited);
+
+    const outcome = undoAudit(store, "global");
+    expect(readFileSync(path).equals(edited)).toBe(true);
+    expect(outcome).toMatchObject({ undone: { kept: [{ id: "a" }] } });
+  });
+
+  test("a restore on a file system with no links that stopped half way is finished by the next undo", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const active = join(store.home, b.before.path);
+    const noLink = (() => {
+      throw Object.assign(new Error("links are not supported"), { code: "ENOTSUP" });
+    }) as typeof fs.linkSync;
+    // The undo ends abruptly once the first bytes of the note are at its path.
+    const start = Buffer.from(textOf(b.before)).subarray(0, 20);
+    const write = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (path !== active) return (realFs.writeFileSync as (...args: unknown[]) => void)(path, ...rest);
+      realFs.writeFileSync(active, start);
+      throw new Error("killed");
+    }) as typeof fs.writeFileSync;
+
+    expect(() => withFs({ linkSync: noLink, writeFileSync: write }, () => undoAudit(store, "global"))).toThrow("killed");
+    expect(readFileSync(active).equals(start)).toBe(true);
+    undoAudit(store, "global");
+    expect(filesOf(store, "b")).toEqual([b.before.path]);
+    expect(readFileSync(active, "utf8")).toBe(textOf(b.before));
+    expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+  });
+
+  test("rules next to a rule that waits for a note with two files all wait, and none is named as moved", () => {
+    const { store } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Style"], ["d", "- Prefer plain words.", "Style"], ["e", "- Be brief.", "Style"]]);
+    writeFileSync(join(store.home, "notes/global/e-copy.md"), readFileSync(join(store.home, "notes/global/e.md")));
+
+    expect(undoAudit(store, "global")).toMatchObject({ undone: { instructions: { removed: 0, kept: 0, waiting: 2, held: [{ notes: ["e"] }] } } });
   });
 });

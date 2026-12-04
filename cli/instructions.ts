@@ -315,11 +315,15 @@ function countLines(lines: string[], want: string[]): number {
  * the lines of one of them, as the Apply may have put that rule there after this one. Such a block
  * is passed only where the Apply put it, by its own recorded neighbour, so a rule that the user
  * moved there does not count. A heading that the Apply added stays while a staying rule is under it.
+ * `needs` are the rules of notes marked as moved to the file: a block whose removal would leave a
+ * line of one of them nowhere in the file stays, in `needed`, with the notes that need it.
  */
-export function unsplice(content: string, splices: Splice[], staying: Splice[] = []): { content: string; removed: number; gone: number; kept: Splice[] } {
+export function unsplice(content: string, splices: Splice[], staying: Splice[] = [], needs: Need[] = []): { content: string; removed: number; gone: number; kept: Splice[]; needed: { splice: Splice; notes: string[] }[] } {
   let removed = 0;
   let gone = 0;
   const kept: Splice[] = [];
+  const needed: { splice: Splice; notes: string[] }[] = [];
+  staying = [...staying];
   for (const splice of [...splices].reverse()) {
     const { inserted, above, below, eofAdded, rule } = splice;
     const lines = linesOf(content);
@@ -344,10 +348,24 @@ export function unsplice(content: string, splices: Splice[], staying: Splice[] =
     const head = sole && ends && inserted.slice(0, inserted.length - rule!.length).some((line) => /^#{1,6}\s/.test(line)) ? inserted.length - rule!.length : 0;
     const left = [...lines.slice(0, i + head), ...lines.slice(end)];
     if (eofAdded && end === lines.length) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
-    content = left.join("");
+    const after = left.join("");
+    const lost = needs.filter(({ lines: want }) => want.some((line) => hasRule(content, line) && !hasRule(after, line))).map(({ id }) => id);
+    if (lost.length > 0) {
+      // The block stays where the Apply put it, so a rule next to it can still go.
+      needed.push({ splice, notes: lost });
+      staying.push(splice);
+      continue;
+    }
+    content = after;
     removed++;
   }
-  return { content, removed, gone, kept };
+  return { content, removed, gone, kept, needed };
+}
+
+/** A note marked as moved to a file, and the lines of its rule. */
+export interface Need {
+  id: string;
+  lines: string[];
 }
 
 /**
