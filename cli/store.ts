@@ -1,6 +1,6 @@
 // The store on disk: paths, config, notes, generated files and git.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -170,6 +170,31 @@ export function writeAtomic(path: string, content: string | Uint8Array, mode: nu
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   writeFileSync(temp, content, { mode });
   renameSync(temp, path);
+}
+
+/** What `writeNew` did: wrote the file, found a file at the path, or found a file system with no hard links. */
+export type NewFile = "written" | "taken" | "no-links";
+
+/**
+ * Write a file that does not exist yet, whole, and never over another file. A link makes the full
+ * file appear in one step, or nothing appears. With no hard links, it writes nothing: no other way
+ * puts a whole file at a path in one step without the risk to replace a file that is there.
+ */
+export function writeNew(path: string, content: string | Uint8Array, mode: number = FILE_MODE): NewFile {
+  mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
+  const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(temp, content, { mode });
+    linkSync(temp, path);
+    return "written";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return "taken";
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") return "no-links";
+    throw error;
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 export interface LockOptions {
@@ -651,9 +676,24 @@ export class Store {
   /** How long a commit waits for the git lock. A test sets it low. */
   gitLockWaitMs = 10_000;
 
-  /** Run `fn` while no other kb process changes the store's git index. */
+  /** True while this process holds the git lock, so a commit inside `withGitLock` takes no second lock. */
+  private lockHeld = false;
+
+  /** Run `fn` while no other kb process changes the store's git index. A call inside `fn` runs at once. */
   withGitLock<T>(fn: () => T): T | undefined {
-    return withLock(this.statePath("git-lock"), fn, { waitMs: this.gitLockWaitMs, staleMs: 600_000 });
+    if (this.lockHeld) return fn();
+    return withLock(
+      this.statePath("git-lock"),
+      () => {
+        this.lockHeld = true;
+        try {
+          return fn();
+        } finally {
+          this.lockHeld = false;
+        }
+      },
+      { waitMs: this.gitLockWaitMs, staleMs: 600_000 },
+    );
   }
 
   syncErrorPath(): string {

@@ -2,7 +2,8 @@
 // user states belongs there, not in kb. An audit moves rules into the file of its scope: the global
 // audit into the global file, a repo audit into the repo's own file.
 
-import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -57,7 +58,8 @@ export function repoInstructions(root: string): InstructionsFile {
     if (!existsSync(full)) throw new KbError(`${name} in ${shortPath(root)} is a link to a file that does not exist. Fix the link or remove it.`);
     return { name, path: realpathSync(full), link };
   }
-  return { name: REPO_FILES[0]!, path: join(root, REPO_FILES[0]!), link: false, create: true };
+  // The path at the end of every link, as for a file that exists: an undo checks that the path still leads there.
+  return { name: REPO_FILES[0]!, path: join(realpathSync(root), REPO_FILES[0]!), link: false, create: true };
 }
 
 /**
@@ -86,15 +88,34 @@ export function readInstructions(file: InstructionsFile): string {
 /** Stop before the first note changes when the write would fail. */
 export function checkWritable(file: InstructionsFile): void {
   try {
-    accessSync(file.create ? dirname(file.path) : file.path, constants.W_OK);
+    accessSync(dirname(file.path), constants.W_OK);
+    if (!file.create) accessSync(file.path, constants.W_OK);
   } catch {
     throw new KbError(`cannot write ${file.name} (${shortPath(file.path)})`);
   }
 }
 
-/** Write in place, so the file keeps its mode and every link to it. */
+/** Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes. */
 export function writeInstructions(file: InstructionsFile, content: string): void {
-  writeFileSync(file.path, content);
+  replaceFile(file.path, content);
+}
+
+/**
+ * Write a file whole or not at all: the bytes go to a file next to it, which then takes its place.
+ * A crash leaves the old file. The new file keeps the old one's mode. `path` must be the file
+ * itself, not a link to it, or the link would become a plain file.
+ */
+export function replaceFile(path: string, content: string): void {
+  const mode = existsSync(path) ? statSync(path).mode & 0o7777 : undefined;
+  const temp = join(dirname(path), `.${basename(path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    writeFileSync(temp, content, mode === undefined ? {} : { mode });
+    if (mode !== undefined) chmodSync(temp, mode);
+    renameSync(temp, path);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 export interface Insertion {
@@ -227,4 +248,139 @@ export function insertRule(content: string, rule: string, section?: string, cont
   const eol = ends[at - 1] ?? ends[0] ?? "\n";
   const out = [...lines.slice(0, at).map((line, i) => line + ends[i]), ...block.map((line) => line + eol), ...lines.slice(at).map((line, i) => line + ends[at + i])];
   return { content: out.join(""), above: lines.slice(Math.max(0, at - context), at), added: block };
+}
+
+/**
+ * One rule that an Apply added to a file, as whole lines with their line ends, and the line right
+ * above and right below it. The store keeps nothing else of the file, so an undo takes out only a
+ * block that still has the lines of the rule and the same neighbours.
+ */
+export interface Splice {
+  inserted: string[];
+  /** The line above the rule. Missing when the rule is at the top of the file. */
+  above?: string;
+  /** The line below the rule. Missing when the rule is at the end of the file. */
+  below?: string;
+  /** The last line of the file had no line end, and the Apply gave it one. The undo takes it off again. */
+  eofAdded?: true;
+  /** The lines of the rule itself, without the heading that the Apply may have added. The rule must be in the file once, or the undo leaves it. */
+  rule?: string[];
+  /** The notes that the rule holds: they are marked as moved to the file. The rule stays while one of them does. */
+  notes?: string[];
+}
+
+/** The lines of a text, each with its line end, so the lines joined again are the text. */
+const linesOf = (text: string): string[] => text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
+/** The splice that turns `before` into `after`: the lines in the middle, once the lines both share at each end are cut off. */
+export function spliceOf(before: string, after: string): Splice {
+  const a = linesOf(before);
+  const b = linesOf(after);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  let inserted = b.slice(start, b.length - end);
+  const changed = a[start];
+  let eofAdded = false;
+  // A file with no line end at its last line: the Apply gave that line one, and the rule starts below it.
+  if (changed !== undefined && !changed.endsWith("\n") && start === a.length - 1 && inserted[0]?.startsWith(changed) && /^\r?\n$/.test(inserted[0].slice(changed.length))) {
+    eofAdded = true;
+    start++;
+    inserted = inserted.slice(1);
+  }
+  const above = start > 0 ? b[start - 1] : undefined;
+  const below = b[start + inserted.length];
+  return { inserted, ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...(eofAdded ? { eofAdded: true as const } : {}) };
+}
+
+/** How many times `want` is in `lines`, one line after the other, with the spaces at each end ignored. Code blocks count too. */
+function countLines(lines: string[], want: string[]): number {
+  let n = 0;
+  for (let i = 0; i + want.length <= lines.length; i++) if (want.every((line, j) => lines[i + j]!.trim() === line.trim())) n++;
+  return n;
+}
+
+/**
+ * Take the splices back, the last one first. A splice goes only where all of its inserted lines are
+ * still in the file, whole and unchanged, one after the other, only when that is the one place in
+ * the file that has them, and only when the line above and the line below are the ones that the
+ * Apply saw, exactly: a neighbour that an earlier splice of the same Apply put there counts as any
+ * other line, so an edit of it keeps the rule next to it. A receipt with the rule's own lines also
+ * needs those lines in the file once, so a copy of the rule outside the generated heading is a
+ * duplicate. `gone` counts the rules whose lines the file has nowhere: an earlier undo or the user
+ * took them out, or the user edited them. `kept` holds the splices of the rules that the file still has, in a
+ * place that does not match: lines that the file has twice, or a rule that the user moved.
+ * `staying` are splices of the same Apply whose rules stay in the file: a neighbour may be past
+ * the lines of one of them, as the Apply may have put that rule there after this one. Such a block
+ * is passed only where the Apply put it, by its own recorded neighbour, so a rule that the user
+ * moved there does not count. A heading that the Apply added stays while a staying rule is under it.
+ * `needs` are the rules of notes marked as moved to the file: a block whose removal would leave a
+ * line of one of them nowhere in the file stays, in `needed`, with the notes that need it.
+ */
+export function unsplice(content: string, splices: Splice[], staying: Splice[] = [], needs: Need[] = []): { content: string; removed: number; gone: number; kept: Splice[]; needed: { splice: Splice; notes: string[] }[] } {
+  let removed = 0;
+  let gone = 0;
+  const kept: Splice[] = [];
+  const needed: { splice: Splice; notes: string[] }[] = [];
+  staying = [...staying];
+  for (const splice of [...splices].reverse()) {
+    const { inserted, above, below, eofAdded, rule } = splice;
+    const lines = linesOf(content);
+    const own = rule && rule.length > 0 ? rule : inserted;
+    if (own.length === 0 || countLines(lines, own) === 0) {
+      gone++;
+      continue;
+    }
+    const at: number[] = [];
+    for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
+    const i = at[0]!;
+    const end = i + inserted.length;
+    const under = at.length === 1 ? nextTo(lines, end, 1, below, staying) : false;
+    if (at.length !== 1 || nextTo(lines, i - 1, -1, above, staying) === false || under === false || countLines(lines, own) !== 1) {
+      kept.push(splice);
+      continue;
+    }
+    // A staying rule-only block right under this one sits in the section that this splice added: only the rule's own lines go.
+    const next = under[0];
+    const sole = next !== undefined && next.rule !== undefined && next.rule.length > 0 && next.inserted.length === next.rule.length;
+    const ends = rule && rule.length > 0 && rule.length < inserted.length && rule.every((line, j) => inserted[inserted.length - rule.length + j]!.trim() === line.trim());
+    const head = sole && ends && inserted.slice(0, inserted.length - rule!.length).some((line) => /^#{1,6}\s/.test(line)) ? inserted.length - rule!.length : 0;
+    const left = [...lines.slice(0, i + head), ...lines.slice(end)];
+    if (eofAdded && end === lines.length) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
+    const after = left.join("");
+    const lost = needs.filter(({ lines: want }) => want.some((line) => hasRule(content, line) && !hasRule(after, line))).map(({ id }) => id);
+    if (lost.length > 0) {
+      // The block stays where the Apply put it, so a rule next to it can still go.
+      needed.push({ splice, notes: lost });
+      staying.push(splice);
+      continue;
+    }
+    content = after;
+    removed++;
+  }
+  return { content, removed, gone, kept, needed };
+}
+
+/** A note marked as moved to a file, and the lines of its rule. */
+export interface Need {
+  id: string;
+  lines: string[];
+}
+
+/**
+ * The line at `at` is `want`, or it is once the staying splices that start there, going in `step`,
+ * are passed. Returns the splices passed, in order, or false. A staying block is passed only when the line
+ * on its near side is the neighbour that the block recorded, so it is where the Apply put it.
+ */
+function nextTo(lines: string[], at: number, step: 1 | -1, want: string | undefined, staying: Splice[]): Splice[] | false {
+  for (const passed: Splice[] = []; ; ) {
+    if (lines[at] === want) return passed;
+    const near = lines[at - step];
+    const block = staying.find(({ inserted, above, below }) =>
+      inserted.length > 0 && (step === 1 ? above : below) === near && inserted.every((line, j) => lines[step === 1 ? at + j : at - inserted.length + 1 + j] === line));
+    if (!block) return false;
+    passed.push(block);
+    at += step * block.inserted.length;
+  }
 }

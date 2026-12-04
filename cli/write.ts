@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
+import { dropExpiredReceipts } from "./audit.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -404,5 +405,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   } catch {
     // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
   }
+  // An audit receipt holds the text of the notes that its Apply changed, so it ages out with the trash too.
+  dropExpiredReceipts(store);
   return cleared;
 }
