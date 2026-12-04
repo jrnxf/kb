@@ -210,7 +210,7 @@ describe("SessionStart hook", () => {
     // A start outside any repo has the scope "global". A store with no note still logs the start.
     const empty = tempStore();
     runHook({ home: empty.home, stdin: JSON.stringify({ session_id: "s9", cwd: plain(), source: "clear" }) });
-    expect(logged(empty)).toEqual([{ ev: "start", session: "s9", scope: "global", source: "clear", since: null, holdback: false, briefs: [], bodies: [], index: [], triggerOnly: [], hidden: [], chars: { fixed: SAVING.length, briefs: 0, index: 0, bodies: 0, total: SAVING.length } }]);
+    expect(logged(empty)).toEqual([{ ev: "start", session: "s9", scope: "global", source: "clear", holdback: false, briefs: [], bodies: [], index: [], triggerOnly: [], hidden: [], chars: { fixed: SAVING.length, briefs: 0, index: 0, bodies: 0, total: SAVING.length } }]);
   });
 
   test("the item for hidden notes says whose notes they are, and which audit makes room", () => {
@@ -800,7 +800,7 @@ describe("session notices", () => {
     // Nobody measured the session yet. The log says that it ended, and not yet that it is worth a recovery.
     expect(logged(store)).toEqual([{ ev: "ended", session: "lost", scope: "github.com/acme/billing", reason: "clear", checkpoint: false }]);
 
-    expect(runHook({ home: store.home, stdin: startInput(other, "clear") }).stdout).not.toContain(NOTICE);
+    expect(runHook({ home: store.home, stdin: startInput(other, "clear") }).stdout).not.toContain(LINE);
     expect(unsaved(store, other)).toEqual([]);
     const first = runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout;
     expect(first).toContain("\n- g [gotcha]");
@@ -814,7 +814,7 @@ describe("session notices", () => {
       expect(later).not.toContain("Tell the user");
     }
     // A resume or a compaction is the same session, which already had the notice.
-    for (const source of ["resume", "compact", "fork"]) expect(runHook({ home: store.home, stdin: startInput(repo, source) }).stdout).not.toContain("/kb:recover");
+    for (const source of ["resume", "compact", "fork"]) expect(runHook({ home: store.home, stdin: startInput(repo, source) }).stdout).not.toContain(LINE);
     expect(unsaved(store, repo)).toEqual(["lost"]);
     expect(kb(store, ["unsaved", "--json"], { cwd: repo }).json[0]).toMatchObject({ session: "lost", transcript: join(transcripts, "lost.jsonl"), cwd: repo, reason: "clear", scope: "github.com/acme/billing", root: repo, dir: repo, exists: true, recoverable: true });
     // Five more starts read the mark. The session is worth a recovery once.
@@ -1082,7 +1082,7 @@ describe("session notices", () => {
     mkdirSync(join(repo, "src"));
     end(store.home, endInput(join(repo, "src"), "lost"));
 
-    expect(runHook({ home: store.home, stdin: startInput(other, "clear") }).stdout).not.toContain(NOTICE);
+    expect(runHook({ home: store.home, stdin: startInput(other, "clear") }).stdout).not.toContain(LINE);
     expect(runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout).toContain(NOTICE);
     expect(unsaved(store, repo)).toEqual(["lost"]);
   });

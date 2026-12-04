@@ -121,6 +121,9 @@ export function markSaved(store: Store, session: string): void {
   rmSync(markPath(store, session), { force: true });
   rmSync(livePath(store, session), { force: true });
   rmSync(recoverPath(store, session), { force: true });
+  // The save holds what the compaction left in the summary. The session may go on and end with
+  // more unsaved, and that is a new unsaved session: the old compaction must not come back with it.
+  rmSync(compactedPath(store, session), { force: true });
 }
 
 export function isSaved(store: Store, session: string): boolean {
@@ -277,8 +280,13 @@ export function recordCompacted(store: Store, session: string, cwd: string, now 
   }
 }
 
-/** The sessions that were compacted and have not saved since, the oldest first. A save after the compaction ends the wait. A session that ended is an unsaved session instead. */
-export function compactedSessions(store: Store): CompactedSession[] {
+/**
+ * The sessions that were compacted and have not saved since, the oldest first. A save after the
+ * compaction ends the wait, and so do 7 days. A session that ended is an unsaved session instead:
+ * `unsaved` names those, from the same read of the marks that the caller counts them from, so one
+ * session is never both. Without it, the marks are read here.
+ */
+export function compactedSessions(store: Store, unsaved: ReadonlySet<string> = new Set(allUnsaved(store).map((entry) => entry.session))): CompactedSession[] {
   let names: string[];
   try {
     names = readdirSync(store.statePath(""));
@@ -289,18 +297,28 @@ export function compactedSessions(store: Store): CompactedSession[] {
   for (const name of names) {
     if (!name.startsWith("compacted-")) continue;
     try {
-      const entry = JSON.parse(readFileSync(store.statePath(name), "utf8")) as CompactedSession;
+      const path = store.statePath(name);
+      if (old(path)) continue;
+      const entry = JSON.parse(readFileSync(path, "utf8")) as CompactedSession;
       if (typeof entry.session !== "string" || typeof entry.at !== "string" || typeof entry.cwd !== "string") continue;
       const saved = savedAt(store, entry.session);
       // An unreadable time of a save counts as a save: nothing says the compaction came after it.
       if (saved !== null && !(Date.parse(saved) < Date.parse(entry.at))) continue;
-      if (existsSync(markPath(store, entry.session))) continue;
+      if (unsaved.has(entry.session)) continue;
       found.push(entry);
     } catch {
       // a broken mark is not worth a failure
     }
   }
   return found.sort((a, b) => a.at.localeCompare(b.at));
+}
+
+/**
+ * The key of a checkout for a claim or a window: the real path of its root, or of the directory
+ * outside any repo. A link to a directory is the same checkout as the directory.
+ */
+export function checkoutKey(root: string | null, cwd: string): string {
+  return real(root ?? cwd);
 }
 
 /** The file that claims one day (local time) for a directory or a fixed name, on this machine. */

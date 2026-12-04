@@ -6,12 +6,14 @@
 //
 // An item is a fact for the user. No item is a sentence that the agent is asked to say.
 
-import { type ContextResult, movedFor } from "../cli/context.ts";
-import { readLog } from "../cli/log.ts";
-import type { RepoInfo } from "../cli/scope.ts";
-import { compactedSessions, endedHere } from "../cli/session.ts";
+import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
+import { readSpan } from "../cli/log.ts";
+import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
+import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
+import { cachedStaleCount, findStale } from "../cli/stale.ts";
 import type { Store } from "../cli/store.ts";
-import { MEMORY_ON_FIX, autoMemoryOn } from "./auto-memory.ts";
+import type { Window } from "../cli/window.ts";
+import { autoMemoryState, memoryFix } from "./auto-memory.ts";
 import { ELSEWHERE_FLOOR, lostSessions } from "./unsaved-notice.ts";
 
 /** `wait`: the user must act. `did`: kb acted, and the user may take it back. */
@@ -36,17 +38,22 @@ export interface Look {
   session?: string;
   env?: Record<string, string | undefined>;
   /** The directory whose Claude Code settings count. */
-  projectDir?: string;
+  projectDir: string;
   /** The context of this scope as a new policy gives it. Lazy: only a kind that needs it pays for it. */
   context: () => ContextResult;
   /** Notes that may be stale in this scope, or null when not known. */
   staleNotes: () => number | null;
+  /**
+   * The marks of the sessions that ended with no checkpoint, read once. Every kind that sorts
+   * sessions uses this one read, so a session that ends while the items are found is in one kind.
+   */
+  unsaved: () => UnsavedSession[];
   /** Measure the sessions of other directories too. A session start leaves them out when its line cannot come. */
   elsewhere?: boolean;
   /** The time, in ms, that the measure of unsaved sessions may take. */
   budget?: number;
-  /** The time of the session start that `did` items count from, as the log writes times. Null: no such start. */
-  since: string | null;
+  /** The stretch of the event log that `did` items count, or null for none. See cli/window.ts. */
+  window: Window | null;
 }
 
 export interface Kind {
@@ -60,12 +67,44 @@ export const STALE_ABOVE = 5;
 
 const count = (n: number, noun: string, nouns = `${noun}s`) => `${n} ${n === 1 ? noun : nouns}`;
 
+/**
+ * The look that the session start and `kb status` both use, so that the two see one set of facts:
+ * the same project folder for the settings, the same stale rule and the same marks. The project
+ * folder is the one Claude Code names, else the root of the repo, else the directory.
+ * `computeStale`: when no fresh count is cached, compute it. A session start cannot: it runs git
+ * once per commit, so it takes the cached count of today and this commit, or none.
+ */
+export function lookFor(store: Store, cwd: string, o: { session?: string; env?: Record<string, string | undefined>; window: Window | null; computeStale: boolean; context?: ContextResult; repo?: RepoInfo; elsewhere?: boolean; budget?: number }): Look {
+  const env = o.env ?? process.env;
+  const repo = o.repo ?? resolveRepo(cwd, store, { record: false });
+  let marks: UnsavedSession[] | undefined;
+  return {
+    store,
+    cwd,
+    repo,
+    session: o.session,
+    env,
+    projectDir: env.CLAUDE_PROJECT_DIR || repo.root || cwd,
+    context: () => o.context ?? contextFor(store, repo.scope, repo.root),
+    staleNotes: () => {
+      if (!store.exists()) return null;
+      const cached = cachedStaleCount(store, repo.scope, repo.head);
+      if (cached?.fresh) return cached.notes;
+      return o.computeStale ? findStale(store, cwd).notes : null;
+    },
+    unsaved: () => (marks ??= allUnsaved(store)),
+    elsewhere: o.elsewhere,
+    budget: o.budget,
+    window: o.window,
+  };
+}
+
 const compacted: Kind = {
   id: "compacted",
   part: "wait",
-  find({ store, cwd, repo }) {
+  find({ store, cwd, repo, unsaved }) {
     const here = endedHere(cwd, repo.root);
-    const n = compactedSessions(store).filter(here).length;
+    const n = compactedSessions(store, new Set(unsaved().map((entry) => entry.session))).filter(here).length;
     return n === 0 ? [] : [{ kind: "compacted", part: "wait", what: `${count(n, "session")} here ${n === 1 ? "was" : "were"} compacted with no /kb:save after. What came before lives only in the summary.`, command: "/kb:save, in that session" }];
   },
 };
@@ -73,8 +112,8 @@ const compacted: Kind = {
 const unsaved: Kind = {
   id: "unsaved",
   part: "wait",
-  find({ store, cwd, repo, session, elsewhere, budget }) {
-    const lost = lostSessions(store, cwd, repo.root, { session, elsewhere, budget });
+  find({ store, cwd, repo, session, elsewhere, budget, unsaved }) {
+    const lost = lostSessions(store, cwd, repo.root, { session, elsewhere, budget, entries: unsaved() });
     const items: Item[] = [];
     if (lost.here > 0) items.push({ kind: "unsaved", part: "wait", what: `${count(lost.here, "earlier session")} here ended with no /kb:save.`, command: "/kb:recover (/kb:recover forget drops the record)" });
     if (lost.elsewhere >= ELSEWHERE_FLOOR) items.push({ kind: "unsaved", part: "wait", what: `${lost.elsewhere} sessions in other directories ended with no /kb:save.`, command: "/kb:recover all" });
@@ -107,8 +146,9 @@ const budget: Kind = {
 const autoMemory: Kind = {
   id: "auto-memory",
   part: "wait",
-  find({ cwd, env = process.env, projectDir }) {
-    return autoMemoryOn(env, projectDir || cwd) ? [{ kind: "auto-memory", part: "wait", what: "Claude Code's auto memory is on, so two stores can hold the same facts.", command: MEMORY_ON_FIX }] : [];
+  find({ env = process.env, projectDir }) {
+    const state = autoMemoryState(env, projectDir);
+    return state.on ? [{ kind: "auto-memory", part: "wait", what: "Claude Code's auto memory is on, so two stores can hold the same facts.", command: memoryFix(state) }] : [];
   },
 };
 
@@ -119,24 +159,36 @@ const scopeMove: Kind = {
     const hint = movedFor(store, repo.scope, repo.root);
     if (!hint || !repo.scope) return [];
     const also = hint.also.length > 0 ? ` (also ${hint.also.slice(0, 2).join(", ")}${hint.also.length > 2 ? ", ..." : ""})` : "";
-    return [{ kind: "scope-move", part: "wait", what: `No note has the scope ${repo.scope}, but ${hint.from} has ${count(hint.notes, "note")} and the same repo name${also}.`, command: `kb scope move ${hint.from} ${repo.scope} --dry-run` }];
+    // The move is the user's call: the scope may be another repo of the same name. The preview
+    // writes nothing. The item ends when the move runs, when the repo gets a note, or on a dismissal.
+    return [
+      {
+        kind: "scope-move",
+        part: "wait",
+        what: `No note has the scope ${repo.scope}, but ${hint.from} has ${count(hint.notes, "note")} and the same repo name${also}.`,
+        command: `kb scope move ${hint.from} ${repo.scope} --dry-run (a preview that writes nothing). For another repo of the same name: kb scope dismiss ${hint.from} ${repo.scope}`,
+      },
+    ];
   },
 };
 
-const recovered: Kind = {
-  id: "recovered",
+/**
+ * What kb did by itself in the window of a start, as the `did` lines of the log say it. No kb
+ * action writes one yet. An action that does must give a whole command that takes it back and
+ * loses no older version of a note: a line with a cut command ("...") is not shown.
+ */
+const did: Kind = {
+  id: "did",
   part: "did",
-  find({ store, since }) {
-    if (!since) return [];
-    const done = readLog(store, { since: new Date(since), ev: "recover" }).flatMap((event) => (event.ev === "recover" ? [event.notes] : []));
-    const ids = [...new Set(done.flat())];
-    if (ids.length === 0) return [];
-    return [{ kind: "recovered", part: "did", what: `Recovered ${count(ids.length, "note")} from ${count(done.length, "earlier session")}.`, command: `kb trash ${ids.slice(0, 3).join(" ")}${ids.length > 3 ? " ..." : ""}` }];
+  find({ store, window }) {
+    // With no earlier start there is nothing to count from: the window reaches back to the first line of the log.
+    if (!window?.from) return [];
+    return readSpan(store, window.from, window.to, "did").flatMap((event) => (event.ev === "did" && event.what && event.command && !event.command.includes("...") ? [{ kind: event.kind || "did", part: "did" as const, what: event.what, command: event.command }] : []));
   },
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, stale, budget, autoMemory, scopeMove, recovered];
+export const KINDS: Kind[] = [compacted, unsaved, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
@@ -153,38 +205,6 @@ export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
     }
   }
   return items;
-}
-
-/**
- * The time of the last session start that was new, a /clear or a first start, or null. A start of
- * a subagent or a headless run does not count. Older than 40 days is not looked for.
- */
-export function lastStart(store: Store, now = new Date()): string | null {
-  try {
-    const starts = readLog(store, { since: new Date(now.getTime() - 40 * 86_400_000), ev: "start" }).filter(
-      (event) => event.ev === "start" && (event.source === "startup" || event.source === "clear") && !event.agent && !event.headless,
-    );
-    return starts.at(-1)?.t ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The time that `kb status` counts from. In a session, the one that its last new start counted
- * from, as the start wrote it, so the list and the digest line of that start agree. Else, and for
- * a start of an older kb, the last new start.
- */
-export function statusSince(store: Store, session?: string): string | null {
-  if (session !== undefined) {
-    try {
-      const own = readLog(store, { session, ev: "start" }).findLast((event) => event.ev === "start" && event.since !== undefined);
-      if (own?.ev === "start" && own.since !== undefined) return own.since;
-    } catch {
-      // the last new start still counts
-    }
-  }
-  return lastStart(store);
 }
 
 /**

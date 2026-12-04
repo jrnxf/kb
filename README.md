@@ -39,7 +39,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   its id changes and its notes stay under the old id. When a repo has no notes and another scope
   has the same repo name, `kb status` lists the move. `kb scope move <old> <new>` then gives
   every note of the old scope, also in the trash, the new id in one commit. It refuses to
-  overwrite a note, and `--dry-run` shows what would move.
+  overwrite a note, and `--dry-run` is a preview that writes nothing. The item ends when the move
+  runs, when the repo gets its first note, or when you run `kb scope dismiss <old> <new>` for a
+  repo that only shares the name.
 - **At session start** a hook injects `kb context` for `global` and the current repo. The task is
   not known yet, so no gotcha, convention, decision or how-to gets its body there. Such a note
   loads at its trigger, at a path, or with `kb show`. A session start gives four parts:
@@ -169,9 +171,14 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   work that only you can do is recorded as an item. A new session (a first start or a /clear)
   gets at most one line about kb, for example `kb: 2 things wait for you (kb status)`. The agent
   may pass that one line on, and nothing more. The part that waits for you comes at most once
-  per day and checkout. A headless run and a subagent get no line and use up no day. `kb status`
-  lists everything: what kb did by itself since the last session start (from the event log), and
-  what waits for you, each with the one command that does it or takes it back. Items that wait:
+  per day and checkout (a link to a directory is that directory). The part that kb did by itself
+  comes at every new session, once: each start takes the log from the end of the last start of
+  the same checkout, so two starts never count one action, and a start in another checkout
+  leaves the window alone. A headless run, a subagent, a resume, a compaction and a fork get no
+  line, use up no day and leave the window alone. `kb status` lists everything: what kb did in
+  the window of the session (with `--session`) or in the newest window of the checkout, and
+  what waits for you, each with the one command that does it or takes it back. The hook and
+  `kb status` find the waiting items with one function, so they always agree. Items that wait:
   sessions that ended with no `/kb:save` (`/kb:recover`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
@@ -456,7 +463,8 @@ kb trash|restore|delete|empty-trash --scope <repo id>   a whole project
 kb stale [--repo .]          kb verify <id>...
 kb budget [--repo .]         what a session start gives of each note, and what reaches no session
 kb scope [--repo .]          kb serve     (local page: read, edit and trash notes)
-kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id
+kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id (--dry-run is a preview)
+kb scope dismiss <old> <new>   stop kb status from listing that move
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
 kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time>]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)

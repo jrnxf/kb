@@ -89,16 +89,17 @@ export interface Lost {
  * those of other directories. The sessions here are measured first, and the others get the time
  * that is left. `session` is the session that runs: it is live, so it is never one to recover.
  * A caller that does not need the other directories leaves `elsewhere` off, so no transcript of
- * another directory is read.
+ * another directory is read. `entries` are the marks the caller read already.
  *
  * Never throws, and never takes much longer than `budget`. A store that cannot be read gives 0.
  */
-export function lostSessions(store: Store, cwd: string, root: string | null, { session, elsewhere = false, budget = BUDGET_MS, now = () => performance.now() }: { session?: string; elsewhere?: boolean; budget?: number; now?: () => number } = {}): Lost {
+export function lostSessions(store: Store, cwd: string, root: string | null, { session, elsewhere = false, budget = BUDGET_MS, now = () => performance.now(), entries }: { session?: string; elsewhere?: boolean; budget?: number; now?: () => number; entries?: UnsavedSession[] } = {}): Lost {
   const lost: Lost = { here: 0, elsewhere: 0 };
   try {
     const start = now();
     const inTime = () => now() - start < budget;
-    const all = allUnsaved(store).filter((entry) => entry.session !== session);
+    // `entries`: marks that the caller read once for every kind, so each session is sorted once.
+    const all = (entries ?? allUnsaved(store)).filter((entry) => entry.session !== session);
     const here = endedHere(cwd, root);
     lost.here = settle(store, all.filter(here), inTime).worth;
     if (elsewhere) lost.elsewhere = settle(store, all.filter((entry) => !here(entry)), inTime).worth;

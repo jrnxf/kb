@@ -51,8 +51,6 @@ export interface StartEvent {
   holdback?: boolean;
   /** A start that no person watched: a headless run. A line of an older kb has no flag. */
   headless?: true;
-  /** The time that the digest of a new start counted kb's own work from, or null for none. Only a new start with a person there has it. */
-  since?: string | null;
   /** Characters of the whole hook output. `fixed` is all that is not a brief, an index line or a body. */
   chars: { fixed: number; briefs?: number; index: number; bodies: number; total: number };
 }
@@ -116,6 +114,13 @@ export type LogEvent = Who &
      * when the log has an `unsaved` line for the session. `by` is the session that asked.
      */
     | { ev: "forgotten"; why: ForgetWhy; worth?: true; by?: string }
+    /**
+     * kb did something by itself that the user may take back. `what` is one plain sentence, and
+     * `command` the one command that takes it back. `kb status` and the digest line of a session
+     * start list it, once, in the window after the start that comes next. A command must be whole:
+     * no "..." and no list cut short, and it must never lose an older version of a note.
+     */
+    | { ev: "did"; kind: string; what: string; command: string }
   );
 
 /** An event as the log holds it. A reader must expect kinds and fields that a later kb wrote. */
@@ -237,6 +242,56 @@ function scanLog(store: Store, from: string, has?: string): Logged[] {
   }
   // Each file is in the order of the appends. The sort is stable, so it only mends a clock that went back.
   return events.sort((a, b) => a.t.localeCompare(b.t));
+}
+
+/**
+ * A place in the log: a monthly file and a byte in it. Places are ordered, so two events are never
+ * the same place, whatever their times say. A place is the end of a whole line, never the middle.
+ */
+export interface LogMark {
+  file: string;
+  at: number;
+}
+
+/**
+ * The place after the last whole line of the newest log. With no log it is the place before every
+ * line (an empty file name), so what is logged later still comes after it.
+ */
+export function logEnd(store: Store): LogMark {
+  const file = logFiles(store).at(-1);
+  if (!file) return { file: "", at: 0 };
+  try {
+    const bytes = readFileSync(join(logDir(store), file));
+    // An append that is in flight has no newline yet. It belongs to the next window.
+    return { file, at: bytes.lastIndexOf(10) + 1 };
+  } catch {
+    return { file, at: 0 };
+  }
+}
+
+/**
+ * The events between two places, in the order of the log, of one kind if asked. `from` null starts
+ * at the first line. A file that was removed counts as empty. A line that does not parse is skipped.
+ */
+export function readSpan(store: Store, from: LogMark | null, to: LogMark, ev?: Logged["ev"]): Logged[] {
+  const events: Logged[] = [];
+  for (const name of logFiles(store)) {
+    if ((from && name < from.file) || name > to.file || to.file === "") continue;
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(logDir(store), name));
+    } catch {
+      continue;
+    }
+    const start = from && name === from.file ? from.at : 0;
+    const end = name === to.file ? to.at : bytes.length;
+    for (const line of bytes.subarray(start, end).toString("utf8").split("\n")) {
+      if (ev !== undefined && !line.includes(`"ev":"${ev}"`)) continue;
+      const event = parseLine(line);
+      if (event && (ev === undefined || event.ev === ev)) events.push(event);
+    }
+  }
+  return events;
 }
 
 /** The events in time order, of one session, of one kind, or from a start time on. A line that does not parse is skipped. */

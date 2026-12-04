@@ -101,6 +101,20 @@ describe("kb status in a repo with no notes", () => {
     expect(kb(store, ["context"], { cwd: dir }).stdout).toContain("warm-cache");
   });
 
+  test("a dismissed pair is not listed again, the dry run says it is a preview, and the notes stay", () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    expect(kb(store, ["scope", "move", OLD, NEW, "--dry-run"]).stdout).toStartWith("preview: would move");
+    expect(kb(store, ["status"], { cwd: dir }).stdout).toContain("(a preview that writes nothing). For another repo of the same name: kb scope dismiss");
+    expect(kb(store, ["scope", "dismiss", OLD]).stderr).toContain("usage: kb scope dismiss");
+    expect(kb(store, ["scope", "dismiss", OLD, NEW]).code).toBe(0);
+    expect(kb(store, ["status"], { cwd: dir }).stdout).not.toContain("No note has the scope");
+    expect(store.find("warm-cache")!.scope).toBe(OLD);
+    // The pair is the key: the same old scope for another new one is still listed.
+    const other = tempRepo({ remote: "https://example.com/fork/app.git" });
+    expect(kb(store, ["status"], { cwd: other }).stdout).toContain("No note has the scope example.com/fork/app");
+  });
+
   test("says nothing when the repo has notes, or no scope has its name", () => {
     const store = setup();
     const notes = store.notes();

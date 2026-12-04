@@ -337,12 +337,36 @@ export function movedHint(notes: StoredNote[], scope: string, skip: ReadonlySet<
   return { from, notes: count, also: others.slice(1).map(([id]) => id) };
 }
 
-/** `movedHint` for a repo, with the scopes that other checkouts of this machine use left out. */
+/** The moves that the user left alone: `from>to` pairs, on this machine. Two repos can have one name, so the pair is the key. */
+const dismissedPath = (store: Store) => store.statePath("moves-dismissed.json");
+const pair = (from: string, to: string) => `${from}>${to}`;
+
+function dismissed(store: Store): string[] {
+  try {
+    const list = JSON.parse(readFileSync(dismissedPath(store), "utf8"));
+    return Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Stop `kb status` from listing the move of one scope to another. Nothing else changes. */
+export function dismissMove(store: Store, from: string, to: string): void {
+  store.ensure();
+  writeAtomic(dismissedPath(store), JSON.stringify([...new Set([...dismissed(store), pair(from, to)])]));
+}
+
+/** `movedHint` for a repo, with the scopes that other checkouts of this machine use, and the moves the user dismissed, left out. */
 export function movedFor(store: Store, scope: string | null, root: string | null): ReturnType<typeof movedHint> {
-  return scope ? movedHint(store.notes(), scope, new Set(scopesElsewhere(store, scope, root))) : null;
+  if (!scope) return null;
+  const left = dismissed(store).filter((entry) => entry.endsWith(`>${scope}`)).map((entry) => entry.slice(0, -scope.length - 1));
+  return movedHint(store.notes(), scope, new Set([...scopesElsewhere(store, scope, root), ...left]));
 }
 
 const MERGED_LINES = 3;
+/** A sync error is the output of git, and it can run to many KB. The start keeps its first part: `kb sync` shows the rest. */
+const SYNC_ERROR_CHARS = 400;
+const capped = (text: string) => (text.length > SYNC_ERROR_CHARS ? `${text.slice(0, SYNC_ERROR_CHARS - 3)}...` : text);
 
 /**
  * The parts of the text that every start has: `head`, the lines before the notes, and `index`, the
@@ -354,7 +378,7 @@ function partsOf({ scope, goneOf, changed, syncError, merged }: Session, line: (
   const head = (shown: StoredNote[]): string[] => {
     const lines = [`# kb: saved knowledge for ${scope ?? "this machine"}`, FORMAT_LINE, SAVE_RULE];
     // The error says what to do. An error from an older kb has no next step, so it gets the pointer.
-    if (syncError) lines.push(`kb sync did not finish: ${syncError}${syncError.includes("`kb sync`") ? "" : " `kb sync` shows the detail."}`);
+    if (syncError) lines.push(`kb sync did not finish: ${capped(syncError)}${syncError.includes("`kb sync`") ? "" : " `kb sync` shows the detail."}`);
     // A merged note is named while its other copy is in the trash.
     lines.push(...merged.slice(0, MERGED_LINES));
     if (merged.length > MERGED_LINES) lines.push(`kb sync merged ${merged.length - MERGED_LINES} more notes. \`kb list --trash\` shows each copy, with an id that ends in -conflict.`);

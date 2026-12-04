@@ -20,7 +20,7 @@ Requirements: Claude Code 2.1.275 or later, Bun 1.x and git, on macOS or Linux. 
 - `/kb:save` saves what the session learned. `/kb:clear` saves, then clears the session only if the save worked.
 - `/kb:recover` saves a session that ended with no save, up to 7 days later.
 - `/kb:audit` reviews stale notes. You keep, rewrite, merge, promote or trash each one.
-- `kb status` lists what kb did by itself and what waits for you, each with its command. A session start gives one line of it, once per day.
+- `kb status` lists what kb did by itself and what waits for you, each with its command. A session start gives one line of it: what kb did at every new session, and what waits for you once per day.
 - `kb serve` opens the store as a page in your browser on this machine.
 
 ## Links

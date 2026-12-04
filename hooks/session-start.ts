@@ -8,13 +8,14 @@ import { forgetSeen } from "../cli/by-path.ts";
 import { SAVE_RULE, buildContext, contextFor } from "../cli/context.ts";
 import { hookWho, logEvent } from "../cli/log.ts";
 import { resolveRepo } from "../cli/scope.ts";
-import { claimedToday, firstToday, recordCompacted, reopenSession, savedAt } from "../cli/session.ts";
+import { checkoutKey, claimedToday, firstToday, recordCompacted, reopenSession, savedAt } from "../cli/session.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { detached, kickSync } from "../cli/sync.ts";
+import { openWindow } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE } from "./checkpoint-rule.ts";
-import { digestLine, findItems, lastStart } from "./status.ts";
+import { digestLine, findItems, lookFor } from "./status.ts";
 import { promptAfter } from "./transcript.ts";
 
 /** Claude Code shows SessionStart output above 10,000 characters as a file preview. */
@@ -43,22 +44,22 @@ try {
   } catch {
     // no stdin or not JSON: use the process directory
   }
-  const memoryOn = autoMemoryOn(process.env, process.env.CLAUDE_PROJECT_DIR || cwd);
-  if (!memoryOn) rules = SAVE_RULE;
+  const store = new Store();
+  // The repo is found before the settings are read: `kb status` finds the project folder the same way.
+  const repo = resolveRepo(cwd, store);
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || repo.root || cwd;
+  if (!autoMemoryOn(process.env, projectDir)) rules = SAVE_RULE;
   // Nobody reads the line in a headless run, and a subagent does not end the session.
   if (attended() && !input.agent_id) rules = rules.replace(SAVE_RULE, `${SAVE_RULE}\n${CHECKPOINT_RULE}`);
-  const store = new Store();
   // The notes a trigger loaded before a compaction or a /clear are gone from the context, so they may load again.
   if (input.source === "compact" || input.source === "clear") forgetSeen(store, input.session_id);
   // HOLDBACK: the session id picks the arm, so a resume, a compaction and a /clear stay in one.
   const context = buildContext(store, cwd, typeof input.session_id === "string" ? input.session_id : undefined);
   const { text } = context;
-  let line: string | null = null;
-  let since: string | null | undefined;
+  const session = typeof input.session_id === "string" && !input.agent_id ? input.session_id : undefined;
+  const fresh = (input.source === "startup" || input.source === "clear") && !input.agent_id && attended();
 
   if (store.exists()) {
-    const repo = resolveRepo(cwd, store);
-    const session = typeof input.session_id === "string" && !input.agent_id ? input.session_id : undefined;
     // A session that ended with no checkpoint and starts again is live: the user resumed it. Its
     // record goes, so no other session recovers it while it works. Its next end records it again.
     if (session) reopenSession(store, session);
@@ -70,38 +71,47 @@ try {
       const went = at !== null && typeof input.transcript_path === "string" && promptAfter(input.transcript_path, at) !== null;
       if (at === null || went) recordCompacted(store, session, cwd);
     }
-
-    // The stale checks run git once per commit, so they never run here. This reads the last
-    // count and, when it is out of date, starts the checks in the background for next time.
-    const stale = cachedStaleCount(store, repo.scope, repo.head);
-    // The index is how a note reaches a session. Index lines that do not fit mean notes are invisible.
-    // HOLDBACK: the arm hides notes by its old limits, which no audit changes. So the items count
-    // what the new policy hides, as `kb budget` does.
-    const counted = context.holdback ? contextFor(store, repo.scope, repo.root) : context;
-
-    // One line about kb, and only at the start of a new session. The part that waits for the user
-    // comes at most once per day and checkout: a script or a second window that starts many
-    // sessions must not get it in each. A headless run gets no line and takes no claim of the day,
-    // so the next start with a person still gets it. The sessions of other directories are measured
-    // only when that line can come, so no transcript of another directory is read at the others.
-    const fresh = (input.source === "startup" || input.source === "clear") && !input.agent_id;
-    const dayKey = `kb: digest ${repo.root ?? cwd}`;
-    const due = fresh && attended() && !claimedToday(store, dayKey);
-    if (fresh && attended()) since = lastStart(store);
-    const items = findItems(
-      { store, cwd, repo, session, projectDir: process.env.CLAUDE_PROJECT_DIR || cwd, context: () => counted, staleNotes: () => stale?.notes ?? null, elsewhere: due, since: since ?? null },
-      due ? ["wait", "did"] : fresh && attended() ? ["did"] : [],
-    );
-    // The claim is a file made with "wx", so of two sessions that start together only one gets it.
-    line = digestLine(items, due && items.some((item) => item.part === "wait") && firstToday(store, dayKey));
-    if (text && !stale?.fresh) detached(store, ["stale", "--repo", cwd, "--quiet"]);
   }
 
-  // The auto memory rule goes right under the save rule, so the two read as one instruction.
-  // It comes at every start, also after a compaction, because it must hold for the whole session.
+  // The stale checks run git once per commit, so they never run here. This reads the last
+  // count and, when it is out of date, starts the checks in the background for next time.
+  const stale = store.exists() ? cachedStaleCount(store, repo.scope, repo.head) : null;
+  // The index is how a note reaches a session. Index lines that do not fit mean notes are invisible.
+  // HOLDBACK: the arm hides notes by its old limits, which no audit changes. So the items count
+  // what the new policy hides, as `kb budget` does.
+  const counted = context.holdback && store.exists() ? contextFor(store, repo.scope, repo.root) : context;
+
+  // One line about kb, and only at the start of a new session (startup or /clear, never a subagent,
+  // a resume, a compaction or a fork). The part that did something comes at every such start, for
+  // what happened since the start before it in this checkout (cli/window.ts). The part that waits
+  // for the user comes at most once per day and checkout: a script or a second window that starts
+  // many sessions must not get it in each. A headless run gets no line, takes no claim of the day
+  // and leaves the window alone, so the next start with a person still gets both. The sessions of
+  // other directories are measured only when the waiting part can come, so no transcript of
+  // another directory is read at the others. With no store, a claim cannot be kept, so the
+  // waiting part (the auto memory item) comes at every such start until the store exists.
+  // The claim is a file made with "wx", so of two sessions that start together only one gets it.
   const head = text ? text.replace(SAVE_RULE, rules) : rulesOnly();
-  // Output over the limit becomes a file preview. The line is short and left out when it does not fit.
-  const output = line && head.length + line.length + 2 <= OUTPUT_LIMIT ? `${head}\n${line}\n` : head;
+  let output = head;
+  if (fresh) {
+    // The window is reserved before the items are read, in one locked step, so no action is counted by two starts.
+    const key = checkoutKey(repo.root, cwd);
+    const window = openWindow(store, key, session);
+    const dayKey = `kb: digest ${key}`;
+    const due = !claimedToday(store, dayKey);
+    const items = findItems(lookFor(store, cwd, { session, repo, window, computeStale: false, context: counted, elsewhere: due }), due ? ["wait", "did"] : ["did"]);
+    // Output over the limit becomes a file preview. The line is short and left out when it does not fit.
+    const fits = (line: string | null) => (line && head.length + line.length + 2 <= OUTPUT_LIMIT ? `${head}\n${line}\n` : null);
+    const whole = fits(digestLine(items, due));
+    if (whole && due && items.some((item) => item.part === "wait")) {
+      // The day is claimed only for a line that is in the output. A start that loses the claim
+      // to another one shows what it did, and not what waits.
+      output = !store.exists() || firstToday(store, dayKey) ? whole : (fits(digestLine(items, false)) ?? head);
+    } else {
+      output = whole ?? (due ? (fits(digestLine(items, false)) ?? head) : head);
+    }
+  }
+  if (store.exists() && text && !stale?.fresh) detached(store, ["stale", "--repo", cwd, "--quiet"]);
   process.stdout.write(output);
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;
@@ -113,7 +123,6 @@ try {
     // HOLDBACK: the flag says which policy this start had. Only the hold-back arm has bodies.
     holdback: context.holdback,
     ...(attended() ? {} : { headless: true as const }),
-    ...(since === undefined ? {} : { since }),
     briefs: context.briefs,
     bodies: context.bodies,
     index: context.index,

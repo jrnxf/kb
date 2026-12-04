@@ -1,10 +1,10 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { logEvent, readLog } from "../cli/log.ts";
-import { compactedSessions, forgetUnsaved, recordCompacted, recordUnsaved } from "../cli/session.ts";
+import { logEvent } from "../cli/log.ts";
+import { compactedSessions, forgetUnsaved, markSaved, recordCompacted, recordUnsaved, reopenSession, unsave } from "../cli/session.ts";
 import { type Item, digestLine, renderStatus } from "../hooks/status.ts";
-import { ROOT, kb, plain, putNote, tempDir, tempStore } from "./helpers.ts";
+import { ROOT, kb, plain, putNote, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const HOOK = join(ROOT, "hooks", "session-start.sh");
 
@@ -12,6 +12,12 @@ const HOOK = join(ROOT, "hooks", "session-start.sh");
 const QUIET = tempDir("kb-claude-");
 writeFileSync(join(QUIET, "settings.json"), JSON.stringify({ autoMemoryEnabled: false }));
 const env = { CLAUDE_CONFIG_DIR: QUIET };
+
+/** A transcript that is long enough to be worth a recovery: a short one is forgotten by the first start that measures it. */
+function longTranscript(path: string): void {
+  const turn = (type: string, text: string) => JSON.stringify({ type, message: { content: [{ type: "text", text }] } });
+  writeFileSync(path, Array.from({ length: 3 }, (_, i) => [turn("user", `prompt ${i} ${"word ".repeat(300)}`), turn("assistant", "answer")]).flat().join("\n"));
+}
 
 const wait = (what: string, command: string): Item => ({ kind: "test", part: "wait", what, command });
 const did = (what: string, command: string): Item => ({ kind: "test", part: "did", what, command });
@@ -47,48 +53,150 @@ describe("kb status", () => {
     expect(r).toMatchObject({ code: 0, stdout: "Nothing waits for you.\n\nkb has no earlier session start to count from.\n" });
     expect(kb(store, ["status", "extra"]).stderr).toContain("usage: kb status");
   });
+});
 
-  test("lists a recovery that ran since the last session start, and --json has the same items", () => {
+// The digest line of a session start: the part that kb did, once per window, and the part that waits, once per day.
+describe("the digest of a session start", () => {
+  const DID = "did 1 thing by itself";
+  const WAIT = "1 thing waits for you";
+  const ON = tempDir("kb-claude-"); // a config folder with auto memory on: one waiting item
+  const act = (store: ReturnType<typeof tempStore>, what = "Fixed a thing.") => logEvent(store, { ev: "did", kind: "test", what, command: `kb undo-test ${what.length}` });
+  const spawn = (store: ReturnType<typeof tempStore>, cwd: string, session: string, source: string, extra: Record<string, unknown>, vars: Record<string, string | undefined>) =>
+    Bun.spawn([HOOK], {
+      cwd: plain(),
+      env: { ...process.env, ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CODE_ENTRYPOINT: "cli", KB_HOME: store.home, ...vars },
+      stdin: Buffer.from(JSON.stringify({ session_id: session, transcript_path: "/home/user/s.jsonl", cwd, hook_event_name: "SessionStart", source, ...extra })),
+      stdout: "pipe",
+    });
+  const start = async (store: ReturnType<typeof tempStore>, cwd: string, session: string, source = "startup", extra: Record<string, unknown> = {}, vars: Record<string, string | undefined> = {}) => {
+    const run = spawn(store, cwd, session, source, extra, vars);
+    const out = await new Response(run.stdout).text();
+    expect(await run.exited).toBe(0);
+    return out;
+  };
+
+  test("an action is counted by one start: starts that run together, an action in the second of a start, and a subagent in between", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    await start(store, dir, "first");
+    // The action comes in the same second as the start before it.
+    act(store);
+    const together = await Promise.all(Array.from({ length: 8 }, (_, i) => start(store, dir, `s${i}`)));
+    expect(together.filter((out) => out.includes(DID))).toHaveLength(1);
+    expect(await start(store, dir, "later")).not.toContain("(kb status)");
+
+    // A subagent and a headless run are no start of the user: the next start still counts the action.
+    act(store, "Fixed another thing.");
+    expect(await start(store, dir, "sub", "startup", { agent_id: "a1" })).not.toContain("(kb status)");
+    expect(await start(store, dir, "h", "startup", {}, { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" })).not.toContain("(kb status)");
+    expect(await start(store, dir, "next", "clear")).toContain(DID);
+    // A resume, a compaction and a fork leave the window alone too.
+    act(store, "Fixed a third thing.");
+    for (const source of ["resume", "compact", "fork"]) expect(await start(store, dir, "next", source)).not.toContain("(kb status)");
+    expect(await start(store, dir, "last")).toContain(DID);
+  }, 30_000);
+
+  test("a start in another checkout does not use up the window of this one", async () => {
+    const store = tempStore();
+    const [one, two] = [tempDir("kb-plain-"), tempDir("kb-plain-")];
+    await start(store, one, "a1");
+    await start(store, two, "a2");
+    act(store);
+    // Each checkout counts its own window. The action shows once in each, and once only.
+    expect(await start(store, two, "b2")).toContain(DID);
+    expect(await start(store, one, "b1")).toContain(DID);
+    expect(await start(store, two, "c2")).not.toContain("(kb status)");
+    expect(await start(store, one, "c1")).not.toContain("(kb status)");
+  }, 30_000);
+
+  test("kb status lists what the digest counted: the window of the session, or the newest one of the checkout", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    await start(store, dir, "a");
+    act(store, "First thing.");
+    await start(store, dir, "b");
+    act(store, "Second thing.");
+    await start(store, dir, "c");
+    act(store, "Third thing.");
+    const status = (args: string[] = []) => kb(store, ["status", "--json", ...args], { cwd: dir, env }).json;
+    // The session lists its own window, whatever ran after it.
+    expect(status(["--session", "b"]).items.map((item: Item) => item.what)).toEqual(["First thing."]);
+    expect(status(["--session", "c"]).items.map((item: Item) => item.what)).toEqual(["Second thing."]);
+    // With no session, the newest window of the checkout. The third thing is in no window yet.
+    expect(status().items.map((item: Item) => item.what)).toEqual(["Second thing."]);
+    expect(status(["--session", "b"]).since).toEqual(expect.any(String));
+    // The command is whole: no item shows a cut command.
+    expect(kb(store, ["status"], { cwd: dir, env }).stdout).not.toContain("...");
+  }, 30_000);
+
+  test("a recovery that wrote into an existing note is not an action that kb did, and no command moves a note to the trash", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    const ended = "2026-01-05T10:00:00Z";
+    const transcript = join(dir, "lost.jsonl");
+    longTranscript(transcript);
+    recordUnsaved(store, { session: "lost", transcript, cwd: dir, ended, reason: "other", scope: "global", root: dir });
+    putNote(store, { id: "lost", last_verified: "2020-01-01T00:00:00Z" });
+    await start(store, dir, "first");
+    const vars = { KB_SESSION: "now" };
+    expect(kb(store, ["add", "--json", "--as-of", ended, "--recovered-from", "lost"], { stdin: JSON.stringify({ id: "lost", body: "with the fact of the old session" }), cwd: dir, env: vars }).json.status).toBe("updated");
+    expect(kb(store, ["saved", "lost", "--ended", ended], { cwd: dir, env: vars }).code).toBe(0);
+    const next = await start(store, dir, "second");
+    expect(next).not.toContain("did ");
+    const text = kb(store, ["status"], { cwd: dir, env }).stdout;
+    expect(text).not.toContain("kb trash");
+    expect(text).not.toContain("...");
+    expect(text).toContain("kb did nothing by itself");
+  }, 30_000);
+
+  test("a link to a directory is the same checkout: the waiting part comes once per day", async () => {
+    const store = tempStore();
+    const real = tempDir("kb-plain-");
+    const link = join(tempDir("kb-link-"), "link");
+    symlinkSync(real, link);
+    const vars = { CLAUDE_CONFIG_DIR: ON };
+    expect(await start(store, link, "a", "startup", {}, vars)).toContain(WAIT);
+    expect(await start(store, real, "b", "startup", {}, vars)).not.toContain("(kb status)");
+    expect(await start(store, link, "c", "startup", {}, vars)).not.toContain("(kb status)");
+  }, 30_000);
+
+  test("the hook and kb status read one fact: a project setting, the environment, and no store", async () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    mkdirSync(join(repo, "src"));
+    mkdirSync(join(repo, ".claude"));
+    writeFileSync(join(repo, ".claude", "settings.json"), JSON.stringify({ autoMemoryEnabled: true }));
+    // The user's own settings turn it off. The project's settings turn it back on, in a subfolder as well.
+    const sub = join(repo, "src");
+    expect(await start(store, sub, "a")).toContain(WAIT);
+    const text = kb(store, ["status"], { cwd: sub, env }).stdout;
+    expect(text).not.toContain("Nothing waits for you");
+    expect(text).toContain('in the .claude/settings.json of this project');
+    expect(text).not.toContain("~/.claude/settings.json");
+    // The environment wins over every file, and the remedy says so.
+    const forced = kb(store, ["status"], { cwd: repo, env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0" } }).stdout;
+    expect(forced).toContain("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1");
+
+    // Before the store exists, the hook and the command still agree.
+    const none = join(tempDir("kb-none-"), "store");
+    const vars = { KB_HOME: none, CLAUDE_CONFIG_DIR: ON };
+    const out = await start(store, plain(), "b", "startup", {}, vars);
+    expect(out).toContain(WAIT);
+    expect(kb(none, ["status"], { env: { CLAUDE_CONFIG_DIR: ON } }).stdout).toContain("auto memory is on");
+  }, 30_000);
+
+  test("a long sync error is cut, so the digest fits, and the day is claimed only for a digest that is in the output", async () => {
     const store = tempStore();
     putNote(store, { id: "g", last_verified: new Date().toISOString() });
-    logEvent(store, { ev: "start", session: "s0", scope: "global", source: "startup" } as never, new Date(Date.now() - 60_000));
-    logEvent(store, { ev: "recover", notes: ["a-note", "b-note"], by: "s1" });
-    expect(kb(store, ["status"], { env }).stdout).toContain("- Recovered 2 notes from 1 earlier session.\n  take it back: kb trash a-note b-note\n");
-    const { since, items } = kb(store, ["status", "--json"], { env }).json;
-    expect(since).toEqual(expect.any(String));
-    expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 2 notes from 1 earlier session.", command: "kb trash a-note b-note" }]);
-  });
-
-  test("counts from the start that the digest line of the asking session counted from, whatever other tabs do", () => {
-    const store = tempStore();
-    putNote(store, { id: "g", last_verified: new Date().toISOString() });
-    const start = (session: string, source: string, extra: Record<string, unknown> = {}) => {
-      const r = Bun.spawnSync([HOOK], {
-        cwd: plain(),
-        env: { ...process.env, ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CODE_ENTRYPOINT: "cli", KB_HOME: store.home, ...extra },
-        stdin: Buffer.from(JSON.stringify({ session_id: session, transcript_path: "/home/user/s.jsonl", cwd: plain(), hook_event_name: "SessionStart", source })),
-      });
-      expect(r.exitCode).toBe(0);
-      return r.stdout.toString();
-    };
-    start("x", "startup");
-    logEvent(store, { ev: "recover", notes: ["a-note"], session: "x" });
-    // Neither a headless run nor a subagent is a start of the user, so neither hides the recovery.
-    start("h", "startup", { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" });
-    expect(start("b", "startup")).toContain("kb: did 1 thing by itself");
-    // A second tab starts, then b clears. The clear counts from the second tab, as its line says.
-    // The log keeps whole seconds, so the second tab starts in a later second than the first recovery.
-    Bun.sleepSync(1100);
-    start("c", "startup");
-    logEvent(store, { ev: "recover", notes: ["c-note"], session: "c" });
-    expect(start("b", "clear")).toContain("kb: did 1 thing by itself");
-    start("d", "startup");
-    const { since, items } = kb(store, ["status", "--json", "--session", "b"], { env }).json;
-    const clear = readLog(store, { session: "b", ev: "start" }).at(-1);
-    expect(clear).toMatchObject({ source: "clear", since });
-    expect(since).toBe(readLog(store, { session: "c", ev: "start" })[0]!.t);
-    expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 1 note from 1 earlier session.", command: "kb trash c-note" }]);
-  }, 20_000);
+    writeFileSync(store.syncErrorPath(), `${"x".repeat(10_300)}\n`);
+    const vars = { CLAUDE_CONFIG_DIR: ON };
+    const out = await start(store, plain(), "a", "startup", {}, vars);
+    expect(out.length).toBeLessThan(10_000);
+    expect(out).toContain("kb sync did not finish");
+    expect(out).toContain(WAIT);
+    // It was in the output, so the day is used up.
+    expect(await start(store, plain(), "b", "startup", {}, vars)).not.toContain(WAIT);
+  }, 30_000);
 });
 
 describe("a compacted session", () => {
@@ -101,5 +209,35 @@ describe("a compacted session", () => {
     expect(compactedSessions(store)).toEqual([]);
     forgetUnsaved(store, "c", "user");
     expect(compactedSessions(store)).toEqual([]);
+  });
+  test("is dropped when a save covers it, so a later end and a reopen do not bring the warning back", () => {
+    const store = tempStore();
+    const dir = tempDir("kb-dir-");
+    recordCompacted(store, "c", dir);
+    markSaved(store, "c");
+    expect(compactedSessions(store)).toEqual([]);
+    // The session works on, so its save no longer holds. It ends with no save, and the user reopens it.
+    recordUnsaved(store, { session: "c", transcript: join(dir, "c.jsonl"), cwd: dir, ended: new Date().toISOString() });
+    unsave(store, "c");
+    reopenSession(store, "c");
+    expect(compactedSessions(store)).toEqual([]);
+  });
+
+  test("ages out after a week in the reader, so two calls of kb status agree, and a session with two marks counts once", () => {
+    const store = tempStore();
+    const dir = tempRepo();
+    recordCompacted(store, "old", dir);
+    const eight = new Date(Date.now() - 8 * 86_400_000);
+    utimesSync(store.statePath("compacted-old.json"), eight, eight);
+    const items = () => kb(store, ["status", "--json"], { cwd: dir, env }).json.items.filter((item: Item) => item.kind === "compacted" || item.kind === "unsaved");
+    expect(items()).toEqual([]);
+    expect(items()).toEqual([]);
+
+    // A session that has both marks is one item, in one kind.
+    const transcript = join(dir, "both.jsonl");
+    longTranscript(transcript);
+    recordCompacted(store, "both", dir);
+    recordUnsaved(store, { session: "both", transcript, cwd: dir, ended: new Date().toISOString() });
+    expect(items().map((item: Item) => item.kind)).toEqual(["unsaved"]);
   });
 });
