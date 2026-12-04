@@ -193,7 +193,8 @@ function uniqueId(base: string, taken: Set<string>): string {
 // ---- commands: each returns a JSON value and the human text ----
 
 /** `code` is the exit code, 0 when it is left out. */
-type Output = { json: unknown; text: string; code?: number };
+/** `keep`: lines that print even with --quiet, on stderr, such as the undo of a write by itself. */
+type Output = { json: unknown; text: string; code?: number; keep?: string[] };
 
 /** Body lines printed under one note in `kb search`. */
 const MAX_HIT_LINES = 3;
@@ -424,7 +425,7 @@ function withLines(output: Output, lines: string[]): Output {
   const json = output.json as { warnings?: string[] };
   const undo = lines.find((line) => line.startsWith("undo: "))?.slice("undo: ".length);
   const warnings = [...(json.warnings ?? []), ...lines.filter((line) => line.startsWith("warning: ")).map((line) => line.slice("warning: ".length))];
-  return { ...output, json: { ...json, ...(undo ? { undo } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [first, ...lines, ...rest].join("\n") };
+  return { ...output, json: { ...json, ...(undo ? { undo } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [first, ...lines, ...rest].join("\n"), keep: [...(output.keep ?? []), ...lines] };
 }
 
 /**
@@ -690,7 +691,7 @@ function cmdMove(store: Store, args: Args, toTrash: boolean): Output {
   const names = given.map((g) => (g.word === g.id ? g.id : `${g.id} (matched ${g.word})`));
   const undos = undo.filter((line) => line.startsWith("undo: ")).map((line) => line.slice("undo: ".length));
   const warnings = undo.filter((line) => line.startsWith("warning: ")).map((line) => line.slice("warning: ".length));
-  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}), ...(undos.length > 0 ? { undo: undos } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [`${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}`, ...undo].join("\n") };
+  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}), ...(undos.length > 0 ? { undo: undos } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [`${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}`, ...undo].join("\n"), keep: undo };
 }
 
 function cmdEmptyTrash(store: Store, args: Args): Output {
@@ -773,7 +774,7 @@ function cmdVerify(store: Store, args: Args): Output {
     afterWrite(store, `kb: verify ${ids.join(" ")}`);
     logWrites(store, "verify", ids);
   }
-  const lines = [...(ids.length > 0 ? [`verified ${ids.join(", ")}`] : []), ...(kept.length > 0 ? [`not verified: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"} by itself, so only another session or a person can check ${kept.length === 1 ? "it" : "them"}. Nothing was written.`] : [])];
+  const lines = [...(ids.length > 0 ? [`verified ${ids.join(", ")}`] : []), ...(kept.length > 0 ? [`not verified: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"} by itself, so only another session or a person can check ${kept.length === 1 ? "it" : "them"}. Nothing was written to ${kept.length === 1 ? "it" : "them"}.`] : [])];
   return { json: { verified: ids, commit: repo.head, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text: lines.join("\n") };
 }
 
@@ -1224,6 +1225,8 @@ async function main(): Promise<number> {
     const out = await HANDLERS[command]!(store, args, json);
     if (json) console.log(JSON.stringify(out.json, null, 2));
     else if (out.text && !args.flags.has("quiet")) console.log(out.text);
+    // --quiet hides the report, but never the only undo of a write by itself.
+    else if (args.flags.has("quiet") && out.keep && out.keep.length > 0) console.error(out.keep.join("\n"));
     return out.code ?? 0;
   } catch (error) {
     const message = error instanceof KbError ? error.message : `kb failed: ${(error as Error)?.message ?? error}`;
