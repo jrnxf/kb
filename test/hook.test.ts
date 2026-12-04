@@ -1938,29 +1938,43 @@ describe("session notices", () => {
     expect(run({ CLAUDE_PROJECT_DIR: plain() })).toBe(false);
   });
 
-  test("the rule to stay out of auto memory comes only while auto memory is on, at every start", () => {
+  // One test for each start source: all of them in one test took about 3 s alone and over 5 s on a busy machine.
+  for (const source of ["startup", "resume", "clear", "compact", "fork"]) {
+    test(`the rule to stay out of auto memory comes only while auto memory is on, at a start with the source ${source}`, () => {
+      const store = tempStore();
+      const repo = tempRepo();
+      putNote(store, { id: "g" });
+      const on = tempDir("kb-claude-");
+      // Off: the fixed text is the header, the format line and the save rule.
+      const off = runHook({ home: store.home, stdin: startInput(repo, source) }).stdout;
+      expect(off).not.toContain(MEMORY_RULE);
+      expect(off).toContain(`${SAVE_RULE}\n${CHECKPOINT_RULE}\n\n## Index`);
+      // On: the rule is right under the save rule, also after a compaction.
+      expect(runHook({ home: store.home, stdin: startInput(repo, source), env: { CLAUDE_CONFIG_DIR: on } }).stdout).toContain(`${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n\n## Index`);
+    });
+  }
+
+  test("the variable CLAUDE_CODE_DISABLE_AUTO_MEMORY wins over the settings folder", () => {
     const store = tempStore();
     const repo = tempRepo();
     putNote(store, { id: "g" });
     const on = tempDir("kb-claude-");
-    const start = (source: string, env: Record<string, string | undefined> = {}, home = store.home) => runHook({ home, stdin: startInput(repo, source), env }).stdout;
-    for (const source of ["startup", "resume", "clear", "compact", "fork"]) {
-      // Off: the fixed text is the header, the format line and the save rule.
-      expect(start(source)).not.toContain(MEMORY_RULE);
-      expect(start(source)).toContain(`${SAVE_RULE}\n${CHECKPOINT_RULE}\n\n## Index`);
-      // On: the rule is right under the save rule, also after a compaction.
-      expect(start(source, { CLAUDE_CONFIG_DIR: on })).toContain(`${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n\n## Index`);
-    }
-    expect(start("compact", { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0" })).toContain(MEMORY_RULE);
-    expect(start("compact", { CLAUDE_CONFIG_DIR: on, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" })).not.toContain(MEMORY_RULE);
-    // The text for a missing or a broken store follows the same setting.
+    const start = (env: Record<string, string | undefined>) => runHook({ home: store.home, stdin: startInput(repo, "compact"), env }).stdout;
+    expect(start({ CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0" })).toContain(MEMORY_RULE);
+    expect(start({ CLAUDE_CONFIG_DIR: on, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" })).not.toContain(MEMORY_RULE);
+  });
+
+  test("the text for a missing or a broken store follows the same setting", () => {
+    const repo = tempRepo();
+    const on = tempDir("kb-claude-");
+    const start = (env: Record<string, string | undefined>, home: string) => runHook({ home, stdin: startInput(repo, "resume"), env }).stdout;
     const missing = join(tempDir(), "missing");
-    expect(start("resume", { CLAUDE_CONFIG_DIR: on }, missing)).toBe(`# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n`);
-    expect(start("resume", {}, missing)).toBe(SAVING);
+    expect(start({ CLAUDE_CONFIG_DIR: on }, missing)).toBe(`# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n`);
+    expect(start({}, missing)).toBe(SAVING);
     const broken = join(tempDir(), "file");
     writeFileSync(broken, "x");
-    expect(start("resume", { CLAUDE_CONFIG_DIR: on }, broken)).toBe(`# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n`);
-    expect(start("resume", {}, broken)).toBe(SAVING);
+    expect(start({ CLAUDE_CONFIG_DIR: on }, broken)).toBe(`# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n${MEMORY_RULE}\n`);
+    expect(start({}, broken)).toBe(SAVING);
   });
 
   test("a store over its index budget is an item, and a store within it has none", () => {
