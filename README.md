@@ -443,7 +443,7 @@ Two files hold settings. kb writes no default into either one, so a new default 
 
 - `kb.config.json` syncs to every machine: `budgets`, `holdback`, `decayDays`, `expireDays`,
   `trashDays` and `autocommit`. Put in only the keys you change.
-- `local.json` stays on its machine: `sync` (true) and `globalInstructions`. Where it has no value,
+- `local.json` stays on its machine: `sync` (true), `globalInstructions` and `recoverPerDay` (15). Where it has no value,
   kb reads the key from `kb.config.json`, and where that has none, the default holds. A clone of a
   store has no `local.json`, so it syncs, and a clone you use for a test needs `"sync": false` in
   its `local.json`.
@@ -513,6 +513,7 @@ kb add --recovered-from <session-id>   also record the note in that unsaved sess
 kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
 kb trash <id> --auto         a trash the agent started by itself: no mark, listed with its kb restore
 kb revert <id> <op>          write back the exact bytes a note had before kb changed it by itself
+kb trash --recovered-from <session-id>   take back what a recovery of that session wrote
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...
 kb trash <id>...             kb restore <id>...
@@ -529,6 +530,8 @@ kb log [--session id] [--since days]      (what the log says of each note, or of
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
 kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks
 kb unsaved --all             those of every directory, with the count per project
+kb unsaved --rules           the rules that a recovery found, which wait for your yes
+kb unsaved --rules-done <session-id>   you answered for the rules of that session
 kb version                   the commit kb runs from, as kb <12-digit sha> (pre-release). Also kb --version
 ```
 
@@ -664,10 +667,12 @@ only to sync the store with its git remote. This is what it touches:
 - **It syncs** the store only, and only when the store has a git remote and `sync` is on: notes,
   the trash, `kb.config.json` and the roll-ups in `activity/`. `.state/` (the event log, the
   recover files, the memory copies, audit proposals) never leaves the machine.
-- **It runs headless** in two places. `kb audit` and the page's Audit button start `claude -p`
-  with a short list of kb commands and reads in the repo only. `scripts/move-auto-memory.sh`
-  starts `claude -p` for each memory folder, when you run it. Each is a Claude Code session, and
-  it talks to Anthropic as any session does.
+- **It runs headless** in three places. `kb audit` and the page's Audit button start `claude -p`
+  with a short list of kb commands and reads in the repo only. A session start recovers past
+  sessions in `claude -p --setting-sources ""`, which may run `kb search`, `kb show`, `kb add` and
+  `kb help`, and read only its own temp folder and the save skill (`recoverPerDay` 0 turns it off).
+  `scripts/move-auto-memory.sh` starts `claude -p` for each memory folder, when you run it. Each is
+  a Claude Code session, and it talks to Anthropic as any session does.
 - **It serves** a page on `127.0.0.1` only, with a token per start. A request with another
   Host header is refused, unless the name is in `KB_SERVE_HOSTS` (a comma list, where a name that
   starts with a dot takes that domain and all names under it). Set it only for a reverse proxy you trust.
