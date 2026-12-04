@@ -188,7 +188,7 @@ export function startRun(store: Store, scope: string, root?: string): AuditRunSt
 }
 
 /** Wait until the run is no longer running. */
-export async function waitRun(store: Store, scope: string, every = 2000): Promise<AuditRunState> {
+export async function waitRun(store: Store, scope: string, every = 250): Promise<AuditRunState> {
   for (;;) {
     const state = runState(store, scope);
     if (!state || state.status !== "running") return state!;
