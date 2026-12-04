@@ -2,21 +2,10 @@
 // count of them. Kept out of status.ts, so that file only gathers the items.
 
 import { statSync } from "node:fs";
-import { type SessionSize, type UnsavedSession, allUnsaved, endedHere, forgetUnsaved, recordWorth } from "../cli/session.ts";
+import { type UnsavedSession, allUnsaved, endedHere, forgetUnsaved, recordWorth, worthSize as worth } from "../cli/session.ts";
+export { MIN_FAILED } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { worthRecovering } from "./transcript.ts";
-
-/**
- * A session under this floor has nothing to recover. The reader counts no slash command without
- * arguments and no /kb:recover turn, so a session that only cleared, or only recovered another
- * session, is under it. An autonomous run has one prompt and learns from its errors, so three
- * failed tool calls are enough with any number of prompts. Parallel calls that fail are one, and
- * a call that did not run is none: one error must not make a short run worth a recovery.
- */
-const MIN_PROMPTS = 2;
-const MIN_CHARS = 3000;
-export const MIN_FAILED = 3;
-const worth = (size: SessionSize) => (size.prompts >= MIN_PROMPTS && size.chars >= MIN_CHARS) || (size.failed ?? 0) >= MIN_FAILED;
 
 /**
  * A transcript above this size is worth recovering, and no session start reads it. A long session

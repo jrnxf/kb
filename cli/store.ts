@@ -27,6 +27,11 @@ export interface Config {
   globalInstructions: string;
   /** The model of the headless agent that `kb audit` and the page's Audit button start. */
   auditModel: string;
+  /**
+   * Per machine, as above. How many past sessions a session start may recover by itself in one
+   * day (local time). 0 turns the automatic recovery off, and /kb:recover is the only way.
+   */
+  recoverPerDay: number;
 }
 
 /**
@@ -34,7 +39,7 @@ export interface Config {
  * copies a valid value out of kb.config.json once per store (local.json then holds `pinned`), and
  * the shared file keeps the value for a machine that runs an older kb.
  */
-export const MACHINE_KEYS = ["sync", "globalInstructions"] as const;
+export const MACHINE_KEYS = ["sync", "globalInstructions", "recoverPerDay"] as const;
 type MachineKey = (typeof MACHINE_KEYS)[number];
 
 export interface Local extends Partial<Pick<Config, MachineKey>> {
@@ -72,6 +77,7 @@ const DEFAULT_CONFIG: Config = {
   sync: true,
   globalInstructions: "~/.claude/CLAUDE.md",
   auditModel: "opus",
+  recoverPerDay: 15,
 };
 
 /** The keys of the first kb.config.json. An older kb wrote all of them into every new store. */
@@ -84,6 +90,7 @@ const DEAD_BUDGETS: Record<string, number> = { indexLines: 60, globalIndexLines:
 const validMachine: { [K in MachineKey]: (value: unknown) => value is Config[K] } = {
   sync: (value): value is boolean => typeof value === "boolean",
   globalInstructions: (value): value is string => typeof value === "string" && value !== "",
+  recoverPerDay: (value): value is number => Number.isInteger(value) && (value as number) >= 0,
 };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -273,7 +280,21 @@ function takeOver(path: string, owner: string): void {
  * goes to the first waiter that renames it away. The holder removes only its own lock. Throws when the
  * lock folder cannot be made (a read-only store): a caller that must not throw catches it.
  */
-export function withLock<T>(path: string, fn: () => T, { waitMs = 10_000, staleMs = 300_000 }: LockOptions = {}): T | undefined {
+export function withLock<T>(path: string, fn: () => T, options: LockOptions = {}): T | undefined {
+  const token = takeLock(path, options);
+  if (token === undefined) return undefined;
+  try {
+    return fn();
+  } finally {
+    dropLock(path, token);
+  }
+}
+
+/**
+ * Take the lock folder `path` as withLock does, for a holder that keeps it across awaits. Returns
+ * the token to pass to dropLock, or undefined when the lock stays taken.
+ */
+export function takeLock(path: string, { waitMs = 10_000, staleMs = 300_000 }: LockOptions = {}): string | undefined {
   const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
   const until = Date.now() + waitMs;
   for (;;) {
@@ -301,14 +322,15 @@ export function withLock<T>(path: string, fn: () => T, { waitMs = 10_000, staleM
       }
     }
   }
+  return token;
+}
+
+/** Give back a lock that takeLock gave this token. A lock that another process took over stays. */
+export function dropLock(path: string, token: string): void {
   try {
-    return fn();
-  } finally {
-    try {
-      if (readFileSync(join(path, "owner"), "utf8") === token) rmSync(path, { recursive: true, force: true });
-    } catch {
-      // another process took the lock over: it is not ours to remove
-    }
+    if (readFileSync(join(path, "owner"), "utf8") === token) rmSync(path, { recursive: true, force: true });
+  } catch {
+    // another process took the lock over: it is not ours to remove
   }
 }
 
@@ -471,12 +493,13 @@ export class Store {
     // an older kb reads it), then the default. A wrong or empty value never hides a valid one.
     const machine = <K extends MachineKey>(key: K): Config[K] =>
       ([local[key], shared[key]] as unknown[]).find((value): value is Config[K] => validMachine[key](value)) ?? DEFAULT_CONFIG[key];
-    const { sync: _sync, globalInstructions: _file, ...raw } = shared;
+    const { sync: _sync, globalInstructions: _file, recoverPerDay: _recover, ...raw } = shared;
     return {
       ...DEFAULT_CONFIG,
       ...raw,
       sync: machine("sync"),
       globalInstructions: machine("globalInstructions"),
+      recoverPerDay: machine("recoverPerDay"),
       // Only these budgets are read. Any other key is ignored.
       budgets: {
         contextChars: within(raw.budgets?.contextChars, 0, Infinity, DEFAULT_CONFIG.budgets.contextChars),

@@ -8,6 +8,7 @@
 
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
+import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
 import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
@@ -27,6 +28,8 @@ export interface Item {
   what: string;
   /** The one command that does the work (`wait`) or takes it back (`did`). */
   command: string;
+  /** For a recovery by itself: how many notes it wrote. */
+  notes?: number;
 }
 
 /** What a kind may read. The caller gives the parts that it already has, so no work runs twice. */
@@ -117,15 +120,52 @@ const compacted: Kind = {
   },
 };
 
+/**
+ * The sessions that ended with no /kb:save. While a session start recovers them by itself
+ * (recoverPerDay above 0), none waits for the user: only one whose recovery failed does (`recoverFailed`).
+ */
 const unsaved: Kind = {
   id: "unsaved",
   part: "wait",
   find({ store, cwd, repo, session, elsewhere, budget, unsaved }) {
+    if (store.config().recoverPerDay > 0) return [];
     const lost = lostSessions(store, cwd, repo.root, { session, elsewhere, budget, entries: unsaved() });
     const items: Item[] = [];
     if (lost.here > 0) items.push({ kind: "unsaved", part: "wait", what: `${count(lost.here, "earlier session")} here ended with no /kb:save.`, command: "/kb:recover (/kb:recover forget drops the record)" });
     if (lost.elsewhere >= ELSEWHERE_FLOOR) items.push({ kind: "unsaved", part: "wait", what: `${lost.elsewhere} sessions in other directories ended with no /kb:save.`, command: "/kb:recover all" });
     return items;
+  },
+};
+
+/** Sessions that the recovery by itself failed on too often, one item per error. kb does not try them again by itself. */
+const recoverFailed: Kind = {
+  id: "recover-failed",
+  part: "wait",
+  find({ store, session, unsaved }) {
+    const byError = new Map<string, number>();
+    for (const { error } of givenUpSessions(store, unsaved().filter((entry) => entry.session !== session))) byError.set(error, (byError.get(error) ?? 0) + 1);
+    return [...byError].map(([error, n]) => ({ kind: "recover-failed", part: "wait", what: `kb could not recover ${count(n, "past session")} by itself: ${error}`, command: "/kb:recover all" }));
+  },
+};
+
+/** Sessions worth a recovery that the recovery by itself skips: their folder and repo are gone, so nothing can save them. */
+const unrecoverableKind: Kind = {
+  id: "unrecoverable",
+  part: "wait",
+  find({ store, session, unsaved }) {
+    if (store.config().recoverPerDay <= 0) return [];
+    return unrecoverable(store, candidates(store, unsaved(), session).filter(worthIt)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
+  },
+};
+
+/** Rules that a recovery found in a past session. A rule goes to an instruction file only with the user's yes. */
+const recoverRules: Kind = {
+  id: "recover-rules",
+  part: "wait",
+  find({ store }) {
+    const found = waitingRules(store);
+    const n = found.reduce((sum, f) => sum + f.rules.length, 0);
+    return n === 0 ? [] : [{ kind: "recover-rules", part: "wait", what: `${count(n, "rule")} from ${count(found.length, "past session")} ${n === 1 ? "waits" : "wait"} for your yes before kb writes ${n === 1 ? "it" : "them"} to an instruction file.`, command: "/kb:recover rules" }];
   },
 };
 
@@ -184,9 +224,9 @@ const scopeMove: Kind = {
 };
 
 /**
- * What kb did by itself in the window of a start, as the `did` lines of the log say it. Each line
- * gives a whole command that takes the action back and loses no older version of a note: a line
- * with a cut command ("...") is not shown.
+ * What kb did by itself in the window of a start, as the `did` lines of the log say it: a save by
+ * itself, and a recovery by itself. Each line gives a whole command that takes the action back and
+ * loses no older version of a note: a line with a cut command ("...") is not shown.
  */
 const did: Kind = {
   id: "did",
@@ -199,7 +239,7 @@ const did: Kind = {
       const span = readSpanChecked(store, from, to, "did");
       reset ||= span.reset;
       for (const event of span.events) {
-        if (event.ev === "did" && event.what && event.command && !event.command.includes("...")) items.push({ kind: event.kind || "did", part: "did", what: event.what, command: event.command });
+        if (event.ev === "did" && event.what && event.command && !event.command.includes("...")) items.push({ kind: event.kind || "did", part: "did", what: event.what, command: event.command, ...(typeof event.notes === "number" ? { notes: event.notes } : {}) });
       }
     }
     if (reset) notes.push("The event log was cut or written again since the last start. Older history is not available, so this list may leave out or repeat some actions.");
@@ -208,7 +248,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
@@ -232,9 +272,12 @@ export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
  * part that waits may show: it comes at most once per day and checkout, so the caller decides.
  */
 export function digestLine(items: Item[], waiting = true): string | null {
-  const did = items.filter((item) => item.part === "did").length;
+  // A recovery says what it saved: the notes, and from how many past sessions.
+  const recovered = items.filter((item) => item.part === "did" && item.kind === "recover");
+  const notes = recovered.reduce((sum, item) => sum + (item.notes ?? 0), 0);
+  const did = items.filter((item) => item.part === "did").length - recovered.length;
   const wait = waiting ? items.filter((item) => item.part === "wait").length : 0;
-  const parts = [did > 0 ? `did ${count(did, "thing")} by itself` : "", wait > 0 ? `${count(wait, "thing")} ${wait === 1 ? "waits" : "wait"} for you` : ""].filter(Boolean);
+  const parts = [recovered.length > 0 ? `recovered ${count(notes, "note")} from ${count(recovered.length, "past session")}` : "", did > 0 ? `did ${count(did, "thing")} by itself` : "", wait > 0 ? `${count(wait, "thing")} ${wait === 1 ? "waits" : "wait"} for you` : ""].filter(Boolean);
   // The agent may pass this line on. It gets no more than the line, so it has nothing to add.
   return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and nothing more.`;
 }

@@ -149,6 +149,19 @@ const SHAPES: Shape[] = [
       return mask || !(PLACEHOLDER.test(value) || PATH.test(value) || CODE.test(value));
     },
   },
+  // A number given to a word for a credential, as a person says it: "my PIN is 4821", "password:
+  // 90210345", "the one-time code is 552211". A password shape above needs a letter, and a number
+  // has none. `code` alone stays out: an exit, error or status code is a number too. The scan of a
+  // note lets an example through: one digit again (0000) or a run (1234, 123456).
+  {
+    kind: "a PIN or a code",
+    re: /(?<keep>\b(?:pin|passcode|passw(?:or)?d|pwd|otp|token|(?:verification|security|access|auth|login|mfa|2fa|one-time|sms) code)(?:\s+(?:number|no\.?))?(?:\s*[:=]\s*|\s+is\s+|\s+)["']?)\d{4,12}(?![\d.,:/-]?\d)/i,
+    ok: (hit, _line, mask) => {
+      if (mask) return true;
+      const digits = hit.text.slice(hit.groups.keep!.length);
+      return !/^(\d)\1+$/.test(digits) && !"01234567890123".includes(digits);
+    },
+  },
   // A password in a URL, as in scheme://user:password@host. A placeholder such as <password>,
   // ${PASSWORD} or the word "password" is not a secret, so the password must be plain characters.
   // The scan of a note lets an example through: a password that is the user again, as in

@@ -5,7 +5,7 @@ import { logEvent, logEnd, readSpanChecked } from "../cli/log.ts";
 import { compactedSessions, forgetUnsaved, markSaved, recordCompacted, recordUnsaved, reopenSession, unsave } from "../cli/session.ts";
 import { openWindow, settle, windowOf } from "../cli/window.ts";
 import { type Item, digestLine, renderStatus } from "../hooks/status.ts";
-import { ROOT, kb, plain, putNote, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { ROOT, kb, machineConfig, plain, putNote, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const HOOK = join(ROOT, "hooks", "session-start.sh");
 
@@ -37,6 +37,9 @@ describe("the digest line", () => {
   test("leaves out the waiting part when it already showed today, and is null when nothing is left", () => {
     expect(digestLine([wait("a", "run-alpha"), did("c", "run-gamma")], false)).toBe("kb: did 1 thing by itself (kb status). You may pass this one line on to the user, and nothing more.");
     expect(digestLine([wait("a", "run-alpha")], false)).toBeNull();
+    // A recovery says how many notes it saved, from how many sessions, and no command.
+    const recovered = (notes: number): Item => ({ kind: "recover", part: "did", what: "Recovered.", command: "kb trash --recovered-from s1", notes });
+    expect(digestLine([recovered(2), recovered(1), did("c", "run-gamma")], false)).toBe("kb: recovered 3 notes from 2 past sessions, did 1 thing by itself (kb status). You may pass this one line on to the user, and nothing more.");
     expect(digestLine([])).toBeNull();
   });
 });
@@ -343,6 +346,8 @@ describe("a compacted session", () => {
 
   test("ages out after a week in the reader, so two calls of kb status agree, and a session with two marks counts once", () => {
     const store = tempStore();
+    // The unsaved kind lists sessions only while the recovery by itself is off.
+    machineConfig(store, { recoverPerDay: 0 });
     const dir = tempRepo();
     recordCompacted(store, "old", dir);
     const eight = new Date(Date.now() - 8 * 86_400_000);

@@ -222,21 +222,18 @@ The seed script inserts into tables that only the latest migration creates. On a
 
     <li class="turn you"><span class="g" aria-hidden="true">&gt;</span><div class="msg">what if I forget to save?</div></li>
     <li class="turn ai"><span class="g" aria-hidden="true">●</span><div class="msg">
-      <p>Then the session stays recoverable for 7 days. <b>Its transcript is still on disk, and kb has a record of it.</b></p>
-      <div class="tool"><div class="h"><b>SessionStart</b><span class="args">next session</span><span class="ok">✓ 1 unsaved</span></div><div class="b"><pre class="wrap"><span class="c">SessionStart · kb</span>
-kb: 1 thing waits for you (kb status). You may pass this one line on to the user, and nothing more.
+      <p>Then the next session recovers it, by itself. <b>Its transcript is still on disk, and kb has a record of it.</b></p>
+      <div class="tool"><div class="h"><b>SessionStart</b><span class="args">a later session</span><span class="ok">✓ 2 recovered</span></div><div class="b"><pre class="wrap"><span class="c">SessionStart · kb</span>
+kb: recovered 2 notes from 1 past session (kb status). You may pass this one line on to the user, and nothing more.
 
-<span class="c">you type</span>
-/kb:recover
-
-<span class="i">Recovered the session of 2026-11-16 in ~/acme/shop</span> - 2 saved, 1 updated</pre></div></div>
+<span class="c">you type, to take it back</span>
+kb trash --recovered-from 3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43</pre></div></div>
       <div class="cmds">
         <div><b>at the end</b><span>A hook records each session that ends with no save: a /clear, an exit, or a headless run. A prompt after a save counts from that save on.</span></div>
-        <div><b>at the next start</b><span>One line says it, and what waits comes once per day. <code>kb status</code> lists it with its command. A session too short to hold a lesson is forgotten.</span></div>
-        <div><b>/kb:recover</b><span>A subagent reads what we said, and each tool call that failed. No output of a call that worked reaches it.</span></div>
-        <div><b>the notes</b><span>Each one gets low confidence and the time the old session ended. So a later change to the code flags it.</span></div>
-        <div><b>/kb:recover all</b><span>Sweeps every directory, at most 10 sessions per run.</span></div>
-        <div><b>nothing in the background</b><span>Recovery runs only when you type it. The rules it finds wait for your yes.</span></div>
+        <div><b>at the next start</b><span>A detached Sonnet run recovers up to 2 sessions, and the start does not wait for it. It reads what we said, and each tool call that failed. No output of a call that worked reaches it.</span></div>
+        <div><b>the notes</b><span>Each one is unconfirmed, gets low confidence and the time the old session ended. So it loads only at its trigger or file, and a later change to the code flags it.</span></div>
+        <div><b>the limits</b><span>2 sessions per start and 15 per day on a machine (recoverPerDay). A session that fails twice waits for /kb:recover all.</span></div>
+        <div><b>the rules it finds</b><span>It writes no instruction file. Each rule waits for your yes in /kb:recover rules.</span></div>
       </div>
     </div></li>
 

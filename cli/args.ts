@@ -29,14 +29,14 @@ export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
   search: { scope: "value", trash: "switch", check: "switch" },
   list: { scope: "value", trash: "switch" },
   scope: { "dry-run": "switch" },
-  trash: { scope: "value", auto: "switch" },
+  trash: { scope: "value", auto: "switch", "recovered-from": "value" },
   restore: { scope: "value" },
   delete: { scope: "value" },
   "empty-trash": { scope: "value" },
   audit: { file: "value", "no-wait": "switch" },
   saved: { ended: "value", check: "switch" },
   log: { since: "value" },
-  unsaved: { all: "switch", forget: "value" },
+  unsaved: { all: "switch", forget: "value", rules: "switch", "rules-done": "value" },
   serve: { port: "value", "no-open": "switch" },
 };
 

@@ -609,7 +609,7 @@ describe("kb-transcript", () => {
     const out = JSON.parse(r.out);
     // `ended` is the end that the file is of, for `kb saved --ended`.
     expect(out).toEqual({ file: recoverFile(store, "s1"), prompts: 1, chars: expect.any(Number), failed: 0, ended: "2020-01-01T00:00:00.000Z" });
-    expect(readFileSync(out.file, "utf8")).toBe(`# Session that ended 2020-01-01T00:00:00.000Z in ${repo}\n\nCommits in that directory since it ended:\n${first} init\n\nNotes that an earlier /kb:recover of this session saved:\nnone\n\n## user\n\nFix the login bug\n\n## agent\n\nThe cookie had no SameSite.\n`);
+    expect(readFileSync(out.file, "utf8")).toBe(`# Session that ended 2020-01-01T00:00:00.000Z in ${repo}\n\nCommits in that directory since it ended:\n${first} init\n\nNotes that an earlier recovery of this session saved:\nnone\n\n## user\n\nFix the login bug\n\n## agent\n\nThe cookie had no SameSite.\n`);
     expect(statSync(out.file).mode & 0o777).toBe(0o600);
     expect(statSync(dirname(out.file)).mode & 0o777).toBe(0o700);
     // .state/ is never committed.
@@ -655,7 +655,7 @@ describe("kb-transcript", () => {
 
     const text = readFileSync(JSON.parse(run(store, "s1").out).file, "utf8");
     expect(text).toContain(
-      `Notes that an earlier /kb:recover of this session saved:\n${retries} | The provider retries a webhook for 3 days\n${retired} (in the trash) | The old queue drops a job\nan-older-note | Title of an-older-note\n\n## user`,
+      `Notes that an earlier recovery of this session saved:\n${retries} | The provider retries a webhook for 3 days\n${retired} (in the trash) | The old queue drops a job\nan-older-note | Title of an-older-note\n\n## user`,
     );
   });
 
