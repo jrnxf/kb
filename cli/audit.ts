@@ -82,8 +82,6 @@ export interface Applied {
   id: string;
   /** The time of the Apply, as in its result. */
   at: string;
-  /** False when the Apply changed no note. */
-  wrote: boolean;
   /** Set before the Apply writes its first file, and cleared after its commit. An undo treats a pending receipt as any other. */
   pending?: true;
   notes: AppliedNote[];
@@ -324,7 +322,7 @@ export function auditData(store: Store, scope: string): AuditData {
 }
 
 /** An Apply can be taken back while it changed notes and nobody took it back yet. */
-export const canUndo = (applied: Applied | undefined) => applied !== undefined && applied.wrote && !applied.undone;
+export const canUndo = (applied: Applied | undefined) => applied !== undefined && !applied.undone;
 
 /** The result as the page gets it: with whether its Undo button shows, and what an undo did. */
 const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult => (applied?.at === result.at ? { ...result, applyId: applied.id, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : result);
@@ -416,10 +414,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   // A pick that changes no byte (a checked keep in the second of the last check) is no change.
   const rel = (path: string) => relative(store.home, path);
   const notes: AppliedNote[] = [];
-  const listed = new Set<string>();
   const add = (was: StoredNote, after: NoteFile) => {
-    if (listed.has(was.id)) return;
-    listed.add(was.id);
     const before = { path: rel(was.path), text: readFileSync(was.path, "utf8") };
     if (before.path !== after.path || before.text !== after.text) notes.push({ id: was.id, before, after });
   };
@@ -479,7 +474,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
 
   // An Apply that changes no byte keeps the receipt of the last Apply that did.
   if (notes.length > 0 || rules) {
-    const applied: Applied = { id: randomBytes(6).toString("hex"), at: result.at, wrote: true, notes, ...(instructions ? { instructions } : {}) };
+    const applied: Applied = { id: randomBytes(6).toString("hex"), at: result.at, notes, ...(instructions ? { instructions } : {}) };
     // The receipt goes first, marked pending. A crash at any later point leaves each file as it was
     // or as the Apply leaves it, and `kb audit undo` puts it back from the receipt.
     audit.applied = { ...applied, pending: true };

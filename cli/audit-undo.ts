@@ -10,7 +10,7 @@
 
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
-import { type Applied, type AppliedNote, type NoteFile, canUndo, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
+import { type Applied, type AppliedNote, type NoteFile, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type Store, type StoredNote, writeAtomic } from "./store.ts";
@@ -21,7 +21,7 @@ import { afterWrite, logWrites, nowIso } from "./write.ts";
 export class StaleApplyError extends KbError {}
 
 /** The receipt once it is used: it keeps no note text, so the notes of the Apply do not stay in the audits file. */
-const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, wrote: applied.wrote, notes: [], undone });
+const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, notes: [], undone });
 
 const inTrash = (state: NoteFile) => state.path.startsWith(`trash${sep}`);
 
@@ -40,7 +40,6 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (!audit || !applied) return nothing(`nothing to undo for ${scope}: kb has no Apply of its audit to take back`);
   if (applyId !== undefined && applyId !== applied.id) throw new StaleApplyError(`the Apply that this page shows is not the last Apply of ${scope}. Reload the page.`);
   if (applied.undone) return nothing(`nothing to undo for ${scope}: the last Apply was taken back at ${applied.undone.at}`);
-  if (!canUndo(applied)) return nothing(`nothing to undo for ${scope}: the last Apply, at ${applied.at}, changed no note`);
   refuseGitBusy(store, `undo the Apply of ${scope}`);
 
   const byId = new Map<string, StoredNote[]>();
