@@ -1,0 +1,128 @@
+// An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
+import { describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
+import { undoAudit } from "../cli/audit-undo.ts";
+import type { RepoInfo } from "../cli/scope.ts";
+import { Store } from "../cli/store.ts";
+import { tidyTrash, updateNote } from "../cli/write.ts";
+import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
+
+const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
+const RULES = "# Rules\n\n## Style\n";
+
+function setup() {
+  const store = tempStore();
+  sh(store.home, "git", "init", "-q", "-b", "main");
+  for (const id of ["a", "b", "c", "d"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
+  const file = join(tempDir(), "CLAUDE.md");
+  writeFileSync(file, RULES);
+  machineConfig(store, { globalInstructions: file, sync: false });
+  sh(store.home, "git", "add", "-A");
+  sh(store.home, "git", "commit", "-q", "-m", "init");
+  return { store, file };
+}
+
+const rewrite = (store: Store, id: string, body: string) => {
+  proposeAudit(store, { items: [{ id, action: "rewrite", why: "x", body }] }, GLOBAL);
+  return applyAudit(store, "global", { picks: [{ id, action: "rewrite" }] }).applyId!;
+};
+
+describe("an audit page or an undo that is out of date", () => {
+  test("a page loaded before a new proposal cannot approve the rule of the new proposal", () => {
+    const { store, file } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "promote", why: "x", rule: "- Use the original rule." }] }, GLOBAL);
+    const page = auditData(store, "global");
+    proposeAudit(store, { items: [{ id: "a", action: "promote", why: "x", rule: "- Use the replacement rule." }] }, GLOBAL);
+    const pick = { id: "a", action: "promote", file: page.cards[0]!.promote!.path };
+    expect(() => applyAudit(store, "global", { rev: page.rev, picks: [pick] })).toThrow(/changed after this page loaded/);
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(store.find("a")!.promoted_to).toBeUndefined();
+
+    // A page of the new proposal applies it, but only to the file that it showed.
+    const fresh = auditData(store, "global");
+    const other = join(tempDir(), "AGENTS.md");
+    writeFileSync(other, RULES);
+    machineConfig(store, { globalInstructions: other });
+    expect(() => applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path }] })).toThrow(/changed after this page loaded/);
+    machineConfig(store, { globalInstructions: file });
+    applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path }] });
+    expect(readFileSync(file, "utf8")).toContain("- Use the replacement rule.");
+  });
+
+  test("an older Apply waits for the undo of a newer Apply of the same note, and then undoes", () => {
+    const { store } = setup();
+    const original = readFileSync(store.find("a")!.path);
+    const first = rewrite(store, "a", "one");
+    const second = rewrite(store, "a", "two");
+    const third = rewrite(store, "a", "one");
+    expect(new Set([first, second, third]).size).toBe(3);
+
+    expect(() => undoAudit(store, null, first)).toThrow(new RegExp(`kb audit undo ${third}`));
+    expect(store.find("a")!.body).toBe("one");
+    expect(undoAudit(store, null, third).status).toBe("undone");
+    expect(() => undoAudit(store, null, first)).toThrow(new RegExp(`kb audit undo ${second}`));
+    expect(undoAudit(store, null, second).status).toBe("undone");
+    expect(undoAudit(store, null, first).status).toBe("undone");
+    expect(readFileSync(store.find("a")!.path)).toEqual(original);
+  });
+
+  test("two promotes of one rule, undone oldest first, take the rule out", () => {
+    const { store, file } = setup();
+    proposeAudit(store, { items: [{ id: "c", action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }] }, GLOBAL);
+    const first = applyAudit(store, "global", { picks: [{ id: "c", action: "promote" }] }).applyId!;
+    proposeAudit(store, { items: [{ id: "d", action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }] }, GLOBAL);
+    const second = applyAudit(store, "global", { picks: [{ id: "d", action: "promote" }] }).applyId!;
+
+    undoAudit(store, null, first);
+    // d still needs the rule.
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    undoAudit(store, null, second);
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
+  test("a pending Apply older than the trash keeps notes keeps its receipt and its trash file", () => {
+    const { store } = setup();
+    const before = readFileSync(store.find("b")!.path);
+    proposeAudit(store, { items: [{ id: "b", action: "trash", why: "x" }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "b", action: "trash" }] });
+    const path = store.statePath("audits.json");
+    const all = JSON.parse(readFileSync(path, "utf8"));
+    all.global.receipts[0] = { ...all.global.receipts[0], pending: true, at: daysAgo(40) };
+    writeFileSync(path, JSON.stringify(all));
+
+    tidyTrash(store, new Date(Date.now() + 40 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    expect(lastReceipt(readAudit(store, "global"))?.pending).toBe(true);
+    expect(JSON.parse(readFileSync(path, "utf8")).global.receipts).toHaveLength(1);
+    expect(store.find("b")?.trashed).toBe(true);
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(readFileSync(store.find("b")!.path)).toEqual(before);
+  });
+});
+
+describe("an edit while an Apply writes", () => {
+  test("a kb add that runs while an Apply writes waits for the lock, and its edit is not lost", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: ["a", "b"].map((id) => ({ id, action: "rewrite", why: "x", body: `the audit's body of ${id}` })) }, GLOBAL);
+    // A second Store is a second kb process: it does not share this one's hold on the lock.
+    const other = new Store(store.home);
+    other.gitLockWaitMs = 50;
+    const track = store.track.bind(store);
+    let edit: unknown = "not run";
+    store.track = (path: string) => {
+      track(path);
+      if (edit !== "not run") return;
+      try {
+        edit = updateNote(other, { id: "b", body: "the user's own body of b" }, { scope: null, head: null });
+      } catch (error) {
+        edit = error;
+      }
+    };
+    applyAudit(store, "global", { picks: ["a", "b"].map((id) => ({ id, action: "rewrite" })) });
+    // The edit waited for the lock and said so. It wrote nothing, so the user can run it again.
+    expect(String(edit)).toContain("another kb command holds the store");
+    expect(store.find("b")!.body).toBe("the audit's body of b");
+    expect(readAll(store).global!.receipts).toHaveLength(1);
+  });
+});

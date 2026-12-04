@@ -133,7 +133,7 @@ function Deck({ data }: { data: AuditData }) {
   const [pos, setPos] = useState(0);
   const [mode, setMode] = useState<Mode>(null);
   const applyPicks = useMutation({
-    mutationFn: (picks: Pick[]) => api.applyAudit(data.scope, toPicks(data.cards, picks)),
+    mutationFn: (picks: Pick[]) => api.applyAudit(data.scope, data.rev, toPicks(data.cards, picks)),
     onSuccess: (result) => {
       try {
         sessionStorage.removeItem(storageKey(data));

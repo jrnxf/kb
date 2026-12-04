@@ -63,7 +63,12 @@ export interface Audit {
   receipts?: Applied[];
   /** The token of the automatic run that wrote this proposal. Only that run applies it by itself. */
   auto?: string;
+  /** Random, one for each proposal. The page sends it with Apply, so a page of an older proposal cannot apply this one. */
+  rev?: string;
 }
+
+/** The page asked for an Apply or an undo that no longer fits the audit of the scope. The server answers 409. */
+export class StaleApplyError extends KbError {}
 
 /**
  * A note file: its path in the store (under notes/ or trash/), and its bytes in base64. An undo
@@ -116,16 +121,35 @@ const DAY_MS = 86_400_000;
 /** An audits file of an older kb has one receipt per scope, in `applied`. It becomes the list. */
 type Stored = Audit & { applied?: Applied };
 
+/** The audits file, with only the entries that have the shape of an audit. A file that another writer broke reads as empty. */
 const readRaw = (store: Store): Record<string, Stored> => {
+  let raw: unknown;
   try {
-    return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Stored>;
+    raw = JSON.parse(readFileSync(store.statePath(FILE), "utf8"));
   } catch {
     return {};
   }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const ok = (value: unknown): value is Stored => value !== null && typeof value === "object" && typeof (value as Stored).scope === "string" && Array.isArray((value as Stored).items);
+  return Object.fromEntries(Object.entries(raw).filter(([, value]) => ok(value))) as Record<string, Stored>;
 };
 
-/** A receipt lives as long as the trash keeps notes (`trashDays`): a note that an undo needs may be in the trash until then. */
-const expired = (store: Store, applied: Applied) => Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
+/** An Apply that stopped half way, or an undo that could not finish: its receipt is the only way back. */
+const unfinished = (applied: Applied) => applied.pending === true || applied.left !== undefined;
+
+/**
+ * A receipt lives as long as the trash keeps notes (`trashDays`): a note that an undo needs may be in the trash until then.
+ * An unfinished one lives until an undo finishes it, and keeps its notes in the trash (heldInTrash).
+ */
+const expired = (store: Store, applied: Applied) => !unfinished(applied) && Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
+
+/** The trash files of the unfinished receipts, as full paths. The trash keeps them until an undo finishes the receipt. */
+export function heldInTrash(store: Store): Set<string> {
+  const held = new Set<string>();
+  for (const audit of Object.values(readAll(store)))
+    for (const applied of audit.receipts ?? []) if (unfinished(applied)) for (const note of applied.notes) for (const file of [note.before, note.after]) held.add(join(store.home, file.path));
+  return held;
+}
 
 /**
  * What the audit of a scope is now, in one string: when it was proposed and when it was applied.
@@ -204,6 +228,10 @@ export function readAudit(store: Store, scope: string): Audit | undefined {
 /** A hash of the note's file. Any edit since the proposal changes it, also one made outside kb. */
 const rev = (note: StoredNote): string => createHash("sha256").update(readFileSync(note.path)).digest("hex").slice(0, 16);
 
+/** The revision of each active note of the scope now: what an agent that starts now reads. */
+export const noteRevs = (store: Store, scope: string): Record<string, string> =>
+  Object.fromEntries(store.notes().filter((n) => n.scope === scope).map((n) => [n.id, rev(n)]));
+
 /** The notes of the store that are active now, by id. */
 export const activeNotes = (store: Store) => new Map(store.notes().map((n) => [n.id, n]));
 
@@ -241,7 +269,7 @@ const text = (value: unknown, field: string, i: number): string | undefined => {
  * scope. `auto` is the token of the automatic run: it saves the proposal only while `may` says yes,
  * under the lock, so a user's proposal or picks of the meantime stay.
  */
-export function proposeAudit(store: Store, input: unknown, repo: RepoInfo, auto?: { token: string; may: (old: Audit | undefined) => string | undefined }): Audit {
+export function proposeAudit(store: Store, input: unknown, repo: RepoInfo, auto?: { token: string; may: (old: Audit | undefined) => string | undefined; read?: Record<string, string> }): Audit {
   const raw = input as { items?: unknown } | null;
   if (raw === null || typeof raw !== "object" || !Array.isArray(raw.items)) throw new KbError('kb audit propose reads {"items": [...]}, from --file <path> or on stdin');
   const scope = repo.scope ?? "global";
@@ -298,7 +326,8 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo, auto?
       ...(others.length > 0 ? { merge: others as string[] } : {}),
       ...(rule !== undefined ? { rule: rule.trim() } : {}),
       ...(section !== undefined ? { section: section.trim() } : {}),
-      revs: Object.fromEntries([id, ...(others as string[])].map((each) => [each, rev(active.get(each)!)])),
+      // A weekly proposal holds the revisions that its agent read, so a note that the user edited during the run drifts and stays as it is.
+      revs: Object.fromEntries([id, ...(others as string[])].map((each) => [each, auto?.read ? (auto.read[each] ?? "unread") : rev(active.get(each)!)])),
     };
   });
   if (items.length === 0) throw new KbError("the audit has no items. Say there is nothing to change instead.");
@@ -309,12 +338,17 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo, auto?
     const why = auto?.may(all[scope]);
     if (why) throw new KbError(why);
     const receipts = (all[scope]?.receipts ?? []).filter((each) => !each.undone);
-    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(receipts.length > 0 ? { receipts } : {}), ...(auto ? { auto: auto.token } : {}) };
+    const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), rev: newRev(), items, ...(receipts.length > 0 ? { receipts } : {}), ...(auto ? { auto: auto.token } : {}) };
     all[scope] = audit;
     writeAll(store, all);
     return audit;
   });
 }
+
+const newRev = () => randomBytes(8).toString("hex");
+
+/** The revision of a proposal. An audits file of an older kb has none, so its time stands in. */
+const revOf = (audit: Audit) => audit.rev ?? audit.created;
 
 /** What the page shows: each card with its note as it is now, and the index as it is now. */
 export function auditData(store: Store, scope: string): AuditData {
@@ -377,6 +411,7 @@ export function auditData(store: Store, scope: string): AuditData {
   return {
     scope: audit.scope,
     created: audit.created,
+    rev: revOf(audit),
     cards,
     // The page counts the hidden notes that this audit can give a line. The limit is characters, so it gets sizes, not places.
     index: { lines: budget.index.lines, hidden: budget.makeRoomFor.length, room: budget.room, others: budget.globalAudit ? 0 : budget.index.hidden - budget.makeRoomFor.length },
@@ -430,13 +465,20 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   const blocked = blockedBy(audit);
   if (blocked) throw new KbError(blocked);
   if (audit.result) throw new KbError("this audit is applied already. Run /kb:audit again for a new one.");
-  const picks = (input as { picks?: unknown } | null)?.picks;
+  const { picks, rev: shown } = (input ?? {}) as { picks?: unknown; rev?: unknown };
   if (!Array.isArray(picks)) throw new KbError('apply takes {"picks": [...]}');
+  // The page sends the revision of the proposal it showed. A newer proposal has other cards: the page applies none of them.
+  const stale = new StaleApplyError(`the audit of ${scope} changed after this page loaded. Reload the page, and pick again.`);
+  if (shown !== undefined && shown !== revOf(audit)) throw stale;
   const items = new Map(audit.items.map((item) => [item.id, item]));
   const active = activeNotes(store);
   const result: AuditResult = { at: nowIso(), rewritten: [], merged: [], trashed: [], kept: [], checked: [], requests: [], promoted: [] };
   const skipped: { id: string; why: string }[] = [];
-  const id = randomBytes(6).toString("hex");
+  // Unique among the receipts that kb keeps, so `kb audit undo <id>` names one Apply.
+  const ids = new Set(Object.values(all).flatMap((each) => (each.receipts ?? []).map((applied) => applied.id)));
+  let id: string;
+  do id = randomBytes(6).toString("hex");
+  while (ids.has(id));
   const done = new Set<string>();
   const now = nowIso();
   // The agent read the code at the head of the audit, so the hashes are of the files at that commit, not of the files now.
@@ -484,6 +526,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     const text = { ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}) };
     if (pick.rule !== undefined && (pick.action !== "promote" || typeof pick.rule !== "string" || !pick.rule.trim())) throw new KbError(`picks[${i}].rule: only a promote has it, and it must be text`);
     const rule = pick.action === "promote" ? (pick.rule ?? item.rule)!.trim() : undefined;
+    // A page approves a rule for the file it showed. The file of the scope may be another one now.
+    if (pick.action === "promote" && shown !== undefined && pick.file !== shortPath((target ??= instructionsFor(store, audit.scope, audit.root)).path)) throw stale;
     // New text reaches the synced store or the instructions file only without a secret in it.
     if (pick.action === "rewrite" || pick.action === "merge") rejectSecrets(text, `the new text of ${note.id}`);
     if (rule !== undefined) rejectSecrets({ rule }, `the rule of ${note.id}`);
@@ -544,9 +588,23 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     // A rule the file holds already is not added again: an Apply that failed after this write and
     // runs again must not add the same lines twice. A rule that an earlier promote of this Apply
     // added holds the notes of this promote too, so an undo leaves it while one of them is still moved to it.
+    // A rule that an earlier Apply added, and that no undo took back yet, now holds the notes of this
+    // promote too. This receipt gets a copy of its splice, so the undo of the last Apply that needs it takes it out.
+    const earlier = Object.values(all)
+      .flatMap((each) => each.receipts ?? [])
+      .filter((applied) => !applied.undone && applied.instructions?.written && applied.instructions.path === file.path)
+      .flatMap((applied) => applied.instructions!.splices);
+    const carried: Splice[] = [];
     for (const { rule, item, written } of promotes) {
       if (hasRule(content, rule!)) {
-        if (hasRule(original, rule!)) continue;
+        if (hasRule(original, rule!)) {
+          const from = earlier.find((splice) => hasRule(splice.inserted.join(""), rule!));
+          const ids = written.map((note) => note.id);
+          const same = from && carried.find((splice) => splice.inserted === from.inserted);
+          if (same) same.notes = [...new Set([...(same.notes ?? []), ...ids])];
+          else if (from) carried.push({ ...from, notes: ids });
+          continue;
+        }
         const holders = splices.filter((splice) => hasRule(splice.inserted.join(""), rule!));
         for (const splice of holders.length > 0 ? holders : splices) splice.notes = [...new Set([...(splice.notes ?? []), ...written.map((note) => note.id)])];
         continue;
@@ -555,10 +613,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
       splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/), notes: written.map((note) => note.id) });
       content = after;
     }
-    if (splices.length > 0) {
-      rules = { file, content };
-      instructions = { name: file.name, path: file.path, ...(file.create ? { created: true as const } : {}), splices };
-    }
+    if (splices.length > 0) rules = { file, content };
+    if (splices.length > 0 || carried.length > 0) instructions = { name: file.name, path: file.path, ...(file.create && splices.length > 0 ? { created: true as const } : {}), splices: [...carried, ...splices] };
   }
 
   for (const { pick, item, note, checked, written, leaving } of plan) {
@@ -615,7 +671,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   // The promote cards that the automatic Apply left wait for the user, as an open proposal.
   const waiting = auto ? audit.items.filter((item) => item.action === "promote" && live(item, activeNotes(store))) : [];
   if (waiting.length > 0) {
-    all[scope] = { scope, root: audit.root, head: audit.head, created: audit.created, items: waiting, ...(audit.receipts ? { receipts: audit.receipts } : {}) };
+    all[scope] = { scope, root: audit.root, head: audit.head, created: audit.created, rev: newRev(), items: waiting, ...(audit.receipts ? { receipts: audit.receipts } : {}) };
   } else {
     audit.result = result;
   }

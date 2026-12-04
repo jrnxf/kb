@@ -168,6 +168,8 @@ export function toPicks(cards: AuditCard[], picks: Pick[]): AuditPick[] {
     if (pick.request !== undefined) out.request = pick.request;
     if (pick.rule !== undefined) out.rule = pick.rule;
     if (pick.checked) out.checked = true;
+    // The file the card showed: Apply refuses to put the rule in another one.
+    if (pick.action === "promote" && card.promote) out.file = card.promote.path;
     return out;
   });
 }

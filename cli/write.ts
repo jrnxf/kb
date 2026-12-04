@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
-import { dropExpiredReceipts } from "./audit.ts";
+import { dropExpiredReceipts, heldInTrash } from "./audit.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -133,8 +133,13 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
 export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
   let written: { id: string; path: string; op?: string };
   if (!auto) {
-    const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
-    written = { id: note.id, path: store.writeNote(note) };
+    // Under the lock, from the read of the note to its write: an Apply or an undo that writes the note in between would lose this edit, or this edit theirs.
+    const held = store.withGitLock(() => {
+      const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
+      return { id: note.id, path: store.writeNote(note) };
+    });
+    if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
+    written = held;
   } else {
     const held = store.withGitLock(() => {
       const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
@@ -413,6 +418,8 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   const days = store.config().trashDays;
   const expired: StoredNote[] = [];
   let stamped = 0;
+  // A note that an unfinished Apply or undo needs stays until an undo finishes it.
+  const held = heldInTrash(store);
   for (const note of store.notes({ trashed: true })) {
     if (!note.trashed_at) {
       const { path, trashed: _trashed, ...rest } = note;
@@ -420,7 +427,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
       store.track(path);
       stamped++;
     // A conflict copy waits for the user: it holds an edit that no machine kept.
-    } else if (!note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
+    } else if (!note.conflict_of && !held.has(note.path) && clearsAt(note.trashed_at, days) <= now) expired.push(note);
   }
   let cleared: string[] = [];
   if (expired.length > 0) cleared = removeNotes(store, expired, `kb: clear ${expired.length} from the trash after ${days} days: ${expired.map((n) => n.id).join(" ")}`);

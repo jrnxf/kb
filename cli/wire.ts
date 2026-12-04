@@ -171,6 +171,8 @@ export type UndoOutcome = { status: "undone"; scope: string; applied: string; un
 export interface AuditData {
   scope: string;
   created: string;
+  /** The revision of the proposal. Apply sends it back, so a page of an older proposal applies nothing. */
+  rev: string;
   cards: AuditCard[];
   /**
    * The session index as it is now. hidden counts the notes that reach no session and that this
@@ -195,6 +197,8 @@ export interface AuditPick {
   request?: string;
   /** For promote: the user's own text for the rule. */
   rule?: string;
+  /** For promote: the path of the instruction file that the card showed. Apply refuses when the rule would go to another file. */
+  file?: string;
 }
 
 /** The result as named groups of note ids, in a fixed order. The CLI and the page both print it this way. */

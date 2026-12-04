@@ -13,15 +13,14 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { type Applied, type AppliedNote, type Audit, type NoteFile, bytesOf, findReceipt, lastReceipt, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
+import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, lastReceipt, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type NewFile, type Store, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
-/** The page asked to undo an Apply that kb no longer keeps for the scope. The server answers 409. */
-export class StaleApplyError extends KbError {}
+export { StaleApplyError };
 
 /** The receipt once it is used: it keeps no note text, so the notes of the Apply do not stay in the audits file. */
 const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, ...(applied.auto ? { auto: true as const } : {}), notes: [], undone });
@@ -73,6 +72,14 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   refuseGitBusy(store, `undo the Apply of ${scope}`);
   const receipts = audit.receipts!;
   const place = receipts.indexOf(applied);
+  // A newer Apply that is not taken back may have written a note of this one again, even to the
+  // bytes this one left. Its undo goes first: else this undo writes over it, and it cannot be taken back.
+  const mine = new Set(applied.notes.map((note) => note.id));
+  const newer = receipts.slice(place + 1).findLast((each) => !each.undone && each.notes.some((note) => mine.has(note.id)));
+  if (newer) {
+    const both = newer.notes.filter((note) => mine.has(note.id)).map((note) => note.id);
+    throw new KbError(`the newer Apply ${newer.id} changed ${both.join(", ")} too. Run kb audit undo ${newer.id} first, then undo ${applied.id}.`);
+  }
 
   const byId = new Map<string, Place[]>();
   for (const file of [...store.notes(), ...store.notes({ trashed: true })]) byId.set(file.id, [...(byId.get(file.id) ?? []), file]);

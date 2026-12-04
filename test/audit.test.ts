@@ -746,7 +746,7 @@ describe("the deck", () => {
 
   test("the meter counts by characters: a note that leaves makes room by the size of its line, and the hidden lines take it in rank order", () => {
     const note = (id: string, place: AuditNote["place"], chars: number): AuditNote => ({ ...card({}).note, id, place, chars });
-    const data = (cards: AuditCard[], hidden = [40, 30, 30]): AuditData => ({ scope: SCOPE, created: "", cards, index: { lines: 3, hidden: hidden.length, room: 5, others: 0 }, hidden: hidden.map((chars, i) => ({ id: `h${i}`, chars })) });
+    const data = (cards: AuditCard[], hidden = [40, 30, 30]): AuditData => ({ scope: SCOPE, created: "", rev: "r", cards, index: { lines: 3, hidden: hidden.length, room: 5, others: 0 }, hidden: hidden.map((chars, i) => ({ id: `h${i}`, chars })) });
     const short = card({ id: "short", note: note("short", "index", 20) });
     const long = card({ id: "long", note: note("long", "index", 80) });
     const keep: Pick = { action: "keep" };
@@ -781,7 +781,8 @@ describe("the deck", () => {
     expect(changes([moving, card({})], [{ action: "promote" }, { action: "keep" }])).toEqual({ changed: 3, total: 4 });
     expect(changes([moving], [{ action: "keep" }])).toEqual({ changed: 0, total: 3 });
     expect(summary([moving], [{ action: "promote", rule: "mine" }]).map((g) => g.label)).toEqual(["move to CLAUDE.md with your text"]);
-    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine" }]);
+    // The pick names the file that the card showed, so the Apply refuses a target that changed since.
+    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine", file: "~/dotfiles/AGENTS.md" }]);
   });
 
   test("trash on a card with several notes takes, counts and names every note on it", () => {
