@@ -8,14 +8,17 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { relative } from "node:path";
+import { type Journal, type JournalFile, clearJournal, perform, recover } from "./audit-journal.ts";
 import { budgetOf } from "./context.ts";
-import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
-import { KbError, type Note, validateNote } from "./note.ts";
+import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf } from "./instructions.ts";
+import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
+import { clearStaleCache } from "./stale.ts";
 import { type Store, type StoredNote, git, writeAtomic } from "./store.ts";
+import { kickSync } from "./sync.ts";
 import type { AuditAction, AuditCard, AuditData, AuditNote, AuditPick, AuditPromote, AuditResult, AuditUndone } from "./wire.ts";
-import { afterWrite, checkedHashes, logWrites, nowIso } from "./write.ts";
+import { checkedHashes, logWrites, nowIso } from "./write.ts";
 
 /** The card shows `why` as one short line, so it stays brief. */
 export const WHY_MAX = 140;
@@ -86,7 +89,7 @@ export interface Applied {
   wrote: boolean;
   /** The notes that the Apply changed, with their files before and after. */
   notes: AppliedNote[];
-  /** The lines that the Apply added to an instruction file, which the store's git does not hold. */
+  /** The rules that the Apply added to an instruction file, which the store's git does not hold. Each has only its lines and their neighbours. */
   instructions?: { name: string; path: string; created?: true; splices: Splice[] };
   /** Set by `kb audit undo`, once its commit exists. A second undo then has nothing to take back. */
   undone?: AuditUndone;
@@ -104,12 +107,56 @@ export function uncommitted(store: Store, paths: string[]): string[] {
 
 const FILE = "audits.json";
 
+const DAY_MS = 86_400_000;
+
+/** The audits of this machine. A receipt older than the trash keeps its notes is dropped: the texts in it are old, and its notes may be gone. */
 export function readAll(store: Store): Record<string, Audit> {
+  let all: Record<string, Audit>;
   try {
-    return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
+    all = JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
   } catch {
     return {};
   }
+  const limit = Date.now() - store.config().trashDays * DAY_MS;
+  for (const audit of Object.values(all)) if (audit.applied && Date.parse(audit.applied.at) < limit) delete audit.applied;
+  return all;
+}
+
+/** What an Apply or an undo sets in the audits once its commit exists. The journal keeps it until then. */
+export type Final = { kind: "apply"; scope: string; created: string; result: AuditResult; applied: Applied } | { kind: "undo"; scope: string; id: string; undone: AuditUndone };
+
+/** The receipt of an Apply that was taken back: it keeps no text, so the notes of the Apply do not stay in the audits file. */
+export const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, wrote: applied.wrote, notes: [], undone });
+
+/** Set the state that follows a commit. It also runs for a commit whose process stopped before it got here. */
+export function settle(store: Store, final: Final): void {
+  const all = readAll(store);
+  const audit = all[final.scope];
+  if (final.kind === "apply") {
+    // A newer proposal replaced the audit: the Apply stands, its result belongs to the old audit.
+    if (audit?.created === final.created) audit.result = final.result;
+    if (audit) audit.applied = final.applied;
+  } else if (audit?.applied?.id === final.id) {
+    audit.applied = used(audit.applied, final.undone);
+  }
+  writeAll(store, all);
+  clearStaleCache(store);
+}
+
+/**
+ * Run `fn` while this process holds the store's lock, from the first read to the last write: an
+ * Apply, an undo, a sync and every commit take turns. A journal that a stopped process left is
+ * settled first. Throws when the lock stays taken.
+ */
+export function exclusive<T>(store: Store, what: string, fn: () => T): T {
+  const box: { value?: T } = {};
+  const ran = store.withGitLock(() => {
+    recover<Final>(store, (final) => settle(store, final));
+    box.value = fn();
+    return true;
+  });
+  if (!ran) throw new KbError(`cannot ${what}: another kb command holds the store's lock. Try again in a moment.`);
+  return box.value as T;
 }
 
 export function writeAll(store: Store, audits: Record<string, Audit>): void {
@@ -303,8 +350,14 @@ const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResul
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.
  * A pick may only make a change its card allows: the page cannot trash a note that is not on a card.
+ * The command holds the store's lock from its first read to its last write, and a commit that git
+ * refuses puts every file back.
  */
 export function applyAudit(store: Store, scope: string, input: unknown): AuditResult {
+  return exclusive(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
+}
+
+function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   const all = readAll(store);
   const audit = all[scope];
   if (!audit) throw new KbError(`no audit for ${scope}`);
@@ -387,11 +440,13 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
   // whose rule is not in the file would reach no session at all.
   const promotes = plan.filter((p) => p.pick.action === "promote");
   const splices: Splice[] = [];
+  let instruction: Journal["instruction"];
   let instructions: Applied["instructions"];
   if (promotes.length > 0) {
     const file = target!;
     checkWritable(file);
-    let content = readInstructions(file);
+    const original = readInstructions(file);
+    let content = original;
     // A rule the file holds already is not added again: an Apply that failed after this write and
     // runs again must not add the same lines twice.
     for (const { rule, item } of promotes) {
@@ -400,24 +455,44 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
       splices.push(spliceOf(content, after));
       content = after;
     }
-    writeInstructions(file, content);
-    if (splices.length > 0) instructions = { name: file.name, path: file.path, ...(file.create ? { created: true as const } : {}), splices };
+    if (splices.length > 0) {
+      instruction = { path: file.path, before: file.create ? null : original, after: content };
+      instructions = { name: file.name, path: file.path, ...(file.create ? { created: true as const } : {}), splices };
+    }
   }
 
-  const trash = (note: StoredNote) => store.move(note, true, now);
-  for (const { pick, item, note, checked, written, leaving } of plan) {
-    for (const each of written) store.writeNote(each);
+  // Every file as the Apply leaves it, in memory. A note is written where its file is, also when a
+  // rename gave it a name that is not its id. A trash writes the file as `Store.move` does.
+  const rel = (path: string) => relative(store.home, path);
+  const files: JournalFile[] = [];
+  const afterOf = new Map<string, NoteFile>();
+  for (const { written } of plan) {
+    for (const note of written) {
+      const was = active.get(note.id)!;
+      const text = serializeNote(note);
+      files.push({ path: rel(was.path), before: beforeText.get(note.id)!, after: text });
+      afterOf.set(note.id, { path: rel(was.path), text });
+    }
+  }
+  const leaving = new Map(plan.flatMap((p) => p.leaving).map((note) => [note.id, note] as const));
+  for (const note of leaving.values()) {
+    const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
+    const text = serializeNote({ ...rest, trashed_at: now });
+    const to = rel(store.notePath(note, true));
+    files.push({ path: to, before: null, after: text }, { path: rel(note.path), before: beforeText.get(note.id)!, after: null });
+    afterOf.set(note.id, { path: to, text });
+  }
+
+  for (const { pick, item, note, checked, written, leaving: out } of plan) {
     switch (pick.action) {
       case "rewrite":
         result.rewritten.push(note.id);
         break;
       case "merge":
-        for (const other of leaving) trash(other);
         result.merged.push({ kept: note.id, trashed: item.merge! });
         break;
       case "trash":
-        for (const each of leaving) trash(each);
-        result.trashed.push(...leaving.map((each) => each.id));
+        result.trashed.push(...out.map((each) => each.id));
         break;
       case "ask":
         result.requests.push({ id: note.id, request: pick.request!.trim() });
@@ -429,17 +504,29 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
         (checked ? result.checked : result.kept).push(note.id);
     }
   }
-  audit.result = result;
   const trashed = [...result.merged.flatMap((m) => m.trashed), ...result.trashed];
-  const gone = new Set(trashed);
-  const notes: AppliedNote[] = [...touched.values()].map((note) => {
-    const path = gone.has(note.id) ? store.notePath(note, true) : note.path;
-    return { id: note.id, before: { path: relative(store.home, note.path), text: beforeText.get(note.id)! }, after: { path: relative(store.home, path), text: readFileSync(path, "utf8") } };
-  });
+  const notes: AppliedNote[] = [...touched.values()].map((note) => ({ id: note.id, before: { path: rel(note.path), text: beforeText.get(note.id)! }, after: afterOf.get(note.id)! }));
   const id = randomBytes(6).toString("hex");
-  audit.applied = { id, at: result.at, wrote: notes.length > 0, notes, ...(instructions ? { instructions } : {}) };
-  writeAll(store, all);
-  if (notes.length > 0) afterWrite(store, `kb: apply the audit of ${scope}\n\n${applyLine(id)}`);
+  const applied: Applied = { id, at: result.at, wrote: notes.length > 0, notes, ...(instructions ? { instructions } : {}) };
+  audit.result = result;
+  if (notes.length > 0) {
+    audit.applied = applied;
+    const trailer = applyLine(id);
+    const journal: Journal<Final> = { trailer, phase: "planned", files, ...(instruction ? { instruction } : {}), final: { kind: "apply", scope, created: audit.created, result, applied } };
+    let committed: boolean;
+    try {
+      ({ committed } = perform(store, journal, `kb: apply the audit of ${scope}\n\n${trailer}`));
+    } catch (error) {
+      throw new KbError(`cannot apply the audit of ${scope}: ${(error as Error).message}\nNothing changed. Apply again when the cause is gone.`);
+    }
+    writeAll(store, all);
+    clearJournal(store);
+    clearStaleCache(store);
+    if (committed) kickSync(store);
+  } else {
+    // An Apply that changed nothing leaves the receipt of the last one that did.
+    writeAll(store, all);
+  }
   logWrites(store, "update", [...result.rewritten, ...result.merged.map((m) => m.kept), ...result.promoted!]);
   logWrites(store, "trash", trashed);
   logWrites(store, "verify", result.checked);

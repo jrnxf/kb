@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { applyAudit, auditData, proposeAudit, readAudit } from "../cli/audit.ts";
 import { undoAudit, undoText } from "../cli/audit-undo.ts";
 import { readLog } from "../cli/log.ts";
-import { moveNotes, updateNote } from "../cli/write.ts";
+import { moveNotes, moveScope, updateNote } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
-import { kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
 // No newline at the end: Apply adds one, and the undo must give the file its bytes back.
@@ -71,11 +71,17 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
   });
 
-  test("an Apply that changed no note has nothing to undo", () => {
-    const { store } = setup();
-    proposeAudit(store, { items: [{ id: "a", action: "keep", why: "x" }] }, GLOBAL);
-    applyAudit(store, "global", { picks: [{ id: "a", action: "keep" }] });
-    expect(undoAudit(store, "global")).toMatchObject({ status: "nothing", reason: expect.stringContaining("changed no note") });
+  test("an Apply that changed no note keeps the receipt of the last Apply that did", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    putNote(store, { id: "x1", kind: "convention", body: "x1" });
+    proposeAudit(store, { items: [{ id: "x1", action: "keep", why: "x" }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "x1", action: "keep" }] });
+    expect(readAudit(store, "global")!.result).toBeDefined();
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(store.find("a")!.body.trim()).toBe("body of a");
+    expect(undoAudit(store, "global").status).toBe("nothing");
   });
 
   test("a sync that squashes the Apply into one commit, a later commit and a new proposal do not stop the undo", () => {
@@ -164,17 +170,17 @@ describe("kb audit undo", () => {
     expect(store.find("b")!.trashed_at).toBeUndefined();
   });
 
-  test("a note whose trash time ran out comes back from the receipt", () => {
-    const { store, picks } = setup();
+  test("a note that no file has the id of any more refuses the whole undo before any write", () => {
+    const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });
     rmSync(join(store.home, "trash/global/b.md"));
     sh(store.home, "git", "add", "-A");
     sh(store.home, "git", "commit", "-q", "-m", "clear the trash");
+    const applied = snapshot(store, file);
 
-    expect(undoAudit(store, "global").status).toBe("undone");
-    expect(store.find("b")!.trashed).toBeFalsy();
-    expect(store.find("b")!.body.trim()).toBe("body of b");
-    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(() => undoAudit(store, "global")).toThrow(/b \(no file has that id\)[\s\S]*Nothing changed/);
+    expect(snapshot(store, file)).toBe(applied);
+    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
   });
 
   test("a commit that a hook refuses puts every file back and keeps the receipt", () => {
@@ -295,5 +301,254 @@ describe("kb audit undo", () => {
     expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
     expect(store.find("r1")!.promoted_to).toBeUndefined();
     expect(kb(store, ["audit", "undo"], { cwd: root }).stdout).toContain("nothing to undo");
+  });
+});
+
+const PAUSE = join(import.meta.dir, "pause-git.ts");
+const BUSY = /another kb command holds the store's lock/;
+
+/** Start `kb audit undo` in its own process. It stops at the git call that `pause` names, until `go` runs. */
+async function pausedUndo(store: Store, pause: string, scope = "global") {
+  const dir = tempDir();
+  const mark = join(dir, "mark");
+  const release = join(dir, "release");
+  const child = Bun.spawn([process.execPath, "--preload", PAUSE, MAIN, "audit", "undo", scope], {
+    cwd: plain(),
+    env: { ...process.env, KB_HOME: store.home, KB_PAUSE: pause, KB_PAUSE_MARK: mark, KB_PAUSE_RELEASE: release },
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const until = Date.now() + 20_000;
+  while (!existsSync(mark)) {
+    if (child.exitCode !== null || Date.now() > until) {
+      child.kill();
+      throw new Error(`the undo ended without a stop at ${pause}:\n${await new Response(child.stderr).text()}${await new Response(child.stdout).text()}`);
+    }
+    await Bun.sleep(20);
+  }
+  return { child, go: () => writeFileSync(release, "") };
+}
+
+const subjects = (store: Store, count: number) => sh(store.home, "git", "log", `-${count}`, "--format=%B").trim();
+
+describe("kb audit undo with other work in the way", () => {
+  test("a stopped undo holds the lock: a second undo, a new Apply and a sync wait for it and do not overwrite", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "before:rev-parse:--git-path");
+    try {
+      store.gitLockWaitMs = 300;
+      expect(() => undoAudit(store, "global")).toThrow(BUSY);
+      putNote(store, { id: "x1", kind: "convention", body: "x1" });
+      proposeAudit(store, { items: [{ id: "x1", action: "trash", why: "x" }] }, GLOBAL);
+      expect(() => applyAudit(store, "global", { picks: [{ id: "x1", action: "trash" }] })).toThrow(BUSY);
+      // A sync takes this same lock around its rebase.
+      expect(store.withGitLock(() => true)).toBeUndefined();
+    } finally {
+      run.go();
+    }
+    expect(await run.child.exited).toBe(0);
+    expect(store.find("x1")!.trashed).toBeFalsy();
+    expect(store.find("a")!.body.trim()).toBe("body of a");
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+  });
+
+  test("an undo that stops after the file writes and before the commit is put right by the next one", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const id = readAudit(store, "global")!.applied!.id;
+    const run = await pausedUndo(store, "before:commit");
+    run.child.kill(9);
+    await run.child.exited;
+    run.go();
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(subjects(store, 1)).toContain(`kb-undo: ${id}`);
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(store.find("b")!.trashed).toBeFalsy();
+  });
+
+  test("an undo that stops after the commit is not repeated, so a rule that the user adds again stays", async () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const run = await pausedUndo(store, "after:commit");
+    run.child.kill(9);
+    await run.child.exited;
+    run.go();
+    writeFileSync(file, `${RULES}\n\n- Keep sentences short.\n`);
+
+    expect(undoAudit(store, "global").status).toBe("nothing");
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
+    expect(store.find("b")!.trashed).toBeFalsy();
+  });
+
+  test("an Apply that a hook refuses throws, puts every file back and leaves no result", () => {
+    const { store, file, picks } = setup();
+    const before = snapshot(store, file);
+    const hook = join(store.home, ".git/hooks/pre-commit");
+    mkdirSync(join(store.home, ".git/hooks"), { recursive: true });
+    writeFileSync(hook, "#!/bin/sh\necho refused by the hook >&2\nexit 1\n");
+    chmodSync(hook, 0o755);
+
+    expect(() => applyAudit(store, "global", { picks })).toThrow(/refused by the hook[\s\S]*Nothing changed/);
+    expect(snapshot(store, file)).toBe(before);
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(readAudit(store, "global")!.result).toBeUndefined();
+    expect(readAudit(store, "global")!.applied).toBeUndefined();
+  });
+
+  test("a staged and an unstaged change of .gitignore stay out of the undo commit and stay as they were", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const ignore = join(store.home, ".gitignore");
+    writeFileSync(ignore, `${readFileSync(ignore, "utf8")}staged-entry\n`);
+    sh(store.home, "git", "add", ".gitignore");
+    writeFileSync(ignore, `${readFileSync(ignore, "utf8")}unstaged-entry\n`);
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(sh(store.home, "git", "show", "--name-only", "--format=", "HEAD")).not.toContain(".gitignore");
+    expect(sh(store.home, "git", "diff", "--cached", "--name-only")).toBe(".gitignore");
+    expect(sh(store.home, "git", "diff", "--name-only")).toBe(".gitignore");
+    expect(sh(store.home, "git", "show", ":.gitignore")).toContain("staged-entry");
+    expect(sh(store.home, "git", "show", ":.gitignore")).not.toContain("unstaged-entry");
+  });
+
+  test("a note with a staged change of the user stops the undo, and the staged version stays", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const path = join(store.home, "notes/global/a.md");
+    writeFileSync(path, readFileSync(path, "utf8").replace("Title of a", "Title of a, staged"));
+    sh(store.home, "git", "add", "notes/global/a.md");
+    const applied = snapshot(store, file);
+
+    expect(() => undoAudit(store, "global")).toThrow(/notes\/global\/a\.md.*not committed/);
+    expect(snapshot(store, file)).toBe(applied);
+    expect(sh(store.home, "git", "show", ":notes/global/a.md")).toContain("staged");
+  });
+
+  test("a note that the user put back to its text before the Apply by hand, with no commit, stops the undo", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const path = join(store.home, "notes/global/a.md");
+    writeFileSync(path, readFileSync(path, "utf8").replace("the new body of a", "body of a"));
+    const applied = snapshot(store, file);
+
+    expect(() => undoAudit(store, "global")).toThrow(/notes\/global\/a\.md.*not committed/);
+    expect(snapshot(store, file)).toBe(applied);
+    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+  });
+
+  test("the CLI undo does not delete a note of the trash that expired, and makes one commit", () => {
+    const { store, picks } = setup();
+    putNote(store, { id: "old", kind: "convention", body: "old", trashed_at: daysAgo(40) }, true);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "an old trashed note");
+    applyAudit(store, "global", { picks });
+    const count = Number(sh(store.home, "git", "rev-list", "--count", "HEAD"));
+
+    const result = kb(store, ["audit", "undo", "global"]);
+    expect(result.code).toBe(0);
+    expect(existsSync(join(store.home, "trash/global/old.md"))).toBe(true);
+    expect(Number(sh(store.home, "git", "rev-list", "--count", "HEAD"))).toBe(count + 1);
+  });
+
+  test("a note that the user renamed after the Apply is found by its id", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    sh(store.home, "git", "mv", "notes/global/a.md", "notes/global/renamed-a.md");
+    sh(store.home, "git", "commit", "-q", "-m", "rename");
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(store.find("a")!.body.trim()).toBe("body of a");
+    expect(store.find("a")!.path).toContain("renamed-a.md");
+  });
+
+  test("a note that the user renamed before the Apply gets no second file, and the undo puts it back", () => {
+    const { store, picks } = setup();
+    sh(store.home, "git", "mv", "notes/global/a.md", "notes/global/renamed-a.md");
+    sh(store.home, "git", "commit", "-q", "-m", "rename");
+    applyAudit(store, "global", { picks });
+    expect(existsSync(join(store.home, "notes/global/a.md"))).toBe(false);
+    expect(readFileSync(join(store.home, "notes/global/renamed-a.md"), "utf8")).toContain("the new body of a");
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(readFileSync(join(store.home, "notes/global/renamed-a.md"), "utf8")).toContain("body of a");
+    expect(existsSync(join(store.home, "notes/global/a.md"))).toBe(false);
+  });
+
+  test("a note that the Apply trashed and a scope move took to a new scope comes back there, and its rule goes", () => {
+    const { store } = setup();
+    const scope = "example.com/team/app";
+    const moved = "example.com/team/next";
+    const root = tempRepo({ remote: `https://${scope}.git` });
+    putNote(store, { id: "r1", scope, kind: "convention", body: "r1" });
+    putNote(store, { id: "r2", scope, kind: "convention", body: "r2" });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "repo notes");
+    const repo = { scope, root, head: null };
+    proposeAudit(store, { items: [{ id: "r1", action: "trash", why: "x" }, { id: "r2", action: "promote", why: "x", rule: "- Name the module in each commit." }] }, repo);
+    applyAudit(store, scope, { picks: [{ id: "r1", action: "trash" }, { id: "r2", action: "promote" }] });
+    moveScope(store, scope, moved);
+
+    expect(undoAudit(store, scope).status).toBe("undone");
+    expect(store.find("r1")!.trashed).toBeFalsy();
+    expect(store.find("r1")!.scope).toBe(moved);
+    expect(existsSync(join(store.home, "trash", moved, "r1.md"))).toBe(false);
+    expect(store.find("r2")!.promoted_to).toBeUndefined();
+    expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+  });
+
+  test("a note that two files have the id of stops the whole undo and names both files", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const text = readFileSync(join(store.home, "notes/global/a.md"), "utf8");
+    writeFileSync(join(store.home, "notes/global/copy-of-a.md"), text);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "a copy");
+    const applied = snapshot(store, file);
+
+    const message = (() => {
+      try {
+        undoAudit(store, "global");
+        return "";
+      } catch (error) {
+        return (error as Error).message;
+      }
+    })();
+    for (const name of ["notes/global/a.md", "notes/global/copy-of-a.md", "Nothing changed"]) expect(message).toContain(name);
+    expect(snapshot(store, file)).toBe(applied);
+  });
+
+  test("a comment that the user put next to the check date stops the undo, so the retry cannot drop it", () => {
+    const { store, file, picks } = setup();
+    // The Apply of this note changes only its check date, and the user edits that same line.
+    const path = join(store.home, "notes/global/e.md");
+    applyAudit(store, "global", { picks });
+    const text = readFileSync(path, "utf8");
+    expect(text).toContain("last_verified");
+    writeFileSync(path, text.replace(/(last_verified: .*)\n/, "$1 # checked by hand\n"));
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "a comment");
+    const applied = snapshot(store, file);
+
+    expect(() => undoAudit(store, "global")).toThrow(/e[\s\S]*Nothing changed/);
+    expect(snapshot(store, file)).toBe(applied);
+    expect(readFileSync(path, "utf8")).toContain("# checked by hand");
+  });
+
+  test("the receipt of an undo keeps no text, and a receipt older than the trash is dropped", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(readAudit(store, "global")!.applied!.notes).toEqual([]);
+
+    const old = readAudit(store, "global")!;
+    old.applied = { ...old.applied!, at: daysAgo(31) };
+    writeFileSync(store.statePath("audits.json"), JSON.stringify({ global: old }));
+    expect(readAudit(store, "global")!.applied).toBeUndefined();
   });
 });

@@ -229,16 +229,25 @@ export function insertRule(content: string, rule: string, section?: string, cont
   return { content: out.join(""), above: lines.slice(Math.max(0, at - context), at), added: block };
 }
 
-/** One change to a file as a splice: whole lines, each with its own line end. `inserted` took the place of `removed`. */
+/**
+ * One rule that an Apply added to a file, as whole lines with their line ends, and the line right
+ * above and right below it. The store keeps nothing else of the file, so an undo takes out only a
+ * block that still has the lines of the rule and the same neighbours.
+ */
 export interface Splice {
-  removed: string[];
   inserted: string[];
+  /** The line above the rule. Missing when the rule is at the top of the file. */
+  above?: string;
+  /** The line below the rule. Missing when the rule is at the end of the file. */
+  below?: string;
+  /** The last line of the file had no line end, and the Apply gave it one. The undo takes it off again. */
+  eofAdded?: true;
 }
 
 /** The lines of a text, each with its line end, so the lines joined again are the text. */
 const linesOf = (text: string): string[] => text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 
-/** The one splice that turns `before` into `after`: the lines in the middle, once the lines both share at each end are cut off. */
+/** The splice that turns `before` into `after`: the lines in the middle, once the lines both share at each end are cut off. */
 export function spliceOf(before: string, after: string): Splice {
   const a = linesOf(before);
   const b = linesOf(after);
@@ -246,23 +255,44 @@ export function spliceOf(before: string, after: string): Splice {
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let end = 0;
   while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
-  return { removed: a.slice(start, a.length - end), inserted: b.slice(start, b.length - end) };
+  let inserted = b.slice(start, b.length - end);
+  const changed = a[start];
+  let eofAdded = false;
+  // A file with no line end at its last line: the Apply gave that line one, and the rule starts below it.
+  if (changed !== undefined && !changed.endsWith("\n") && start === a.length - 1 && inserted[0]?.startsWith(changed) && /^\r?\n$/.test(inserted[0].slice(changed.length))) {
+    eofAdded = true;
+    start++;
+    inserted = inserted.slice(1);
+  }
+  const above = start > 0 ? b[start - 1] : undefined;
+  const below = b[start + inserted.length];
+  return { inserted, ...(above !== undefined ? { above } : {}), ...(below !== undefined ? { below } : {}), ...(eofAdded ? { eofAdded: true as const } : {}) };
 }
 
 /**
  * Take the splices back, the last one first. A splice goes only where all of its inserted lines are
- * still in the file, whole and unchanged, one after the other, and only when that is the one place
- * in the file that has them. `left` counts the splices that did not go: an edited line, a line that
- * went, or lines that the file has twice.
+ * still in the file, whole and unchanged, one after the other, only when that is the one place in
+ * the file that has them, and only when the line above and the line below are the ones that the
+ * Apply saw. `left` counts the splices that did not go: an edited line, a line that went, lines that
+ * the file has twice, or a rule that the user moved next to other lines.
  */
 export function unsplice(content: string, splices: Splice[]): { content: string; undone: number; left: number } {
   let undone = 0;
-  for (const { removed, inserted } of [...splices].reverse()) {
+  const order = [...splices].reverse();
+  for (const [index, { inserted, above, below, eofAdded }] of order.entries()) {
+    // A line above that an earlier splice of the same Apply put there may be edited by the user. It still sits next to the run.
+    const earlier = new Set(order.slice(index + 1).flatMap((splice) => splice.inserted));
     const lines = linesOf(content);
     const at: number[] = [];
     if (inserted.length > 0) for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
     if (at.length !== 1) continue;
-    content = [...lines.slice(0, at[0]), ...removed, ...lines.slice(at[0]! + inserted.length)].join("");
+    const i = at[0]!;
+    const edgeAbove = i > 0 ? lines[i - 1] : undefined;
+    const aboveKept = edgeAbove === above || (above !== undefined && earlier.has(above) && edgeAbove !== undefined);
+    if (!aboveKept || lines[i + inserted.length] !== below) continue;
+    const kept = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];
+    if (eofAdded) kept[i - 1] = kept[i - 1]!.replace(/\r?\n$/, "");
+    content = kept.join("");
     undone++;
   }
   return { content, undone, left: splices.length - undone };

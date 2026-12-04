@@ -148,8 +148,6 @@ export interface AuditUndone {
   at: string;
   /** The notes that the Apply changed and the undo put back. */
   notes: string[];
-  /** Notes that the Apply changed and that are gone from the store now, such as a rewritten note that the user deleted. The undo leaves them. */
-  gone?: string[];
   /** The rule lines that Apply added to an instruction file: `removed` are out of it, `left` were not in it any more, so kb left them. */
   instructions?: { file: string; removed: number; left: number };
 }

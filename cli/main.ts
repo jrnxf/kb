@@ -86,9 +86,12 @@ const USAGE = `kb - a personal knowledge store for coding agents
   kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it: each
                                          note it changed goes back, a later edit of another part of a
                                          note stays, and one new commit holds it. The rules the Apply
-                                         added to an instruction file come out. An edit that overlaps
-                                         stops the undo and changes nothing. A second undo says there
-                                         is none
+                                         added to an instruction file come out, each only when its
+                                         lines and the two lines around them are as the Apply left
+                                         them. A note is found by its id, in any scope or in the trash.
+                                         An edit that overlaps, an edit that is not committed, or a note
+                                         with no file or with two files stops the undo and changes
+                                         nothing. A second undo says there is none
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
@@ -1064,7 +1067,8 @@ async function main(): Promise<number> {
     json = args.flags.has("json");
     const store = new Store();
     // A note whose time in the trash is up is gone before any command reads the store.
-    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {
+    // `kb audit undo` clears nothing: the commit of an undo holds only the files of the undo, not an unrelated note that expired.
+    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help") && !(command === "audit" && args.positional[0] === "undo")) {
       // Housekeeping must never stop the command, above all a restore or a delete.
       try {
         tidyTrash(store);

@@ -737,11 +737,6 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
         {result.undone && (
           <div className="mt-3 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
             <b className="font-semibold">Undone.</b> {result.undone.notes.length} {result.undone.notes.length === 1 ? "note is" : "notes are"} as before the Apply.
-            {result.undone.gone && (
-              <p className="mt-1.5 text-[12.5px] text-muted-foreground">
-                {result.undone.gone.length} {result.undone.gone.length === 1 ? "note is" : "notes are"} gone from the store, so kb left {result.undone.gone.length === 1 ? "it" : "them"}: {result.undone.gone.join(", ")}
-              </p>
-            )}
             {result.undone.instructions && (
               <p className="mt-1.5 text-[12.5px] text-muted-foreground">
                 {result.undone.instructions.file}: took out {result.undone.instructions.removed} {result.undone.instructions.removed === 1 ? "rule" : "rules"} the Apply added

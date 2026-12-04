@@ -100,6 +100,25 @@ describe("unsplice", () => {
     expect(unsplice(longer, [splice])).toEqual({ content: longer, undone: 0, left: 1 });
   });
 
+  test("the old rule text that the user added as a fenced example is not taken out", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    // The user rewrote the rule, then pasted the old text into an example. Only the example has the old text now.
+    const example = after.replace("- Never use X.", "- Never use Y.").concat("\n```\n- Never use X.\n```\n");
+    expect(unsplice(example, [splice])).toEqual({ content: example, undone: 0, left: 1 });
+  });
+
+  test("an edited rule does not keep the rule that the Apply put below it", () => {
+    const one = insertRule(FILE, "- One more.", "style").content;
+    const two = insertRule(one, "- Other.", "other").content;
+    const splices = [spliceOf(FILE, one), spliceOf(one, two)];
+    const edited = two.replace("- One more.", "- One more, edited.");
+    const result = unsplice(edited, splices);
+    expect(result.undone).toBe(1);
+    expect(result.content).toContain("- One more, edited.");
+    expect(result.content).not.toContain("- Other.");
+  });
+
   test("the line endings of the file stay", () => {
     const crlf = FILE.replace(/\n/g, "\r\n");
     const after = insertRule(crlf, "- Never use X.", "style").content;
