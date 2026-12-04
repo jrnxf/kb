@@ -1157,22 +1157,26 @@ describe("session notices", () => {
       expect(mark.size).toBeUndefined();
     });
 
-    test("no mark after a checkpoint, from a subagent, from the agent of kb audit, or with no store", () => {
-      const store = tempStore();
-      const repo = tempRepo();
-      putNote(store, { id: "g" });
-      expect(kb(store, ["saved", "saved-one", "--json"]).json).toEqual({ session: "saved-one", recorded: true });
-      for (const reason of REASONS) {
+    // One test for each reason: all of them in one test took about 2.5 s alone and over 5 s on a busy machine.
+    for (const reason of REASONS) {
+      test(`no mark after a checkpoint, from a subagent, or from the agent of kb audit, with the reason ${reason}`, () => {
+        const store = tempStore();
+        const repo = tempRepo();
+        putNote(store, { id: "g" });
+        expect(kb(store, ["saved", "saved-one", "--json"]).json).toEqual({ session: "saved-one", recorded: true });
         end(store.home, endInput(repo, "saved-one", reason));
         end(store.home, { ...endInput(repo, "subagent", reason), agent_id: "agent-a1" });
         Bun.spawnSync([END], { cwd: plain(), env: { ...process.env, KB_HOME: store.home, [RUN_ENV]: "global" }, stdin: Buffer.from(JSON.stringify(endInput(repo, "audit-agent", reason))) });
-      }
-      // The log has the checkpoint, and each end of the saved session with the word that a checkpoint ran.
-      // A subagent and the agent of kb audit end no session.
-      expect(logged(store)).toEqual([{ ev: "checkpoint", session: "saved-one", scope: "global" }, ...REASONS.map((reason) => ({ ev: "ended", session: "saved-one", scope: "project", reason, checkpoint: true }))]);
-      expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
-      expect(runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout).not.toContain("ended with no /kb:save");
+        // The log has the checkpoint, and the end of the saved session with the word that a checkpoint ran.
+        // A subagent and the agent of kb audit end no session.
+        expect(logged(store)).toEqual([{ ev: "checkpoint", session: "saved-one", scope: "global" }, { ev: "ended", session: "saved-one", scope: "project", reason, checkpoint: true }]);
+        expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
+        expect(runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout).not.toContain("ended with no /kb:save");
+      });
+    }
 
+    test("an end with no store makes no store and no mark", () => {
+      const repo = tempRepo();
       const missing = join(tempDir(), "missing");
       expect(end(missing, endInput(repo, "x")).exitCode).toBe(0);
       expect(end(missing, {}).exitCode).toBe(0);
