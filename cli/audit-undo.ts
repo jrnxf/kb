@@ -42,7 +42,7 @@ interface Seen {
 }
 
 /** What the undo did to one note. `open` is a state the undo cannot settle: the receipt stays for the next undo. */
-type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string };
+type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string; noLinks?: true };
 
 export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
   return underLock(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
@@ -84,6 +84,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   };
 
   const open: AppliedNote[] = [];
+  const noLinks: string[] = [];
   for (const note of applied.notes) {
     const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if ("done" in outcome) {
@@ -93,6 +94,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     else {
       undone.kept.push({ id: note.id, why: outcome.open, open: true });
       open.push(note);
+      if (outcome.noLinks) noLinks.push(note.id);
     }
   }
 
@@ -114,7 +116,8 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (open.length > 0 || rulesLeft) {
     // The receipt stays, with only what is left, and a new Apply waits for it.
     const steps = [
-      ...(open.length > 0 ? [`settle the files of ${open.map((note) => note.id).join(", ")} so each id has one file`] : []),
+      ...(noLinks.length > 0 ? [`restore ${noLinks.join(", ")} by hand with kb restore ${noLinks.join(" ")}`] : []),
+      ...(open.length > noLinks.length ? [`settle the files of ${open.filter((note) => !noLinks.includes(note.id)).map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
     undone.left = `${steps.join(", and ")}, then run kb audit undo again.`;
@@ -181,7 +184,7 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
     // A file may appear at the target after the check: the restore never writes over it.
     const made = create(to, before);
     if (made === "taken") return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
-    if (made === "no-links") return { open: `this file system has no hard links, so ${where(one)} stays in the trash` };
+    if (made === "no-links") return { open: `this file system has no hard links, so ${where(one)} stays in the trash. Restore it by hand with kb restore ${note.id}, then run kb audit undo again`, noLinks: true };
     // A writer may change the copy that goes while the restore runs: then both copies stay, for the next undo.
     if (!still(one)) return { open: `${where(one)} changed while the undo ran, so it and ${note.before.path} both stay` };
     remove(one.file.path);

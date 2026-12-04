@@ -714,6 +714,12 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("no hard links") }] } });
     expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
+    expect(readAudit(store, "global")!.applied!.left).toBe("restore b by hand with kb restore b, then run kb audit undo again.");
+
+    expect(kb(store, ["restore", "b"]).code).toBe(0);
+    expect(undoAudit(store, "global")).toMatchObject({ undone: { notes: ["b"], kept: [] } });
+    expect(readFileSync(active, "utf8")).toBe(textOf(b.before));
+    expect(kb(store, ["audit", "undo"]).stdout).toContain("nothing to undo");
   });
 
   test("rules next to a rule that waits for a note with two files all wait, and none is named as moved", () => {
