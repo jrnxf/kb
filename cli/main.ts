@@ -74,7 +74,9 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          does it by itself, and kb status lists it with its undo
   kb trash --recovered-from <session-id> take back what a recovery of that session wrote: the notes it
                                          created go to the trash, and the notes it updated get their
-                                         old text back. A second run does only what is left
+                                         old text back. A created note that changed after the
+                                         recovery wrote it stays, and kb names it. A second run does
+                                         only what is left
   kb revert <id> <op>                    write back the exact bytes a note had before kb add --auto
                                          changed it. kb status prints the command. Refused when the
                                          note changed after that. A second run does nothing

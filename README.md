@@ -348,7 +348,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the
     digest line, and `kb trash --recovered-from <session>` in `kb status`. That command takes back
     that recovery and nothing else: each note it made goes to the trash, and each note it updated
-    gets its old text back with `kb revert`, the newest first. A second run does only what is
+    gets its old text back with `kb revert`, the newest first. A note it made goes to the trash
+    only while it holds the exact bytes the recovery wrote. kb keeps and names a note that you
+    edited or confirmed, or that a later write changed. A second run does only what is
     left. The list of a recovery is in `.state/recovered/`, and it goes after `trashDays`.
   - The run writes no instruction file. A rule that the old session stated waits in
     `.state/recover-rules/`, and `kb status` lists it for `/kb:recover rules`, which asks you.
