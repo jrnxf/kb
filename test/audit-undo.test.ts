@@ -752,6 +752,28 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readAudit(store, "global")!.applied!.undone).toBeDefined();
   });
 
+  test("a restore that finished before a crash is not redone over a later cut of the note", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const active = join(store.home, b.before.path);
+    const trash = join(store.home, b.after.path);
+    // The undo ends abruptly after the restore, before the copy in the trash goes.
+    const rm = ((path: fs.PathLike, ...rest: unknown[]) => {
+      if (path === trash) throw new Error("killed");
+      (realFs.rmSync as (...args: unknown[]) => void)(path, ...rest);
+    }) as typeof fs.rmSync;
+
+    expect(() => withFs({ rmSync: rm }, () => undoAudit(store, "global"))).toThrow("killed");
+    expect(readFileSync(active, "utf8")).toBe(textOf(b.before));
+    // The user then deletes the end of the restored note.
+    const cut = bytesOf(b.before).subarray(0, bytesOf(b.before).length - 4);
+    writeFileSync(active, cut);
+
+    undoAudit(store, "global");
+    expect(readFileSync(active).equals(cut)).toBe(true);
+  });
+
   test("a note restored by hand and cut short is the user's edit, not a restore that stopped", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
