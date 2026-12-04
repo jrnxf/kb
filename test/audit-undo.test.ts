@@ -734,7 +734,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("no hard links") }] } });
     expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
     const left = readAudit(store, "global")!.applied!.left!;
-    expect(left).toBe(`put b back with mv -n ${store.statePath("undo-b.md")} ${active}, then run kb audit undo again.`);
+    expect(left).toBe(`put b back with mv -n '${store.statePath("undo-b.md")}' '${active}', then run kb audit undo again.`);
 
     // The user runs the step as the receipt gives it. The copy has the receipt's bytes, so the next undo closes the receipt.
     sh(store.home, "sh", "-c", left.slice(left.indexOf("mv -n "), left.indexOf(", then")));

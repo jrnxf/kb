@@ -198,7 +198,7 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
       // trash date, and kb restore writes the note again. A move in the store's own file system puts the whole file there in one step.
       const copy = noLinkCopy(store, note.id);
       writeAtomic(copy, before);
-      return { open: `this file system has no hard links, so ${where(one)} stays in the trash`, step: `put ${note.id} back with mv -n ${shortPath(copy)} ${shortPath(to)}` };
+      return { open: `this file system has no hard links, so ${where(one)} stays in the trash`, step: `put ${note.id} back with mv -n ${quote(copy)} ${quote(to)}` };
     }
     // Another writer may replace the restored file before the trash copy goes: then the trash copy is the only copy of the note.
     if (read(to)?.equals(before) !== true) return { open: `${note.before.path} changed while the undo ran, so it and ${where(one)} both stay` };
@@ -213,6 +213,7 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
     if (B.length === 1 && A.length === 1) {
       if (!still(A[0]!)) return { kept: moved };
       remove(A[0]!.file.path);
+      store.track(B[0]!.file.path);
       return { done: "back" };
     }
     // A move that stopped half way, and a clone edited one copy before a sync merged both. The edited
@@ -224,6 +225,9 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
   }
   return { open: `${seen.length} files have this id: ${seen.map(where).join(", ")}` };
 }
+
+/** A path as one shell word. */
+const quote = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
 function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>, open: AppliedNote[]): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
