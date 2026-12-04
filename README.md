@@ -204,7 +204,10 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   and 3 anchors of one load. So the session can judge the note in place. kb shows them only when
   the file at the commit of the check has the hash that the check saved, and the file is text
   inside the checkout: a check of uncommitted code, a missing commit, a binary file, a symlink, a
-  file outside the checkout or a file over 256,000 characters gives no lines. A refusal by a
+  file outside the checkout or a file over 256,000 characters gives no lines. kb reads the file at
+  the commit as git stores it, with no filter, so a slow filter such as git-lfs never runs, and an
+  LFS file gives no lines. All the git reads of one hook stop after 300 ms. Then the note loads
+  with a line that says `kb show <id>` prints its lines. A refusal by a
   `stop:` note carries no lines, so it reads nothing from git. It says that `kb show <id>` prints
   them. `kb show` says it too, in the repo of the note, with up to 2,000 characters of lines, or a
   line that says it cannot show them (`changed_lines_unknown` in `--json`). The mark comes with what to do: read the code,

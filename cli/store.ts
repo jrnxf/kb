@@ -134,6 +134,21 @@ export function git(cwd: string, ...args: string[]): { ok: boolean; out: string 
   return { ok: result.ok, out: result.out.trim() };
 }
 
+/**
+ * git that is killed after `ms` milliseconds, for a hook that must answer in time. `late` says that
+ * the time ran out, so the caller can tell a slow git from a failed one. The output is as git wrote it.
+ */
+export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boolean; out: string; late: boolean } {
+  if (ms <= 0) return { ok: false, out: "", late: true };
+  try {
+    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env, timeout: Math.ceil(ms), killSignal: "SIGKILL" });
+    const late = result.exitedDueToTimeout === true;
+    return { ok: !late && result.exitCode === 0, out: late ? "" : result.stdout.toString(), late };
+  } catch {
+    return { ok: false, out: "", late: false };
+  }
+}
+
 /** git with its output as git wrote it, for output where a leading space counts. */
 function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string } {
   try {

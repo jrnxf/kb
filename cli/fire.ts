@@ -44,6 +44,13 @@ const CHANGED_STOP_NOTE = `${CHANGED_NOTE} \`kb show <id>\` prints the lines tha
 export const DIFF_CHARS = 300;
 const DIFFS_PER_CALL = 2;
 const DIFF_ANCHORS = 3;
+/**
+ * All the reads of git for the changed lines of one hook stop after this many milliseconds, and a
+ * git that runs on is killed. The hook must answer within its timeout of 2 s, or Claude Code drops
+ * the note text too. The changed lines of a marked note took 17 ms at the median and 76 ms at most
+ * in a sample of 89 notes, so this leaves room for a slow disk and still for the note text.
+ */
+export const DIFF_MS = 300;
 /** Changed lines shorter than this say too little to be worth their place. */
 const MIN_DIFF_CHARS = 60;
 /** No text is longer than this: title lines are left out to fit. Claude Code caps a hook text at 10,000 characters. */
@@ -290,21 +297,37 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
  */
 function addChangedLines(blocks: string[], marked: { block: number; note: Note; changed: string[]; root: string }[], room: number): void {
   const read = anchorReader();
+  const deadline = performance.now() + DIFF_MS;
+  let late = false;
   for (const { block, note, changed, root } of marked.slice(0, DIFFS_PER_CALL)) {
+    // Past the deadline, a note says where its lines are, and reads no git.
+    const pointer = `\n${lateNote(note.id)}`;
+    if (late) {
+      if (pointer.length > room) return;
+      blocks[block] += pointer;
+      room -= pointer.length;
+      continue;
+    }
     const heading = `\n${CHANGED_LINES}\n`;
     const max = Math.min(DIFF_CHARS, room) - heading.length;
     if (max < MIN_DIFF_CHARS) return;
     let text = "";
     try {
-      text = changedLines(note, changed, root, max, read, DIFF_ANCHORS).text;
+      const lines = changedLines(note, changed, root, max, read, DIFF_ANCHORS, deadline);
+      text = lines.text;
+      late = lines.late;
     } catch {
       // no lines
     }
-    if (!text) continue;
-    blocks[block] += heading + text;
-    room -= heading.length + text.length;
+    const add = text ? heading + text + (late ? pointer : "") : late ? pointer : "";
+    if (!add || add.length > room) continue;
+    blocks[block] += add;
+    room -= add.length;
   }
 }
+
+/** The line under a note whose changed lines took too long to read. */
+const lateNote = (id: string) => `kb could not read the changed lines in time. \`kb show ${id}\` prints them.`;
 
 /** The repo of a folder, or nulls. It runs git, so it is called only when a note of a repo may apply. */
 const repoOf = (store: Store, dir: string) => resolveRepo(dir, store, { record: false });

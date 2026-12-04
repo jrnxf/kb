@@ -255,7 +255,7 @@ describe("the changed lines come with the mark", () => {
     store.writeNote(legacy);
     edit(repo, "rows.length * rate", "rows.length * rate * 2");
     commit(repo, "double the total");
-    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000)).toEqual({ text: "", unknown: [] });
+    expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000)).toEqual({ text: "", unknown: [], late: false });
     edit(repo, "rows.push(row)", "rows.unshift(row)");
     expect(changedLines(legacy, ["src/ledger.ts"], repo, 2000).text).toBe("src/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
     // A binary file gives no lines.
@@ -263,7 +263,7 @@ describe("the changed lines come with the mark", () => {
     commit(repo, "a blob");
     const blob = store.find(add(store, repo, { title: "The blob", anchors: ["src/blob.bin"] }).json.id)!;
     writeFileSync(join(repo, "src/blob.bin"), "a\u0000c\n");
-    expect(changedLines(blob, ["src/blob.bin"], repo, 2000)).toEqual({ text: "", unknown: ["src/blob.bin"] });
+    expect(changedLines(blob, ["src/blob.bin"], repo, 2000)).toEqual({ text: "", unknown: ["src/blob.bin"], late: false });
   });
 
   test("a change too large to diff gives no lines, and a stop still refuses the command", () => {
@@ -307,6 +307,20 @@ describe("the changed lines come with the mark", () => {
     expect(fired.stop).toBe(true);
     expect(fired.text).toContain("`kb show <id>` prints the lines that changed.");
     expect(fired.text).not.toContain("The lines that changed");
+  });
+
+  test("a slow filter does not hold a load: the note and its lines come in time, from the blob as git stores it", () => {
+    const { repo, store } = fixture();
+    // A filter that takes 3 s on every read of a blob from git, as git-lfs can when it fetches.
+    writeFileSync(join(repo, ".gitattributes"), "*.ts filter=slow\n");
+    sh(repo, "git", "config", "filter.slow.smudge", "sleep 3; cat");
+    commit(repo, "a slow filter");
+    add(store, repo, { title: "Append pushes", kind: "gotcha", body: "Rows go to the end.", anchors: ["src/ledger.ts#append"] });
+    edit(repo, "rows.push(row)", "rows.unshift(row)");
+    const start = performance.now();
+    const text = afterRead(store, join(repo, "src/ledger.ts"), { session_id: "s1" })!.text;
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(text).toContain("Rows go to the end.\nThe lines that changed since the last check (- then, + now):\nsrc/ledger.ts#append:\n- rows.push(row);\n+ rows.unshift(row);");
   });
 
   test("a file that became a symlink to a file outside the checkout gives no lines", () => {

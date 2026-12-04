@@ -429,7 +429,7 @@ function cmdShow(store: Store, args: Args): Output {
   // The reader is about to act on the note, so this is the moment to say that its files changed.
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
-  let diff: ChangedLines = { text: "", unknown: [] };
+  let diff: ChangedLines = { text: "", unknown: [], late: false };
   if (!note.trashed && note.scope !== "global" && note.anchors.length > 0) {
     const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store, { record: false });
     if (repo.root && repo.scope === note.scope) changed = changedSinceCheck(note, repo.root);

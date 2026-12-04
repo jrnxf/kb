@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { maskToolText } from "./secrets.ts";
-import { git } from "./store.ts";
+import { git, gitWithin } from "./store.ts";
 
 /** An anchor's path, and its symbol after "#" or "". */
 export function splitAnchor(anchor: string): { path: string; symbol: string } {
@@ -129,7 +129,7 @@ export function hashAnchorsAt(anchors: string[], root: string, commit: string): 
   const texts = new Map<string, string | null>();
   return hashEach(anchors, (path) => {
     if (!texts.has(path)) {
-      texts.set(path, textAt(root, commit, path));
+      texts.set(path, textAt(root, commit, path, true));
     }
     return texts.get(path)!;
   });
@@ -195,19 +195,34 @@ export function lineDiff(before: string[], after: string[]): string[] | null {
 /** Git's mode of a symbolic link. Its blob is the target path, never the text that a checkout reads through it. */
 const SYMLINK_MODE = "120000";
 
+/** The time ran out for a read of git. The caller shows what it has, and no lines for the rest. */
+class Late extends Error {}
+
 /**
- * The text of a file at a commit, as a checkout gives it. null when the commit or the file is not
- * there, or the path leaves the repo, names a folder or is a symbolic link.
+ * The text of a file at a commit. null when the commit or the file is not there, or the path
+ * leaves the repo, names a folder, is a symbolic link or is over the read limit.
+ *
+ * With `filters` the text is the text a checkout gives, through the filters of the repo: a hash
+ * of it compares with a later load. Without them it is the blob as git stores it, and no filter
+ * runs: a filter can be slow (git-lfs fetches its file), and a hook cannot wait for it. An LFS
+ * file is then a short pointer whose hash is not the hash of the check, so it gives no lines.
+ * `deadline` (a `performance.now()` time) kills a git that runs past it, and throws Late.
  */
-function textAt(root: string, commit: string, path: string): string | null {
+function textAt(root: string, commit: string, path: string, filters: boolean, deadline = Infinity): string | null {
   const clean = samePath(path);
   if (clean === "" || clean.split("/").includes("..")) return null;
-  // "<mode> <type> <object>\t<path>": one entry, the path itself.
-  const entry = git(root, "ls-tree", "-z", commit, "--", clean);
+  const run = (...args: string[]) => {
+    if (deadline === Infinity) return git(root, ...args);
+    const result = gitWithin(root, deadline - performance.now(), ...args);
+    if (result.late) throw new Late();
+    return result;
+  };
+  // "<mode> <type> <object> <size>\t<path>": one entry, the path itself.
+  const entry = run("ls-tree", "-l", "-z", commit, "--", clean);
   const [info, named] = entry.ok ? entry.out.replace(/\0$/, "").split("\t") : [];
-  const [mode, type] = info ? info.split(" ") : [];
-  if (named !== clean || type !== "blob" || mode === SYMLINK_MODE) return null;
-  const shown = git(root, "cat-file", "--filters", `${commit}:${clean}`);
+  const [mode, type, object, size] = info ? info.split(/ +/) : [];
+  if (named !== clean || type !== "blob" || mode === SYMLINK_MODE || !object || Number(size) > READ_MAX_BYTES) return null;
+  const shown = filters ? run("cat-file", "--filters", `${commit}:${clean}`) : run("cat-file", "blob", object);
   return shown.ok && Buffer.byteLength(shown.out) <= READ_MAX_BYTES ? shown.out : null;
 }
 
@@ -226,6 +241,8 @@ function inCheckout(root: string, full: string): boolean {
 export interface ChangedLines {
   text: string;
   unknown: string[];
+  /** The deadline passed before every anchor was read. */
+  late: boolean;
 }
 
 /**
@@ -250,11 +267,12 @@ function sameAnchor(anchor: string): string {
  * for an anchor with a hash, the hash of that text must match. Else the anchor is in `unknown`:
  * a check of text that no commit holds, no commit, a binary or too large file, a symbolic link
  * at the commit, or a file that is outside the checkout once its links are followed. The text is cut at
- * `max` characters with "\n..." in them. Each anchor costs a git call, so the work stops when the
- * text is full or after `anchorsMax` anchors.
+ * `max` characters with "\n..." in them. The text at the commit is the blob as git stores it, with
+ * no filter. Each anchor costs two git calls, so the work stops when the text is full, after
+ * `anchorsMax` anchors, or at `deadline` (a `performance.now()` time) with `late` set.
  */
-export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHashes; verified_at_commit?: string }, changed: string[], root: string, max: number, read: AnchorReader = anchorReader(), anchorsMax = Infinity): ChangedLines {
-  const result: ChangedLines = { text: "", unknown: [] };
+export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHashes; verified_at_commit?: string }, changed: string[], root: string, max: number, read: AnchorReader = anchorReader(), anchorsMax = Infinity, deadline = Infinity): ChangedLines {
+  const result: ChangedLines = { text: "", unknown: [], late: false };
   if (max < 8) return result;
   const commit = note.verified_at_commit;
   const lines: string[] = [];
@@ -273,7 +291,18 @@ export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHa
       result.unknown.push(anchor);
       continue;
     }
-    const then = commit ? textAt(root, commit, path) : null;
+    let atCommit: string | null | Late;
+    try {
+      atCommit = commit ? textAt(root, commit, path, false, deadline) : null;
+    } catch (error) {
+      if (!(error instanceof Late)) throw error;
+      atCommit = error;
+    }
+    if (atCommit instanceof Late) {
+      result.late = true;
+      break;
+    }
+    const then = atCommit;
     const hash = note.anchor_hashes?.[anchor];
     const known = then !== null && then.length <= PREVIEW_MAX_CHARS && now.length <= PREVIEW_MAX_CHARS && !BINARY.test(then) && !BINARY.test(now) && (hash === undefined || hashText(then, symbol) === hash);
     // The secrets go before the diff, so a key over several lines is still seen whole.
