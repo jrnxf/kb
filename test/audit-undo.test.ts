@@ -631,4 +631,19 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(file, "utf8")).toBe(`${RULES}\n\n## Writing\n\n- Prefer plain words.\n`);
   });
 
+  test("an instruction path that became a link after the Apply is not written, and the rules wait", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const applied = readFileSync(file, "utf8");
+    const elsewhere = join(tempDir(), "CLAUDE.md");
+    writeFileSync(elsewhere, applied);
+    rmSync(file);
+    symlinkSync(elsewhere, file);
+
+    const outcome = undoAudit(store, "global");
+    expect(lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(readFileSync(elsewhere, "utf8")).toBe(applied);
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, error: expect.stringContaining(elsewhere.split("/").slice(-2).join("/")) }, left: expect.any(String) } });
+    expect(readAudit(store, "global")!.applied!.instructions?.splices).toHaveLength(2);
+  });
 });

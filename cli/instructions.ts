@@ -58,7 +58,8 @@ export function repoInstructions(root: string): InstructionsFile {
     if (!existsSync(full)) throw new KbError(`${name} in ${shortPath(root)} is a link to a file that does not exist. Fix the link or remove it.`);
     return { name, path: realpathSync(full), link };
   }
-  return { name: REPO_FILES[0]!, path: join(root, REPO_FILES[0]!), link: false, create: true };
+  // The path at the end of every link, as for a file that exists: an undo checks that the path still leads there.
+  return { name: REPO_FILES[0]!, path: join(realpathSync(root), REPO_FILES[0]!), link: false, create: true };
 }
 
 /**

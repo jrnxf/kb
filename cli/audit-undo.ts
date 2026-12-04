@@ -11,8 +11,8 @@
 // fine too. The undo finds each note by its id, in every scope and in the trash, so a renamed file
 // is found.
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type NoteFile, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
@@ -107,7 +107,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     // The receipt stays, with only what is left, and a new Apply waits for it.
     const steps = [
       ...(open.length > 0 ? [`settle the files of ${open.map((note) => note.id).join(", ")} so each id has one file`] : []),
-      ...(rulesLeft ? [`make ${shortPath(rules!.path)} a file that kb can read and write`] : []),
+      ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
     undone.left = `${steps.join(", and ")}, then run kb audit undo again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
@@ -190,6 +190,9 @@ function undoNote(store: Store, note: AppliedNote, files: StoredNote[], { write,
 
 /** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
 function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>, open: AppliedNote[]): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
+  // The receipt has the file at the end of every link. A link put at that path, or above it, since the Apply leads to another file: kb writes neither.
+  const elsewhere = resolvesTo(rules.path);
+  if (elsewhere !== rules.path) throw new KbError(`it leads to ${elsewhere === undefined ? "nothing" : shortPath(elsewhere)} now, not to the file that the Apply wrote`);
   const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
   // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
   if (applied.pending && !rules.written) {
@@ -209,6 +212,25 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   const ruleOf = (splice: Splice) => (splice.rule ?? splice.inserted).map((line) => line.trim()).find(Boolean) ?? "";
   const stayed = rules.splices.filter((splice) => held.includes(splice) || moved.includes(splice));
   return { report: { file: rules.name, removed, gone, kept: moved.length, ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) }, stayed };
+}
+
+/** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
+function resolvesTo(path: string): string | undefined {
+  try {
+    lstatSync(path);
+  } catch {
+    // Nothing at the path. A link in a folder above it still counts.
+    try {
+      return join(realpathSync(dirname(path)), basename(path));
+    } catch {
+      return path;
+    }
+  }
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The lines `kb audit undo` prints, and the page's message after an undo. */
