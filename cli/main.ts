@@ -13,7 +13,7 @@ import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./cont
 import { REPO_FILES, globalInstructions } from "./instructions.ts";
 import { MAX_NEIGHBORS, NOT_WRITTEN, type Neighbor, findNeighbors } from "./neighbors.ts";
 import { FORGET_WHYS, type ForgetWhy, type Logged, type NoteLog, VERDICTS, type Verdict, type Why, emptyNoteLog, idsWithHistory, lastActivity, logEvent, readLog, saysWorth, sessionOf, setActor, summarize } from "./log.ts";
-import { BODY_CHARS, CONFIDENCES, KINDS, KbError, byTrashedAt, type Note, isValidScope, titleId, titleKey, validateNote } from "./note.ts";
+import { BODY_CHARS, CONFIDENCES, KINDS, KbError, byTrashedAt, type Note, isValidScope, serializeNote, titleId, titleKey, validateNote } from "./note.ts";
 import { commitAt, resolveRepo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { searchNotes } from "./search.ts";
@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { dropRules, inProgress, knownScopes, placeOf, readClaim, recordInLedger, settleSaved, undoRecovery, waitingRules } from "./recovery.ts";
+import { dropRules, inProgress, knownScopes, placeOf, readClaim, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -302,7 +302,17 @@ function parseInput(text: string, expected: string): unknown {
   }
 }
 
+/**
+ * `kb add`. A write of a recovery holds the lock of the recovery lists from its list entry to the
+ * note write, so an undo never runs in between.
+ */
 function cmdAdd(store: Store, args: Args, text: string): Output {
+  // With no store, there is no unsaved session, and the write says so.
+  if (!args.flags.has("recovered-from") || !store.exists()) return addNote(store, args, text);
+  return withLedgerLock(store, () => addNote(store, args, text));
+}
+
+function addNote(store: Store, args: Args, text: string): Output {
   const input = parseInput(text, ADD_INPUT) as Record<string, unknown>;
   if (input === null || typeof input !== "object" || Array.isArray(input)) throw new KbError(`${ADD_INPUT}. The input is ${Array.isArray(input) ? "an array" : input === null ? "null" : `a ${typeof input}`}.`);
 
@@ -319,11 +329,12 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   // A fact from an earlier time, such as a session recovered later, is verified then and not now.
   const asOf = args.flags.has("as-of") ? asOfTime(String(args.flags.get("as-of")), clock) : mark ? asOfTime(mark.ended, clock) : undefined;
   // A recovery records each write in the old session, so a second recovery does not add it again,
-  // and in its list, so `kb trash --recovered-from` can take the whole recovery back.
-  const recovered = (id: string, change: "created" | "updated", op?: string) => {
+  // and in its list, so `kb trash --recovered-from` can take the whole recovery back. Both come
+  // before the write, with the receipt of it: a command that stops after the write is on the list.
+  const recovered = (id: string, change: "created" | "updated", receipt: { op: string } | { sha256: string }) => {
     if (from === undefined) return;
     recordRecovered(store, from, id);
-    recordInLedger(store, from, { id, change, ...(op ? { op } : {}) });
+    recordInLedger(store, from, { id, change, ...receipt });
   };
   // --auto: kb writes this note by itself, and no person read it first (Note.unconfirmed). So does a
   // recovery: nobody reads its notes before they are saved, and nobody can check an old conversation
@@ -352,10 +363,9 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
       };
     }
     if (mark) input.confidence = "low";
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer } } : {});
     // The undo writes the old bytes back, by the receipt that kb saved before the write. A trash
     // would lose the note that was there before. The list of a recovery keeps the operation id.
-    recovered(updated.id, "updated", updated.op);
+    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }) } : {});
     // A recovery says what it did in one line for the whole session, not one per note.
     const undo = auto && !mark && updated.op ? logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${updated.op}`) : [];
     return withLines(added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null), undo);
@@ -431,10 +441,11 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
     };
   }
 
+  // The hash of the exact bytes, so the undo trashes the note only while nobody changed it.
+  recovered(note.id, "created", { sha256: sha256(serializeNote(note)) });
   const path = store.writeNote(note);
   afterWrite(store, `kb: add ${note.id}`);
   logWrites(store, "add", [note.id], shown, from);
-  recovered(note.id, "created");
   // The note is new, so the trash takes it back and loses nothing.
   const undo = auto && !mark ? logDid(store, `Saved the new note "${note.title}" by itself.`, `kb trash ${note.id}`) : [];
   const where = noRepo ? [`${noRepoWhy(looked)}, so the note is global: it loads in every repo. That is right for a fact of every repo. For a fact of one repo, trash this note and run kb add inside the repo, or pass --repo <its directory>. Pass "scope": "global" to save a global note with no warning.`] : [];

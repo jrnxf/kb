@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
 import { readClaim, readLedger } from "../cli/recovery.ts";
@@ -156,4 +156,75 @@ describe("the automatic recovery", () => {
     lost(store, "s1", tempDir("kb-plain-"), "2026-01-05T10:00:00Z");
     expect(await start(store, "now", {})).toBe(true);
   }, 30_000);
+});
+
+describe("the undo of a recovery", () => {
+  const NEW = "the-build-of-s1-needs-a-flag";
+
+  // The undo must never trash what a person or a later write changed after the recovery.
+  test("keeps and names a new note that was edited, confirmed or updated by a later recovery", async () => {
+    const dir = tempDir("kb-plain-");
+    process.env.FAKE_RECOVER = "save";
+    const edits: [string, (store: Store) => void][] = [
+      ["edited", (store) => expect(kb(store, ["add"], { stdin: JSON.stringify({ id: NEW, body: "The user wrote this." }) }).code).toBe(0)],
+      ["confirmed", (store) => expect(kb(store, ["verdict", "helped", NEW, "--session", "now"]).code).toBe(0)],
+    ];
+    for (const [what, edit] of edits) {
+      const store = tempStore();
+      lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+      await runRecovery(store, { cwd: dir, by: "now" });
+      edit(store);
+      const text = JSON.stringify(store.find(NEW));
+      for (const round of [1, 2]) {
+        const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+        expect([what, round, undo.code]).toEqual([what, round, 1]);
+        expect(undo.stdout).toContain(`not taken back: ${NEW}: ${NEW} changed after the recovery wrote it`);
+        expect(JSON.stringify(store.find(NEW))).toBe(text);
+      }
+    }
+
+    // A later recovery updates the note. Its own undo gives the old text back, and then the first undo trashes it.
+    const store = tempStore();
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    await runRecovery(store, { cwd: dir, by: "now" });
+    lost(store, "s2", dir, "2026-01-06T10:00:00Z");
+    process.env.FAKE_RECOVER = "update";
+    process.env.FAKE_ID = NEW;
+    await runRecovery(store, { cwd: dir, by: "now" });
+    expect(store.find(NEW)!.body).toBe("The text of the recovery.");
+    expect(kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir }).code).toBe(1);
+    expect(store.find(NEW)!.trashed).toBeFalsy();
+    expect(kb(store, ["trash", "--recovered-from", "s2"], { cwd: dir }).code).toBe(0);
+    expect(kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir }).code).toBe(0);
+    expect(store.find(NEW)!.trashed).toBe(true);
+  });
+
+  // A write that stops between the list entry and the note must still be on the list, or the undo misses it.
+  test("a write that stops before its note lands is on the list, and the undo needs nothing for it", () => {
+    if (process.getuid?.() === 0) return; // root writes in a read-only folder
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    putNote(store, { id: "existing", body: "The text before." });
+    const notes = join(store.home, "notes", "global");
+    mkdirSync(notes, { recursive: true });
+    const add = (input: object) => kb(store, ["add", "--recovered-from", "s1"], { cwd: dir, stdin: JSON.stringify(input) });
+    chmodSync(notes, 0o500);
+    try {
+      expect(add({ title: "A fact of the old session", kind: "decision", scope: "global", new: true, body: "It holds." }).code).toBe(1);
+      expect(add({ id: "existing", body: "The text of the recovery." }).code).toBe(1);
+    } finally {
+      chmodSync(notes, 0o700);
+    }
+    expect(store.find("a-fact-of-the-old-session")).toBeUndefined();
+    expect(store.find("existing")!.body).toBe("The text before.");
+    expect(readLedger(store, "s1")!.entries.map((e) => [e.id, e.change])).toEqual([
+      ["a-fact-of-the-old-session", "created"],
+      ["existing", "updated"],
+    ]);
+    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    expect(undo.code).toBe(0);
+    expect(store.find("existing")!.body).toBe("The text before.");
+    expect(readLedger(store, "s1")!.entries.every((e) => e.done)).toBe(true);
+  });
 });

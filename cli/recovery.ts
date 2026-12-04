@@ -8,13 +8,13 @@
 // Nothing here is synced: a recovery is of a transcript on this machine.
 
 import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { logEvent } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
 import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, sessionFile, unsavedSession } from "./session.ts";
-import { type Store, writeAtomic } from "./store.ts";
+import { type Store, withLock, writeAtomic } from "./store.ts";
 import { moveNotes, nowIso, revertChange } from "./write.ts";
 
 /**
@@ -47,6 +47,11 @@ export interface LedgerEntry {
   change: "created" | "updated";
   /** For an update: what `kb revert` takes to write back the text from before it. */
   op?: string;
+  /**
+   * For a new note: the SHA-256 of the exact bytes that the recovery wrote. The undo trashes the
+   * note only while the file holds those bytes, so an edit, a confirm or a later write stays.
+   */
+  sha256?: string;
   at: string;
   /** Taken back by `kb trash --recovered-from`. */
   done?: true;
@@ -61,9 +66,26 @@ export interface Ledger {
 
 export const readLedger = (store: Store, session: string) => readFile<Ledger>(sessionFile(store, LEDGERS, session));
 
+/** The hash that a list entry keeps of the bytes of a note. */
+export const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
 /**
- * Add one write of a recovery to the list of its session. `kb add --recovered-from` calls it after
- * the write. A note that the recovery wrote before keeps its first entry, and an update adds its own.
+ * Run `fn` while this process holds the lock of the recovery lists. `kb add --recovered-from` holds
+ * it from the list entry to the note write, and the undo holds it for its whole run, so an undo
+ * never reads a list between an entry and its write. Inside it, a write takes the git lock: the
+ * order is always this lock first, then the git lock.
+ */
+export function withLedgerLock<T>(store: Store, fn: () => T): T {
+  const result = withLock(store.statePath("recover-ledger-lock"), () => ({ value: fn() }), { waitMs: 10_000, staleMs: 600_000 });
+  if (result === undefined) throw new KbError("another kb command holds the list of a recovery, so kb changed nothing. Try again.");
+  return result.value;
+}
+
+/**
+ * Add one write of a recovery to the list of its session. `kb add --recovered-from` calls it under
+ * the lock of the lists, before it writes the note: a write that stops half way is still on the
+ * list, and the undo sees that its note never landed. A note that the recovery wrote before keeps
+ * its first entry, and an update adds its own.
  */
 export function recordInLedger(store: Store, session: string, entry: Omit<LedgerEntry, "at">): void {
   const ledger = readLedger(store, session) ?? { session, entries: [] };
@@ -82,14 +104,24 @@ export interface Undo {
   refused: { id: string; why: string }[];
 }
 
+/** Why the undo keeps a new note. */
+const keptNew = (id: string) => `${id} changed after the recovery wrote it (an edit, a confirm or a later write), so kb keeps it. \`kb show ${id}\` prints it, and \`kb trash ${id}\` trashes it.`;
+
 /**
  * Take back what the recovery of one session wrote, and nothing else: each note it created goes to
  * the trash, and each note it updated gets its old text back through `kb revert`, the newest first.
- * A note that it created and then updated goes to the trash whole. Each step is marked when it is
- * done, so a second run does only what is left. A revert that would lose a later change is refused,
- * and the entry stays for a later run.
+ * A new note goes to the trash only while its file holds the exact bytes that the recovery wrote.
+ * So a note that it created and then updated gets the text of the create back first, then goes to
+ * the trash. A note that somebody changed since stays, and the undo names it. So does a revert
+ * that would lose a later change. A write whose note never landed (the command stopped between
+ * the entry and the write) needs nothing. Each step is marked when it is done, so a second run
+ * does only what is left. Runs under the lock of the lists.
  */
 export function undoRecovery(store: Store, session: string): Undo {
+  return withLedgerLock(store, () => undoUnlocked(store, session));
+}
+
+function undoUnlocked(store: Store, session: string): Undo {
   const ledger = readLedger(store, session);
   if (!ledger || ledger.entries.length === 0) {
     const days = store.config().trashDays;
@@ -103,22 +135,29 @@ export function undoRecovery(store: Store, session: string): Undo {
       if (!result.before.includes(entry.id)) result.before.push(entry.id);
       continue;
     }
-    // The trash takes back the whole note, with each update of the same recovery.
-    if (entry.change === "updated" && created.has(entry.id)) {
-      entry.done = true;
-      continue;
-    }
     const note = store.find(entry.id);
     try {
       if (entry.change === "created") {
-        // A note that is in the trash already, or that the user deleted, needs nothing.
+        // A note that is in the trash already, that the user deleted, or that never landed needs nothing.
         if (note && !note.trashed) {
+          if (!entry.sha256) throw new KbError(`the recovery kept no receipt of ${entry.id}, so kb keeps it. \`kb trash ${entry.id}\` trashes it.`);
+          let now: Buffer;
+          try {
+            now = readFileSync(note.path);
+          } catch {
+            throw new KbError(`kb could not read ${entry.id}, so it keeps it.`);
+          }
+          if (sha256(now) !== entry.sha256) throw new KbError(keptNew(entry.id));
           moveNotes(store, [entry.id], true);
           result.trashed.push(entry.id);
         } else result.before.push(entry.id);
+      } else if ((!note || note.trashed) && created.has(entry.id)) {
+        // The recovery made this note, and it is gone or in the trash: its update needs nothing.
+        result.before.push(entry.id);
       } else {
         if (!entry.op) throw new KbError("the recovery kept no old text of it");
-        // `kb revert`, as the command runs it: it refuses when the note changed after the recovery wrote it.
+        // `kb revert`, as the command runs it: it refuses when the note changed after the recovery
+        // wrote it, and says "done" when the file holds the old bytes, as when the write never landed.
         const { done } = revertChange(store, entry.id, entry.op, `kb: revert ${entry.id}, which a recovery of ${session} updated`);
         (done ? result.before : result.reverted).push(entry.id);
       }
@@ -129,7 +168,6 @@ export function undoRecovery(store: Store, session: string): Undo {
     }
     save();
   }
-  for (const entry of ledger.entries) if (entry.change === "updated" && created.has(entry.id)) entry.done = true;
   if (ledger.entries.every((e) => e.done)) ledger.undone ??= nowIso();
   save();
   return result;

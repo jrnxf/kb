@@ -125,9 +125,11 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * (Note.unconfirmed), with the session that wrote it. Under the git lock, from the read of the
  * file to the write, kb saves a receipt of the exact bytes before and after, and only then writes.
  * `op` names the receipt, which `kb revert` takes. When the receipt or the lock fails, nothing is written.
+ * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
+ * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
  * `confirm`: a person made the change, in the page, so it ends the mark.
  */
-export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false }: { auto?: { by?: string }; confirm?: boolean } = {}): { id: string; path: string; op?: string } {
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void } = {}): { id: string; path: string; op?: string } {
   let written: { id: string; path: string; op?: string };
   if (!auto) {
     const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
@@ -138,6 +140,7 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
       const before = readFileSync(existing.path);
       const after = Buffer.from(serializeNote(note), "utf8");
       const op = saveReceipt(store, note.id, before, after);
+      onReceipt?.(note.id, op);
       writeAtomic(existing.path, after);
       store.track(existing.path);
       return { id: note.id, path: existing.path, op };
