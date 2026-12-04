@@ -14,7 +14,7 @@ import { logEvent } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
-import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession } from "./session.ts";
+import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession, worthSize } from "./session.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
 import { moveNotes, nowIso, revertChange } from "./write.ts";
 
@@ -441,22 +441,40 @@ export interface Place {
   recoverable: boolean;
 }
 
-/** Where the notes of an unsaved session go, for the session or run that recovers it. */
+/**
+ * Where the notes of an unsaved session go, for the session or run that recovers it. A mark of an
+ * older kb has no scope, and this asks git for it: only the runner and `kb` call this, never a
+ * session start.
+ */
 export function placeOf(store: Store, session: UnsavedSession, known: Set<string> = new Set(knownScopes(store))): Place {
   const own = [session.cwd, session.root].find(isDir) ?? null;
   // A mark of an older kb has no scope. The directory still says it, while it is there.
   const scope = session.scope !== undefined ? (session.scope ?? "global") : own ? (resolveRepo(own, store, { record: false }).scope ?? "global") : null;
   const dir = own ?? (isDir(session.main) ? session.main : scope && scope !== "global" ? (repoRoot(store, scope) ?? null) : null);
-  return { scope, exists: isDir(session.cwd), dir, recoverable: scope !== null && (scope === "global" || dir !== null || known.has(scope)) };
+  return { scope, exists: isDir(session.cwd), dir, recoverable: canWrite(store, session, known) };
 }
+
+/**
+ * A note can be written for this session (`Place.recoverable`), with no git call. A directory of
+ * the session on disk is enough: whatever repo it is in, `kb add` can start its notes there.
+ */
+function canWrite(store: Store, session: UnsavedSession, known: Set<string>): boolean {
+  const own = [session.cwd, session.root].some(isDir);
+  if (session.scope === undefined) return own;
+  const scope = session.scope ?? "global";
+  return scope === "global" || own || isDir(session.main) || repoRoot(store, scope) !== undefined || known.has(scope);
+}
+
+/** The mark says the session is worth a recovery, also a mark of an older kb with a size and no `logged`. */
+export const worthIt = (mark: UnsavedSession): boolean => mark.logged === true || (mark.size !== undefined && worthSize(mark.size));
 
 /** The sessions that a session start may still recover: not the live one, maybe worth it, and not given up. */
 export function candidates(store: Store, marks: UnsavedSession[], session: string | undefined, now = Date.now()): UnsavedSession[] {
-  return marks.filter((mark) => mark.session !== session && (mark.logged || !mark.size) && !givenUp(readClaim(store, mark.session), now));
+  return marks.filter((mark) => mark.session !== session && (worthIt(mark) || !mark.size) && !givenUp(readClaim(store, mark.session), now));
 }
 
-/** The sessions that no note can be written for (`placeOf`). A session start does not try them; `kb status` lists them. */
+/** The sessions that no note can be written for (`placeOf`), with no git call. A session start does not try them; `kb status` lists them. */
 export function unrecoverable(store: Store, sessions: UnsavedSession[]): UnsavedSession[] {
   let known: Set<string> | undefined;
-  return sessions.filter((session) => !placeOf(store, session, (known ??= new Set(knownScopes(store)))).recoverable);
+  return sessions.filter((session) => !canWrite(store, session, (known ??= new Set(knownScopes(store)))));
 }

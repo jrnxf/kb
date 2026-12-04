@@ -315,7 +315,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   record keeps the repo id, the directory and the main checkout of the repo of that moment,
   because a finished run often loses its folder.
   - The new start of a session that a person watches (startup or `/clear`) starts a detached
-    process and does not wait for it (`hooks/recover-run.ts`). It measures the sessions that no
+    process and does not wait for it (`hooks/recover-run.ts`). The start reads only the marks and
+    asks git nothing about a past session, so a slow repo cannot hold it. The process measures the sessions that no
     start measured yet, then recovers up to 2 that are worth it: those of this checkout first,
     then those of other directories, the newest first. Each one is one headless Sonnet run
     (`claude -p --setting-sources ""`, so no plugin and no kb hook loads in it) with the prompt of

@@ -8,7 +8,7 @@
 
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
-import { candidates, givenUpSessions, unrecoverable, waitingRules } from "../cli/recovery.ts";
+import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
 import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
@@ -154,7 +154,7 @@ const unrecoverableKind: Kind = {
   part: "wait",
   find({ store, session, unsaved }) {
     if (store.config().recoverPerDay <= 0) return [];
-    return unrecoverable(store, candidates(store, unsaved(), session).filter((entry) => entry.logged)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
+    return unrecoverable(store, candidates(store, unsaved(), session).filter(worthIt)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
   },
 };
 

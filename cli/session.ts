@@ -40,7 +40,10 @@ export interface UnsavedSession {
   main?: string | null;
   /** Measured once by a later session start. */
   size?: SessionSize;
-  /** The log has the `unsaved` line of this session: a measure found it worth a recovery. */
+  /**
+   * The log has the `unsaved` line of this session: a measure found it worth a recovery. A mark of
+   * an older kb can have a size that is worth it and no `logged` (`worthSize`).
+   */
   logged?: true;
   /** The notes that a recovery of this session wrote: `kb add --recovered-from`. */
   notes?: string[];
@@ -294,6 +297,19 @@ function changeMark(store: Store, session: string, change: (mark: UnsavedSession
 
 /** The scope of a mark for the log. A mark with no scope names none. */
 const scopeOf = (mark: UnsavedSession) => (mark.scope !== undefined ? { scope: mark.scope ?? "global" } : {});
+
+/**
+ * A session under this floor has nothing to recover. The reader counts no slash command without
+ * arguments and no /kb:recover turn, so a session that only cleared, or only recovered another
+ * session, is under it. An autonomous run has one prompt and learns from its errors, so three
+ * failed tool calls are enough with any number of prompts. Parallel calls that fail are one, and
+ * a call that did not run is none: one error must not make a short run worth a recovery.
+ */
+const MIN_PROMPTS = 2;
+const MIN_CHARS = 3000;
+export const MIN_FAILED = 3;
+/** A measured session is worth a recovery. */
+export const worthSize = (size: SessionSize) => (size.prompts >= MIN_PROMPTS && size.chars >= MIN_CHARS) || (size.failed ?? 0) >= MIN_FAILED;
 
 /**
  * Record in its mark that a measure found the session worth a recovery, with the size when it was

@@ -391,7 +391,8 @@ export async function runRecovery(store: Store, { cwd, root = null, by, now = ne
     const marks = allUnsaved(store).filter((mark) => mark.session !== by);
     // The agent of a runner that died runs on. Past its deadline, it stops here, as a failed attempt.
     for (const mark of marks) stopOverdue(store, mark.session, now.getTime());
-    settle(store, marks.filter((mark) => !mark.size && !mark.logged), () => performance.now() - start < MEASURE_MS);
+    // A mark of an older kb with a size and no `logged` gets its log line here, as one with no size does.
+    settle(store, marks.filter((mark) => !mark.logged), () => performance.now() - start < MEASURE_MS);
     for (const { mark, place } of pickSessions(store, allUnsaved(store), { cwd, root, by, room, now: now.getTime() })) {
       const result = await recoverOne(store, mark, place, by);
       done.push({ session: mark.session, ...result });

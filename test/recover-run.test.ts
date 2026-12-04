@@ -225,6 +225,44 @@ describe("the automatic recovery", () => {
     lost(store, "s1", tempDir("kb-plain-"), "2026-01-05T10:00:00Z");
     expect(await start(store, "now", {})).toBe(true);
   }, 30_000);
+
+  // A mark of an older kb has no repo id, and git can be slow. A session start must not wait for it.
+  test("a session start asks git nothing about a past session", async () => {
+    const store = tempStore();
+    const old = tempDir("kb-plain-");
+    lost(store, "s1", old, "2026-01-05T10:00:00Z");
+    const mark = store.statePath("unsaved-s1.json");
+    const { scope: _, root: __, ...legacy } = JSON.parse(readFileSync(mark, "utf8"));
+    writeFileSync(mark, JSON.stringify({ ...legacy, logged: true }));
+    // A git that takes 5 seconds for the folder of that session.
+    const bin = tempDir("kb-bin-");
+    const real = Bun.which("git")!;
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *"${old}"*) sleep 5 ;; esac\nexec "${real}" "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const begin = performance.now();
+    const run = Bun.spawn([process.execPath, HOOK], {
+      stdin: Buffer.from(JSON.stringify({ source: "startup", session_id: "now", cwd: tempDir("kb-plain-") })),
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CLAUDE_CODE_ENTRYPOINT: "cli", KB_HOME: store.home, KB_RECOVER_AGENT: "/usr/bin/false" },
+    });
+    expect(await run.exited).toBe(0);
+    expect(performance.now() - begin).toBeLessThan(4000);
+  }, 30_000);
+
+  // A mark of an older kb has a size that is worth a recovery and no logged word. It must not wait forever.
+  test("a measured mark of an older kb is recovered by itself", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const mark = store.statePath("unsaved-s1.json");
+    const { scope: _, ...legacy } = JSON.parse(readFileSync(mark, "utf8"));
+    writeFileSync(mark, JSON.stringify({ ...legacy, size: { prompts: 3, chars: 5000, failed: 0 } }));
+    expect(wanted(store, "now")).toBe(true);
+    process.env.FAKE_RECOVER = "save";
+    expect((await runRecovery(store, { cwd: dir, by: "now" })).map((d) => [d.session, d.saved])).toEqual([["s1", true]]);
+    expect(readLog(store).some((e) => e.ev === "unsaved" && e.session === "s1")).toBe(true);
+  });
 });
 
 describe("the undo of a recovery", () => {
