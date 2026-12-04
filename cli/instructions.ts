@@ -248,12 +248,13 @@ export function spliceOf(before: string, after: string): Splice {
 /**
  * Take the splices back, the last one first. A splice goes only where its text is still in the file,
  * at its own place or else at the one other place that has the text. An edit around it does not
- * stop it. `left` counts the splices whose text is gone, which the user changed or removed.
+ * stop it. `left` counts the splices whose text is gone, or is at more than one other place.
  */
 export function unsplice(content: string, splices: Splice[]): { content: string; undone: number; left: number } {
   let undone = 0;
   for (const { at, removed, inserted } of [...splices].reverse()) {
-    const place = content.startsWith(inserted, at) ? at : content.indexOf(inserted);
+    const once = content.indexOf(inserted) === content.lastIndexOf(inserted);
+    const place = content.startsWith(inserted, at) ? at : once ? content.indexOf(inserted) : -1;
     if (inserted === "" || place === -1) continue;
     content = content.slice(0, place) + removed + content.slice(place + inserted.length);
     undone++;

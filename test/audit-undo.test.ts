@@ -132,7 +132,7 @@ describe("kb audit undo", () => {
 
     const result = kb(store, ["audit", "undo"], { cwd: root });
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("1 note is as they were");
+    expect(result.stdout).toContain("1 note is as it was");
     expect(result.stdout).toContain("CLAUDE.md: took out 1 rule");
     expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
     expect(store.find("r1")!.promoted_to).toBeUndefined();

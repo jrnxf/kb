@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { hasRule, insertRule } from "../cli/instructions.ts";
+import { hasRule, insertRule, spliceOf, unsplice } from "../cli/instructions.ts";
 
 const FILE = "# Rules\n\n## Style\n\n- One.\n- Two.\n\n## Tools\n\n- Three.\n";
 
@@ -72,5 +72,21 @@ describe("hasRule", () => {
 
   test("a line in a code block is not a rule", () => {
     expect(hasRule("## Ex\n\n```\n- a\n```\n", "- a")).toBe(false);
+  });
+});
+
+describe("unsplice", () => {
+  test("a rule that moved is taken out where it is now, when the file has it once", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const moved = `# Intro\n\n${after}`;
+    expect(unsplice(moved, [splice])).toEqual({ content: `# Intro\n\n${FILE}`, undone: 1, left: 0 });
+  });
+
+  test("a rule that moved is left when the file has its text more than once", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const moved = `# Intro\n\n- Never use X.\n\n${after}`;
+    expect(unsplice(moved, [splice])).toEqual({ content: moved, undone: 0, left: 1 });
   });
 });

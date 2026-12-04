@@ -116,7 +116,7 @@ export function undoAudit(store: Store, scope: string): UndoOutcome {
 export function undoText(outcome: UndoOutcome): string {
   if (outcome.status === "nothing") return outcome.reason;
   const { undone, scope } = outcome;
-  const lines = [`undid the Apply of the audit of ${scope} from ${outcome.applied}: ${undone.notes.length === 1 ? "1 note is" : `${undone.notes.length} notes are`} as they were`];
+  const lines = [`undid the Apply of the audit of ${scope} from ${outcome.applied}: ${undone.notes.length === 1 ? "1 note is as it was" : `${undone.notes.length} notes are as they were`}`];
   if (undone.instructions) {
     const { file, removed, left } = undone.instructions;
     lines.push(`${file}: took out ${removed} ${removed === 1 ? "rule" : "rules"} that the Apply added${left > 0 ? `, and left ${left} that changed or went since. Check the file.` : ""}`);
