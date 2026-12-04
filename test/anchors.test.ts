@@ -348,5 +348,6 @@ describe("the changed lines come with the mark", () => {
     expect(fired.stop).toBe(true);
     expect(fired.text.length).toBeLessThanOrEqual(OUTPUT_CHARS);
     expect(fired.text).toMatch(/\n\d+ more notes stop this command too, and did not fit here\. `kb log --session s1` lists them\./);
-  });
+    // 36 kb add runs take about 5 s, which is the default limit.
+  }, 30_000);
 });
