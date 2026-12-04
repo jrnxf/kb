@@ -174,7 +174,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   per day and checkout (a link to a directory is that directory). The part that kb did by itself
   comes at every new session, once: each start takes the log from the end of the last start of
   the same checkout, so two starts never count one action, and a start in another checkout
-  leaves the window alone. A start counts an action for good only when its output is written.
+  leaves the window alone. The first start of a checkout counts what kb did in the last week.
+  A start counts an action for good only when its output is written.
   A start that was killed first, that had no time left to wait for the lock (the hook has 5
   seconds), or whose line had no room for the action, gives it back, and the next start of the
   checkout counts it. A headless run, a subagent, a resume, a compaction and a fork get no
@@ -208,9 +209,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   note ids, never `--scope`. An unconfirmed note stays out of the session-start index and briefs.
   It loads at its trigger or anchored file and in a search. `kb verdict helped <id>` or
   `kb verify <id>` from another session confirms it, and so do an edit in `kb serve` and a checked
-  keep in an audit. The session that wrote the note cannot confirm it. Each such write shows in
-  `kb status` with one command that takes it back: `kb trash <id>` for a new note,
-  `kb restore <id>` for a trashed one, and `kb revert <id> <op>` for an update.
+  keep, a rewrite or a merge in an audit. The session that wrote the note cannot confirm it. Each
+  such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
+  note, `kb restore <id>` for a trashed one, and `kb revert <id> <op>` for an update.
 - **The undo of an update is by bytes.** Before kb writes an update by itself, it saves a receipt:
   the exact bytes of the file before, and the exact bytes it will write, under a random operation
   id. When the receipt cannot be saved, kb changes nothing. A revert writes the old bytes back
