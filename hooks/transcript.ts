@@ -7,8 +7,9 @@
 // `kb-transcript <session id>` (hooks/kb-transcript.ts) writes the result for /kb:recover.
 
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { maskKeys, maskSecrets, maskToolText } from "../cli/secrets.ts";
+import { commandAt, simpleCommands } from "../cli/trigger.ts";
 import { claudeConfigDir } from "./auto-memory.ts";
 
 /** How much a session holds. A later session start measures it once, and the mark keeps it. */
@@ -473,29 +474,38 @@ export function promptAfter(path: string, since: string): { offset?: number } | 
   return typed ? { offset: first } : null;
 }
 
-/** One kb command, with no other program in the same shell line. */
-const KB_CALL = /^\s*(kb|kb-transcript)(\s|$)/;
-/** The parts of a shell line: a list joined by `&&`, `||`, `;`, `|` or a new line. Quotes are not read, so a part can be cut short and count as work. */
-const shellParts = (command: string): string[] => command.split(/&&|\|\||;|\||\n/).filter((part) => part.trim() !== "");
-/** A shell line that runs only kb: every part of it is a kb command. */
-const onlyKb = (command: string): boolean => {
-  const parts = shellParts(command);
-  return parts.length > 0 && parts.every((part) => KB_CALL.test(part));
+/** The kb programs. */
+const KB_NAMES = new Set(["kb", "kb-transcript"]);
+const baseName = (word: string) => word.slice(word.lastIndexOf("/") + 1);
+/** The command word of a simple command, without its folder. */
+const nameOf = (words: string[]): string | undefined => {
+  const at = commandAt(words);
+  return at === -1 ? undefined : baseName(words[at]!);
 };
+/** The simple commands of a shell line that runs only kb, read with quotes. Null when any part runs another program. */
+const kbCommands = (command: string): string[][] | null => {
+  const commands = simpleCommands(command).filter((words) => words.length > 0);
+  return commands.length > 0 && commands.every((words) => KB_NAMES.has(nameOf(words) ?? "")) ? commands : null;
+};
+/** The files that a kb command line reads with --file, such as the draft of `kb add --file`. */
+const fileArgs = (commands: string[][]): string[] =>
+  commands.flatMap((words) =>
+    words.flatMap((word, i) => {
+      const value = word === "--file" ? words[i + 1] : word.startsWith("--file=") ? word.slice("--file=".length) : undefined;
+      return value && value !== "-" ? [value, resolve(value)] : [];
+    }),
+  );
 
 /**
- * A tool call that is part of a save, or a kb command: no new work to save. `kbLines` is each kb
- * shell line of the same stretch. A Write or an Edit of a file that one of them names, such as the
- * JSON draft of `kb add --file`, is a step of the save.
+ * A tool call that is part of a save, or a kb command: no new work to save. `later` holds the files
+ * that a kb command after this call reads with --file. A Write of one of them is the draft of the
+ * save. An Edit is always work, and so is a Write of a file that no later kb command reads.
  */
-const ownCall = (block: Block, kbLines: string[]): boolean => {
+const ownCall = (block: Block, later: Set<string>): boolean => {
   const input = block.input as { skill?: unknown; command?: unknown; file_path?: unknown } | undefined;
   if (block.name === "Skill") return typeof input?.skill === "string" && /(^|:)save$/.test(input.skill);
-  if (block.name === "Bash") return typeof input?.command === "string" && onlyKb(input.command);
-  if (block.name === "Write" || block.name === "Edit") {
-    const path = input?.file_path;
-    return typeof path === "string" && path !== "" && kbLines.some((line) => line.includes(path));
-  }
+  if (block.name === "Bash") return typeof input?.command === "string" && kbCommands(input.command) !== null;
+  if (block.name === "Write") return typeof input?.file_path === "string" && later.has(input.file_path);
   return false;
 };
 
@@ -560,14 +570,17 @@ export function workAfter(path: string, since: string, files: string[] = []): bo
   }
   if (!timed) return null;
   if (!before && start > 0) return true;
-  // A draft can come before the kb command that reads it, so the kb lines are known first.
+  if (typed) return true;
+  // A draft comes before the kb command that reads it, so the calls are read from the last one back.
   // The kb command that asks is not in the transcript yet, so it names its own file in `files`.
-  const kbLines = [...files, ...calls].flatMap((block) => {
-    if (typeof block === "string") return [block];
+  const later = new Set(files);
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const block = calls[i]!;
+    if (!ownCall(block, later)) return true;
     const command = (block.input as { command?: unknown } | undefined)?.command;
-    return block.name === "Bash" && typeof command === "string" && onlyKb(command) ? [command] : [];
-  });
-  return typed || calls.some((block) => !ownCall(block, kbLines));
+    if (block.name === "Bash" && typeof command === "string") for (const file of fileArgs(kbCommands(command) ?? [])) later.add(file);
+  }
+  return false;
 }
 
 /**
