@@ -13,17 +13,11 @@ import { canUndo, findApplyCommit, readAll, writeAll } from "./audit.ts";
 import { unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type Store, git } from "./store.ts";
-import type { AuditResult, AuditUndone, UndoOutcome } from "./wire.ts";
+import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
 /** A path of the store that holds a note. Every other file an Apply commits is generated, so a revert never takes it back. */
 const isNote = (path: string) => path.startsWith("notes/") || path.startsWith("trash/");
-
-/** Every note that the result says the Apply changed. */
-function changedNotes(result: AuditResult | undefined): string[] {
-  if (!result) return [];
-  return [...new Set([...result.rewritten, ...result.merged.flatMap((m) => [m.kept, ...m.trashed]), ...result.trashed, ...(result.promoted ?? []), ...result.checked])];
-}
 
 export function undoAudit(store: Store, scope: string): UndoOutcome {
   const all = readAll(store);
@@ -83,7 +77,7 @@ export function undoAudit(store: Store, scope: string): UndoOutcome {
   }
 
   // The lines of an instruction file that the Apply added. An edit around them does not matter. A line that was edited or removed stays as it is.
-  const undone: AuditUndone = { at: nowIso(), notes: changedNotes(audit!.result) };
+  const undone: AuditUndone = { at: nowIso(), notes: applied.notes ?? [] };
   if (instructions) {
     let left = instructions.splices.length;
     let removed = 0;
@@ -100,12 +94,9 @@ export function undoAudit(store: Store, scope: string): UndoOutcome {
   // Everything the revert changed goes into one commit, with the index of the notes as it is now.
   for (const path of notes) store.track(join(store.home, path));
   afterWrite(store, `kb: undo the apply of the audit of ${scope}`);
-  const result = audit!.result;
-  if (result) {
-    const back = new Set([...result.merged.flatMap((m) => m.trashed), ...result.trashed]);
-    logWrites(store, "restore", [...back]);
-    logWrites(store, "update", undone.notes.filter((id) => !back.has(id)));
-  }
+  const back = new Set(applied.trashed);
+  logWrites(store, "restore", [...back]);
+  logWrites(store, "update", undone.notes.filter((id) => !back.has(id)));
 
   applied.undone = undone;
   writeAll(store, all);

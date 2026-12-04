@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, proposeAudit, readAudit } from "../cli/audit.ts";
-import { undoAudit } from "../cli/audit-undo.ts";
+import { undoAudit, undoText } from "../cli/audit-undo.ts";
+import { readLog } from "../cli/log.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
 import { kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
@@ -91,6 +92,19 @@ describe("kb audit undo", () => {
     expect(store.find("later")).toBeDefined();
     expect(store.find("b")).toBeDefined();
     expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
+  test("after a new proposal, the undo still counts the notes and logs their restore and update", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    proposeAudit(store, { items: [{ id: "e", action: "keep", why: "x" }] }, GLOBAL);
+    const start = readLog(store).length;
+
+    const outcome = undoAudit(store, "global");
+    expect(undoText(outcome)).toContain("5 notes are as they were");
+    const writes = readLog(store).slice(start).filter((event) => event.ev === "write");
+    expect(writes.filter((event) => event.op === "restore").map((event) => event.note)).toEqual(["b"]);
+    expect(writes.filter((event) => event.op === "update").map((event) => event.note).sort()).toEqual(["a", "c", "d", "e"]);
   });
 
   test("a later edit of a note the Apply changed stops the undo, and nothing changes", () => {

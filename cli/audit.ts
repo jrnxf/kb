@@ -67,6 +67,10 @@ export interface Applied {
   wrote: boolean;
   /** The commit of the Apply, as it was found right after it. A sync can rewrite it, so an undo looks it up again by the line in its message. */
   commit?: string;
+  /** The notes that the Apply changed. A new proposal drops the result, so the undo reads them here. */
+  notes?: string[];
+  /** The notes of `notes` that the Apply put in the trash. */
+  trashed?: string[];
   /** The lines that the Apply added to an instruction file, which the store's git does not hold. */
   instructions?: { name: string; path: string; created?: true; splices: Splice[] };
   /** Set by `kb audit undo`. A second undo then has nothing to take back. */
@@ -402,7 +406,9 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
   }
   audit.result = result;
   const wrote = plan.some(({ pick, written }) => written.length > 0 || pick.action === "trash");
-  audit.applied = { at: result.at, wrote, ...(instructions ? { instructions } : {}) };
+  const trashed = [...result.merged.flatMap((m) => m.trashed), ...result.trashed];
+  const notes = [...new Set([...result.rewritten, ...result.merged.map((m) => m.kept), ...trashed, ...result.promoted!, ...result.checked])];
+  audit.applied = { at: result.at, wrote, notes, trashed, ...(instructions ? { instructions } : {}) };
   writeAll(store, all);
   if (wrote) {
     afterWrite(store, `kb: apply the audit of ${scope}\n\n${applyLine(scope, result.at)}`);
@@ -413,7 +419,7 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
     }
   }
   logWrites(store, "update", [...result.rewritten, ...result.merged.map((m) => m.kept), ...result.promoted!]);
-  logWrites(store, "trash", [...result.merged.flatMap((m) => m.trashed), ...result.trashed]);
+  logWrites(store, "trash", trashed);
   logWrites(store, "verify", result.checked);
   return withUndo(result, audit.applied);
 }
