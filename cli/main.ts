@@ -9,7 +9,7 @@ import { type ChangedLines, changedLines } from "./anchors.ts";
 import { openAudits, proposeAudit, readAudit } from "./audit.ts";
 import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
 import { rememberRepo, repoRoot } from "./repos.ts";
-import { buildBudget, buildContext, rank } from "./context.ts";
+import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
 import { REPO_FILES, globalInstructions } from "./instructions.ts";
 import { MAX_NEIGHBORS, NOT_WRITTEN, type Neighbor, findNeighbors } from "./neighbors.ts";
 import { FORGET_WHYS, type ForgetWhy, type Logged, type NoteLog, VERDICTS, type Verdict, type Why, emptyNoteLog, idsWithHistory, lastActivity, logEvent, readLog, saysWorth, sessionOf, setActor, summarize } from "./log.ts";
@@ -19,13 +19,15 @@ import { rejectSecrets } from "./secrets.ts";
 import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
-import { type UnsavedSession, allUnsaved, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
-import { CHANGED_LINES, CHANGED_MARK, changedAsk, changedUnknown, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
+import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
+import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
-import { afterWrite, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { windowOf } from "./window.ts";
+import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -88,13 +90,22 @@ const USAGE = `kb - a personal knowledge store for coding agents
   kb log [--session id] [--since days]   what the log of this machine says of each note: how often a
                                          session got it, opened it and judged it. With --session, the
                                          events of one session in time order. The log keeps 12 months
+  kb status [--repo .]                   what kb did by itself since the last session start, and what
+                                         waits for the user, each with the one command that does it or
+                                         takes it back. With --session, the window that session counted.
+                                         The session start gives one line of this: the part that kb did
+                                         at every new session, the part that waits at most once per day
+                                         for a checkout
   kb unsaved [--repo .]                  sessions here that ended with no checkpoint, and their transcripts.
                                          Never the session that asks
   kb unsaved --all                       those of every directory, newest first, with the count per
                                          project. Each has its scope, its directory, and if that is gone
   kb unsaved --forget <session-id>       stop reporting one of them, as it holds nothing to save
   kb scope [--repo .]                    print the scope id of a directory
-  kb scope move <old> <new> [--dry-run]  give every note of a scope, also in the trash, a new repo id
+  kb scope move <old> <new> [--dry-run]  give every note of a scope, also in the trash, a new repo id.
+                                         --dry-run is a preview: it writes nothing
+  kb scope dismiss <old> <new>           stop kb status from listing the move of <old> to <new>, for a
+                                         repo that only shares the name. Nothing else changes
   kb serve [--port n] [--no-open]        the store as a local page: read, edit and trash notes
                                          kb alone in a terminal does the same. Behind a proxy, name it in
                                          KB_SERVE_HOSTS: kb.example.com, or .example.com for every name under it
@@ -194,9 +205,19 @@ function cmdScope(store: Store, args: Args): Output {
     const m = moveScope(store, from, to, dry);
     const what = [`${m.notes.length} ${m.notes.length === 1 ? "note" : "notes"}`, ...(m.trashed.length ? [`${m.trashed.length} in the trash`] : [])].join(" and ");
     const ids = [...m.notes, ...m.trashed.map((id) => `${id} (trash)`)].join(", ");
-    return { json: { ...m, dryRun: dry }, text: `${dry ? "would move" : "moved"} ${what} from ${from} to ${to}: ${ids}${dry ? "\nNothing is written. Run it again with no --dry-run to move them." : ""}` };
+    return { json: { ...m, dryRun: dry }, text: `${dry ? "preview: would move" : "moved"} ${what} from ${from} to ${to}: ${ids}${dry ? "\nNothing is written. Run it again with no --dry-run to move them." : ""}` };
   }
-  if (args.positional.length > 0) throw new UsageError("usage: kb scope [--repo .] | kb scope move <old repo id> <new repo id> [--dry-run]");
+  if (args.positional[0] === "dismiss") {
+    const [, from, to, ...extra] = args.positional;
+    if (!from || !to || extra.length > 0) throw new UsageError("usage: kb scope dismiss <old repo id> <new repo id>");
+    // The command writes. A preview flag would promise that it does not.
+    if (args.flags.has("dry-run")) throw new UsageError("kb scope dismiss writes a small file and has no --dry-run. `kb scope move <old> <new> --dry-run` is the preview of the move.");
+    // Both ids are checked as a move checks them, before any write.
+    checkMove(store, from, to);
+    dismissMove(store, from, to);
+    return { json: { from, to, dismissed: true }, text: `kb status no longer lists the move of ${from} to ${to}. The notes did not change.` };
+  }
+  if (args.positional.length > 0) throw new UsageError("usage: kb scope [--repo .] | kb scope move <old repo id> <new repo id> [--dry-run] | kb scope dismiss <old repo id> <new repo id>");
   const info = resolveRepo(String(args.flags.get("repo") ?? "."), store);
   return { json: info, text: info.scope ?? "global" };
 }
@@ -825,6 +846,24 @@ function cmdUnsaved(store: Store, args: Args): Output {
   return { json: sessions, text };
 }
 
+/** The time that `kb status` may spend to measure the sessions that ended with no checkpoint. */
+const STATUS_BUDGET_MS = 5000;
+
+/** What kb did by itself since the last session start, and what waits for the user, each with its command. */
+function cmdStatus(store: Store, args: Args): Output {
+  if (args.positional.length > 0) throw new UsageError("usage: kb status [--repo .]");
+  const dir = resolve(String(args.flags.get("repo") ?? "."));
+  const repo = resolveRepo(dir, store, { record: false });
+  const session = sessionOf(args.flags.get("session"));
+  // The window of the session that asks, else the newest of this checkout: what its start counted, whatever ran since.
+  const { window, expired } = store.exists() ? windowOf(store, checkoutKey(repo.root, dir), session) : { window: null, expired: false };
+  // The session start and this command find the waiting items with one function and the same facts.
+  const look = lookFor(store, dir, { session, repo, window, computeStale: true, elsewhere: true, budget: STATUS_BUDGET_MS });
+  const items = findItems(look, expired ? ["wait"] : ["wait", "did"]);
+  const since = window?.since ?? null;
+  return { json: { since, expired, notes: look.notes, items }, text: renderStatus(items, since, { notes: look.notes, expired }) };
+}
+
 /**
  * Where the notes of an unsaved session go, for the session that recovers it.
  * `scope`: the repo id, "global" for a session outside any repo, or null when nobody knows it.
@@ -984,6 +1023,7 @@ const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Outp
   instructions: cmdInstructions,
   saved: cmdSaved,
   unsaved: cmdUnsaved,
+  status: cmdStatus,
   serve: cmdServe,
   audit: (store, args) => cmdAudit(store, args, () => inputText(args, "audit propose")),
   sync: (store) => cmdSync(store),

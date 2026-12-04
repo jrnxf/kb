@@ -126,7 +126,7 @@ After the reports, add this line: "This session still needs its own /kb:save if 
 ## 5. Settle the rules, then mark each session
 
 `kb saved <session> --ended <ended>` is the last step for a session. `<ended>` is the `ended` that step 2 printed.
-It stops the notice and removes the file of step 2. Only you run it, never the subagent.
+It takes the session out of the kb status list and removes the file of step 2. Only you run it, never the subagent.
 
 For each session, in order:
 
@@ -141,4 +141,4 @@ For each session, in order:
 
 When you cannot ask now, end your turn with the question, and mark the session when the answer comes.
 In that later turn, `kb saved` can need the user's approval. If it is refused, give the user the command to run.
-With no answer, the session stays unsaved and its notice comes back. A second `/kb:recover` reads it again. The list of saved notes and the search before each write keep each fact single.
+With no answer, the session stays unsaved and the kb status list still holds it. A second `/kb:recover` reads it again. The list of saved notes and the search before each write keep each fact single.

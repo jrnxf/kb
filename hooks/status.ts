@@ -1,0 +1,253 @@
+// What kb did by itself, and what waits for the user. The one place that knows every such item.
+// `kb status` lists them all. The session start turns them into one digest line.
+//
+// To add an item, add a `Kind` to KINDS. A kind finds its items and says for each the one command
+// that does the work, or takes it back. Nothing else changes: the list and the line both read KINDS.
+//
+// An item is a fact for the user. No item is a sentence that the agent is asked to say.
+
+import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
+import { readSpanChecked } from "../cli/log.ts";
+import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
+import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
+import { cachedStaleCount, findStale } from "../cli/stale.ts";
+import type { Store } from "../cli/store.ts";
+import type { Window } from "../cli/window.ts";
+import { autoMemoryState, memoryFix } from "./auto-memory.ts";
+import { ELSEWHERE_FLOOR, lostSessions } from "./unsaved-notice.ts";
+
+/** `wait`: the user must act. `did`: kb acted, and the user may take it back. */
+export type Part = "wait" | "did";
+
+export interface Item {
+  /** The kind that found it, so a caller can group or skip it. */
+  kind: string;
+  part: Part;
+  /** One plain sentence. */
+  what: string;
+  /** The one command that does the work (`wait`) or takes it back (`did`). */
+  command: string;
+}
+
+/** What a kind may read. The caller gives the parts that it already has, so no work runs twice. */
+export interface Look {
+  store: Store;
+  cwd: string;
+  repo: RepoInfo;
+  /** The session that runs. It is live, so it is never one of the sessions to recover. */
+  session?: string;
+  env?: Record<string, string | undefined>;
+  /** The directory whose Claude Code settings count. */
+  projectDir: string;
+  /** The context of this scope as a new policy gives it. Lazy: only a kind that needs it pays for it. */
+  context: () => ContextResult;
+  /**
+   * Notes that may be stale in this scope, or null when not known. `counted` says when: "cached" is
+   * the count of today and this commit, which a session start also reads, "now" is a count that
+   * only `kb status` makes, when the cache is old.
+   */
+  staleNotes: () => { notes: number; counted: "cached" | "now" } | null;
+  /**
+   * The marks of the sessions that ended with no checkpoint, read once. Every kind that sorts
+   * sessions uses this one read, so a session that ends while the items are found is in one kind.
+   */
+  unsaved: () => UnsavedSession[];
+  /** Measure the sessions of other directories too. A session start leaves them out when its line cannot come. */
+  elsewhere?: boolean;
+  /** The time, in ms, that the measure of unsaved sessions may take. */
+  budget?: number;
+  /** The stretch of the event log that `did` items count, or null for none. See cli/window.ts. */
+  window: Window | null;
+  /** Plain sentences about what the items cannot tell, filled in by the kinds while they find items. */
+  notes: string[];
+}
+
+export interface Kind {
+  id: string;
+  part: Part;
+  find(look: Look): Item[];
+}
+
+/** More stale notes than this make an item. Fewer are not worth the user's time. */
+export const STALE_ABOVE = 5;
+
+const count = (n: number, noun: string, nouns = `${noun}s`) => `${n} ${n === 1 ? noun : nouns}`;
+
+/**
+ * The look that the session start and `kb status` both use, so that the two see one set of facts:
+ * the same project folder for the settings, the same stale rule and the same marks. The project
+ * folder is the one Claude Code names, else the root of the repo, else the directory.
+ * `computeStale`: when no fresh count is cached, compute it. A session start cannot: it runs git
+ * once per commit, so it takes the cached count of today and this commit, or none.
+ */
+export function lookFor(store: Store, cwd: string, o: { session?: string; env?: Record<string, string | undefined>; window: Window | null; computeStale: boolean; context?: ContextResult; repo?: RepoInfo; elsewhere?: boolean; budget?: number }): Look {
+  const env = o.env ?? process.env;
+  const repo = o.repo ?? resolveRepo(cwd, store, { record: false });
+  let marks: UnsavedSession[] | undefined;
+  return {
+    store,
+    cwd,
+    repo,
+    session: o.session,
+    env,
+    projectDir: env.CLAUDE_PROJECT_DIR || repo.root || cwd,
+    context: () => o.context ?? contextFor(store, repo.scope, repo.root),
+    staleNotes: () => {
+      if (!store.exists()) return null;
+      const cached = cachedStaleCount(store, repo.scope, repo.head);
+      // One rule of freshness for both: today and this commit. Only `kb status` may count anew.
+      if (cached?.fresh) return { notes: cached.notes, counted: "cached" };
+      return o.computeStale ? { notes: findStale(store, cwd).notes, counted: "now" } : null;
+    },
+    unsaved: () => (marks ??= allUnsaved(store)),
+    elsewhere: o.elsewhere,
+    budget: o.budget,
+    window: o.window,
+    notes: [],
+  };
+}
+
+const compacted: Kind = {
+  id: "compacted",
+  part: "wait",
+  find({ store, cwd, repo, unsaved }) {
+    const here = endedHere(cwd, repo.root);
+    const n = compactedSessions(store, new Set(unsaved().map((entry) => entry.session))).filter(here).length;
+    return n === 0 ? [] : [{ kind: "compacted", part: "wait", what: `${count(n, "session")} here ${n === 1 ? "was" : "were"} compacted with no /kb:save after. What came before lives only in the summary.`, command: "/kb:save, in that session" }];
+  },
+};
+
+const unsaved: Kind = {
+  id: "unsaved",
+  part: "wait",
+  find({ store, cwd, repo, session, elsewhere, budget, unsaved }) {
+    const lost = lostSessions(store, cwd, repo.root, { session, elsewhere, budget, entries: unsaved() });
+    const items: Item[] = [];
+    if (lost.here > 0) items.push({ kind: "unsaved", part: "wait", what: `${count(lost.here, "earlier session")} here ended with no /kb:save.`, command: "/kb:recover (/kb:recover forget drops the record)" });
+    if (lost.elsewhere >= ELSEWHERE_FLOOR) items.push({ kind: "unsaved", part: "wait", what: `${lost.elsewhere} sessions in other directories ended with no /kb:save.`, command: "/kb:recover all" });
+    return items;
+  },
+};
+
+const stale: Kind = {
+  id: "stale",
+  part: "wait",
+  find({ staleNotes }) {
+    const stale = staleNotes();
+    if (!stale || stale.notes <= STALE_ABOVE) return [];
+    // A count made now is newer than the digest line of the start, so the item says so.
+    const what = stale.counted === "now" ? `${stale.notes} notes of this scope may be stale (counted now, so new since the digest line).` : `${stale.notes} notes of this scope may be stale.`;
+    return [{ kind: "stale", part: "wait", what, command: "/kb:audit" }];
+  },
+};
+
+const budget: Kind = {
+  id: "budget",
+  part: "wait",
+  find({ context }) {
+    const { hiddenBy, globalAudit } = context();
+    const hidden = hiddenBy.repo + hiddenBy.global;
+    if (hidden === 0) return [];
+    // Repo notes rank first, so the item says whose notes are hidden: an audit covers one scope only.
+    const whose = [hiddenBy.repo > 0 ? `${count(hiddenBy.repo, "note")} of this repo` : "", hiddenBy.global > 0 ? count(hiddenBy.global, "global note") : ""].filter(Boolean).join(" and ");
+    return [{ kind: "budget", part: "wait", what: `${whose} ${hidden === 1 ? "is" : "are"} hidden from the index here.`, command: globalAudit ? "/kb:audit, run outside any repo (the global audit)" : "/kb:audit" }];
+  },
+};
+
+const autoMemory: Kind = {
+  id: "auto-memory",
+  part: "wait",
+  find({ env = process.env, projectDir }) {
+    const state = autoMemoryState(env, projectDir);
+    return state.on ? [{ kind: "auto-memory", part: "wait", what: "Claude Code's auto memory is on, so two stores can hold the same facts.", command: memoryFix(state) }] : [];
+  },
+};
+
+const scopeMove: Kind = {
+  id: "scope-move",
+  part: "wait",
+  find({ store, repo }) {
+    const hint = movedFor(store, repo.scope, repo.root);
+    if (!hint || !repo.scope) return [];
+    const also = hint.also.length > 0 ? ` (also ${hint.also.slice(0, 2).join(", ")}${hint.also.length > 2 ? ", ..." : ""})` : "";
+    // The move is the user's call: the scope may be another repo of the same name. The preview
+    // writes nothing. The item ends when the move runs, when the repo gets a note, or on a dismissal.
+    return [
+      {
+        kind: "scope-move",
+        part: "wait",
+        what: `No note has the scope ${repo.scope}, but ${hint.from} has ${count(hint.notes, "note")} and the same repo name${also}.`,
+        command: `kb scope move ${hint.from} ${repo.scope} --dry-run (a preview that writes nothing). For another repo of the same name: kb scope dismiss ${hint.from} ${repo.scope}`,
+      },
+    ];
+  },
+};
+
+/**
+ * What kb did by itself in the window of a start, as the `did` lines of the log say it. No kb
+ * action writes one yet. An action that does must give a whole command that takes it back and
+ * loses no older version of a note: a line with a cut command ("...") is not shown.
+ */
+const did: Kind = {
+  id: "did",
+  part: "did",
+  find({ store, window, notes }) {
+    // With no earlier start there is nothing to count from, so the window has no stretch.
+    const items: Item[] = [];
+    let reset = false;
+    for (const { from, to } of window?.stretches ?? []) {
+      const span = readSpanChecked(store, from, to, "did");
+      reset ||= span.reset;
+      for (const event of span.events) {
+        if (event.ev === "did" && event.what && event.command && !event.command.includes("...")) items.push({ kind: event.kind || "did", part: "did", what: event.what, command: event.command });
+      }
+    }
+    if (reset) notes.push("The event log was cut or written again since the last start. Older history is not available, so this list may leave out or repeat some actions.");
+    return items;
+  },
+};
+
+/** Every kind of item, in the order that `kb status` lists them. */
+export const KINDS: Kind[] = [compacted, unsaved, stale, budget, autoMemory, scopeMove, did];
+
+/**
+ * The items of the given parts. A kind that fails finds none: a store that cannot be read must
+ * not cost a session its notes, or `kb status` its other items.
+ */
+export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
+  const items: Item[] = [];
+  for (const kind of KINDS) {
+    if (!parts.includes(kind.part)) continue;
+    try {
+      items.push(...kind.find(look));
+    } catch {
+      // the other kinds still run
+    }
+  }
+  return items;
+}
+
+/**
+ * The one line for a session start, or null when there is nothing to say. `waiting` says if the
+ * part that waits may show: it comes at most once per day and checkout, so the caller decides.
+ */
+export function digestLine(items: Item[], waiting = true): string | null {
+  const did = items.filter((item) => item.part === "did").length;
+  const wait = waiting ? items.filter((item) => item.part === "wait").length : 0;
+  const parts = [did > 0 ? `did ${count(did, "thing")} by itself` : "", wait > 0 ? `${count(wait, "thing")} ${wait === 1 ? "waits" : "wait"} for you` : ""].filter(Boolean);
+  // The agent may pass this line on. It gets no more than the line, so it has nothing to add.
+  return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and nothing more.`;
+}
+
+/** The text of `kb status`: what kb did, then what waits, each with its command. `expired`: the window of the session is gone. */
+export function renderStatus(items: Item[], since: string | null, { notes = [], expired = false }: { notes?: string[]; expired?: boolean } = {}): string {
+  const section = (part: Part, title: string, empty: string) => {
+    const list = items.filter((item) => item.part === part);
+    if (list.length === 0) return [empty];
+    return [`${title} (${list.length})`, ...list.flatMap((item) => [`- ${item.what}`, `  ${part === "wait" ? "do it" : "take it back"}: ${item.command}`])];
+  };
+  const done = expired
+    ? ["The window of this session has expired, so kb cannot list what it did since that start."]
+    : section("did", `Done by kb since the session start at ${since ?? "an unknown time"}`, since ? "kb did nothing by itself since the session start." : "kb has no earlier session start to count from.");
+  return [...section("wait", "Waiting for you", "Nothing waits for you."), "", ...done, ...notes.map((note) => `Note: ${note}`)].join("\n");
+}
