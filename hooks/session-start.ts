@@ -87,7 +87,7 @@ try {
     const dayKey = `kb: digest ${repo.root ?? cwd}`;
     const due = fresh && attended() && !claimedToday(store, dayKey);
     const items = findItems(
-      { store, cwd, repo, session, projectDir: process.env.CLAUDE_PROJECT_DIR || cwd, context: () => counted, staleNotes: () => stale?.notes ?? null, elsewhere: due, since: fresh && attended() ? lastStart(store) : null },
+      { store, cwd, repo, session, projectDir: process.env.CLAUDE_PROJECT_DIR || cwd, context: () => counted, staleNotes: () => stale?.notes ?? null, elsewhere: due, since: fresh && attended() ? lastStart(store, session) : null },
       due ? ["wait", "did"] : fresh && attended() ? ["did"] : [],
     );
     // The claim is a file made with "wx", so of two sessions that start together only one gets it.
@@ -110,6 +110,7 @@ try {
     source: typeof input.source === "string" ? input.source : "unknown",
     // HOLDBACK: the flag says which policy this start had. Only the hold-back arm has bodies.
     holdback: context.holdback,
+    ...(attended() ? {} : { headless: true as const }),
     briefs: context.briefs,
     bodies: context.bodies,
     index: context.index,

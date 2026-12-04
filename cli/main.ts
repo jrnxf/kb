@@ -838,12 +838,13 @@ function cmdStatus(store: Store, args: Args): Output {
   if (args.positional.length > 0) throw new UsageError("usage: kb status [--repo .]");
   const dir = resolve(String(args.flags.get("repo") ?? "."));
   const repo = resolveRepo(dir, store, { record: false });
-  const since = store.exists() ? lastStart(store) : null;
+  const session = sessionOf(args.flags.get("session"));
+  const since = store.exists() ? lastStart(store, session) : null;
   const items = findItems({
     store,
     cwd: dir,
     repo,
-    session: sessionOf(args.flags.get("session")),
+    session,
     projectDir: dir,
     context: () => contextFor(store, repo.scope, repo.root),
     // The count of a session start, when it is of today and of this commit. Else it is computed now.

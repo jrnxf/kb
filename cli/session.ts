@@ -277,7 +277,7 @@ export function recordCompacted(store: Store, session: string, cwd: string, now 
   }
 }
 
-/** The sessions that were compacted and have not saved since, the oldest first. A save after the compaction ends the wait. */
+/** The sessions that were compacted and have not saved since, the oldest first. A save after the compaction ends the wait. A session that ended is an unsaved session instead. */
 export function compactedSessions(store: Store): CompactedSession[] {
   let names: string[];
   try {
@@ -294,6 +294,7 @@ export function compactedSessions(store: Store): CompactedSession[] {
       const saved = savedAt(store, entry.session);
       // An unreadable time of a save counts as a save: nothing says the compaction came after it.
       if (saved !== null && !(Date.parse(saved) < Date.parse(entry.at))) continue;
+      if (existsSync(markPath(store, entry.session))) continue;
       found.push(entry);
     } catch {
       // a broken mark is not worth a failure
@@ -373,6 +374,7 @@ const AGES = /^(unsaved|live|saved|told|compacted)-/;
  */
 export function forgetUnsaved(store: Store, session: string, why: ForgetWhy, by?: string): boolean {
   rmSync(recoverPath(store, session), { force: true });
+  rmSync(compactedPath(store, session), { force: true });
   const path = markPath(store, session);
   if (!existsSync(path)) return false;
   // A broken mark is dropped too. Its line has the session and the reason only.

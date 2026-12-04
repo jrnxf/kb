@@ -155,10 +155,16 @@ export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
   return items;
 }
 
-/** The time of the last session start that was new, a /clear or a first start, or null. Older than 40 days is not looked for. */
-export function lastStart(store: Store, now = new Date()): string | null {
+/**
+ * The time of the last session start that was new, a /clear or a first start, or null. A start of
+ * a subagent or a headless run does not count, nor one of the session `skip`: the session that asks.
+ * Older than 40 days is not looked for.
+ */
+export function lastStart(store: Store, skip?: string, now = new Date()): string | null {
   try {
-    const starts = readLog(store, { since: new Date(now.getTime() - 40 * 86_400_000), ev: "start" }).filter((event) => event.ev === "start" && (event.source === "startup" || event.source === "clear"));
+    const starts = readLog(store, { since: new Date(now.getTime() - 40 * 86_400_000), ev: "start" }).filter(
+      (event) => event.ev === "start" && (event.source === "startup" || event.source === "clear") && !event.agent && !event.headless && (skip === undefined || event.session !== skip),
+    );
     return starts.at(-1)?.t ?? null;
   } catch {
     return null;

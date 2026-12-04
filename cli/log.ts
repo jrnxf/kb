@@ -49,6 +49,8 @@ export interface StartEvent {
   hidden: string[];
   /** HOLDBACK: true for a start that kept the old policy for bodies. A line of an older kb has no flag. */
   holdback?: boolean;
+  /** A start that no person watched: a headless run. A line of an older kb has no flag. */
+  headless?: true;
   /** Characters of the whole hook output. `fixed` is all that is not a brief, an index line or a body. */
   chars: { fixed: number; briefs?: number; index: number; bodies: number; total: number };
 }

@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { logEvent } from "../cli/log.ts";
+import { compactedSessions, forgetUnsaved, recordCompacted, recordUnsaved } from "../cli/session.ts";
 import { type Item, digestLine, renderStatus } from "../hooks/status.ts";
 import { kb, putNote, tempDir, tempStore } from "./helpers.ts";
 
@@ -54,5 +55,33 @@ describe("kb status", () => {
     const { since, items } = kb(store, ["status", "--json"], { env }).json;
     expect(since).toEqual(expect.any(String));
     expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 2 notes from 1 earlier session.", command: "kb trash a-note b-note" }]);
+  });
+
+  test("counts from the start before the asking session, as the digest line of that session did", () => {
+    const store = tempStore();
+    putNote(store, { id: "g", last_verified: new Date().toISOString() });
+    const ago = (s: number) => new Date(Date.now() - s * 1000);
+    logEvent(store, { ev: "start", session: "a", scope: "global", source: "startup" } as never, ago(60));
+    logEvent(store, { ev: "recover", notes: ["a-note"], session: "a" }, ago(50));
+    // Neither a headless run nor a subagent is a start of the user, so neither hides the recovery.
+    logEvent(store, { ev: "start", session: "h", scope: "global", source: "startup", headless: true } as never, ago(40));
+    logEvent(store, { ev: "start", session: "a", agent: "x", scope: "global", source: "startup" } as never, ago(30));
+    logEvent(store, { ev: "start", session: "b", scope: "global", source: "startup" } as never, ago(20));
+    const { since, items } = kb(store, ["status", "--json", "--session", "b"], { env }).json;
+    expect(Date.parse(since)).toBeLessThan(ago(50).getTime());
+    expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 1 note from 1 earlier session.", command: "kb trash a-note" }]);
+  });
+});
+
+describe("a compacted session", () => {
+  test("that ended with no save waits once, as an unsaved session, and forgetting it drops both records", () => {
+    const store = tempStore();
+    const dir = tempDir("kb-dir-");
+    recordCompacted(store, "c", dir);
+    expect(compactedSessions(store).map((entry) => entry.session)).toEqual(["c"]);
+    recordUnsaved(store, { session: "c", transcript: join(dir, "c.jsonl"), cwd: dir, ended: new Date().toISOString() });
+    expect(compactedSessions(store)).toEqual([]);
+    forgetUnsaved(store, "c", "user");
+    expect(compactedSessions(store)).toEqual([]);
   });
 });
