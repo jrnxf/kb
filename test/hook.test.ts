@@ -1920,6 +1920,22 @@ describe("session notices", () => {
     expect(status(store, repo)).not.toContain("may be stale");
   });
 
+  test("a broken audits file does not stop the start: one copy of the rules, and the sync starts", () => {
+    const store = tempStore();
+    const remote = tempDir("kb-remote-");
+    sh(remote, "git", "init", "-q", "--bare");
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    sh(store.home, "git", "remote", "add", "origin", remote);
+    machineConfig(store, { auditEveryDays: 7, sync: true });
+    const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
+    for (let i = 0; i < 6; i++) putNote(store, { id: `old-${i}`, scope: "github.com/acme/billing", last_verified: "2020-01-01T00:00:00Z" });
+    kb(store, ["stale"], { cwd: repo });
+    writeFileSync(store.statePath("audits.json"), "null");
+    const out = runHook({ home: store.home, stdin: startInput(repo, "startup"), env: { KB_NO_SYNC: undefined } }).stdout;
+    expect(out.split(SAVE_RULE)).toHaveLength(2);
+    expect(existsSync(store.statePath("sync-last"))).toBe(true);
+  });
+
   test("kb status labels a stale count that it made anew, because the session start counts only a fresh cache", async () => {
     const store = tempStore();
     machineConfig(store, { auditEveryDays: 0 });

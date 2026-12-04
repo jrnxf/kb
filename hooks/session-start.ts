@@ -165,9 +165,14 @@ try {
   if (fresh && store.exists() && !process.env[RECOVER_ENV] && wanted(store, session)) startRecovery(store, cwd, session);
   // The weekly audit of this repo or of the global notes, in a detached process too. Only at the
   // new start of a session a person watches, never in a recovery run or an audit agent.
+  // A fault of the scheduler stays here: the output is written, and the sync below still starts.
   if (fresh && store.exists() && !process.env[RECOVER_ENV] && !process.env[RUN_ENV]) {
-    const weekly = dueScope(store, repo, stale?.notes ?? null, counted.hiddenBy);
-    if (weekly) startAutoAudit(store, weekly.scope, weekly.root, weekly.signal);
+    try {
+      const weekly = dueScope(store, repo, stale?.notes ?? null, counted.hiddenBy);
+      if (weekly) startAutoAudit(store, weekly.scope, weekly.root, weekly.signal);
+    } catch {
+      // the next start tries again
+    }
   }
   // Fetch changes from other machines in the background, at most once per 5 minutes.
   kickSync(store, 5 * 60_000);
