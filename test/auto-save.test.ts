@@ -3,6 +3,7 @@
 // of the session-start index until a session confirms it.
 import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { beforeCommand } from "../cli/fire.ts";
 import { kb, logged, putNote, tempRepo, tempStore } from "./helpers.ts";
@@ -106,6 +107,14 @@ describe("an unconfirmed note", () => {
     const context = buildContext(store, repo);
     expect(context.index).toEqual([]);
     expect(context.text).toContain("1 note that kb saved by itself loads only at its trigger or file");
+    // HOLDBACK: a held-back start names it too, with no other note and next to one.
+    writeFileSync(join(store.home, "kb.config.json"), JSON.stringify({ holdback: 1 }));
+    const held = buildContext(store, repo, "s1");
+    expect(held.holdback).toBe(true);
+    expect(held.text).toContain("1 note that kb saved by itself loads only at its trigger or file");
+    putNote(store, { id: "read" });
+    expect(buildContext(store, repo, "s1")).toMatchObject({ holdback: true, bodies: ["read"] });
+    expect(buildContext(store, repo, "s1").text).toContain("1 note that kb saved by itself loads only at its trigger or file");
   });
 
   test("a helped verdict and kb verify confirm it, and a wrong verdict does not", () => {

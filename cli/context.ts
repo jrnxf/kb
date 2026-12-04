@@ -206,11 +206,13 @@ export function briefBlock(note: Pick<StoredNote, "id" | "kind" | "title" | "bod
  */
 const loadsAtTrigger = (note: StoredNote) => note.scope === "global" && note.kind !== "open-work" && readTriggers(note.triggers).length > 0;
 
+/** The part of the pointer on the notes that kb saved by itself (Note.unconfirmed). Both arms print it. */
+const unconfirmedPart = (unconfirmed: number) => (unconfirmed === 1 ? "1 note that kb saved by itself loads only at its trigger or file until a helped verdict confirms it. " : unconfirmed > 1 ? `${unconfirmed} notes that kb saved by itself load only at their trigger or file until a helped verdict confirms them. ` : "");
+
 function pointer(triggerOnly: number, unconfirmed: number): string {
   const one = triggerOnly === 1;
   const at = triggerOnly > 0 ? `${triggerOnly} more global ${one ? "note loads" : "notes load"} only at ${one ? "its" : "their"} trigger, a command or an error. ` : "";
-  const self = unconfirmed === 1 ? "1 note that kb saved by itself loads only at its trigger or file until a helped verdict confirms it. " : unconfirmed > 1 ? `${unconfirmed} notes that kb saved by itself load only at their trigger or file until a helped verdict confirms them. ` : "";
-  return `${at}${self}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
+  return `${at}${unconfirmedPart(unconfirmed)}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
 }
 
 /** Under the heading of an index that has a line with "changed". A title in the index reads as a fact, so the line says what the word means. */
@@ -532,7 +534,7 @@ function newStart(session: Session): ContextResult {
 /** HOLDBACK: a start of the arm. The old policy picks the notes and builds the text, with the fixed text and the index lines of today. */
 function heldStart(session: Session): ContextResult {
   const { goneIn, head, index } = partsOf(session, (note) => indexLine(note, session.changed.has(note.id)));
-  const old = oldStart(session.ranked, session.scope !== null, { head, index }, session.charBudget);
+  const old = oldStart(session.ranked, session.scope !== null, { head, index }, session.charBudget, unconfirmedPart(session.unconfirmed));
   return {
     text: old.text,
     scope: session.scope,
