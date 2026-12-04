@@ -26,6 +26,8 @@ const HOOK_MS = 5000;
 const AFTER_WINDOW_MS = 1500;
 /** The longest that the hook waits for the lock of another start. */
 const LOCK_WAIT_MS = 2000;
+/** What the hook keeps after it settles the window: the start of the wrapper before bun, the log and the exit. */
+const AFTER_SETTLE_MS = 500;
 /**
  * The rules for saving. The auto memory rule is there only while auto memory is on: with it off,
  * no system prompt tells the agent to save there. Until the settings are read the rule stays in,
@@ -128,7 +130,7 @@ try {
   // The reservation is final only when the output is written. A start that dies first gives it back.
   // So does a start whose line has no room for what it counted: the next start counts it.
   const wrote = await new Promise<boolean>((done) => process.stdout.write(output, (error) => done(!error)));
-  if (window) settle(store, key, window, wrote && (didItems === 0 || output !== head), Math.max(0, HOOK_MS - performance.now()));
+  if (window) settle(store, key, window, wrote && (didItems === 0 || output !== head), Math.max(0, HOOK_MS - performance.now() - AFTER_SETTLE_MS));
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;
   logEvent(store, {
