@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
 import { type Place, RECOVER_ENV, candidates, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, unrecoverable, writeClaim } from "../cli/recovery.ts";
@@ -138,6 +138,7 @@ export function recoverPrompt(mark: UnsavedSession, place: Place, file: string):
     .replaceAll("<scope>", scope);
   return [
     "You run headless: a kb session start started you, and no user is in this session. Never ask a question.",
+    `You have no scratchpad directory. Write each note file in \`${dirname(file)}\`: you may write there and nowhere else.`,
     "",
     filled,
     "",
@@ -152,13 +153,16 @@ export function recoverPrompt(mark: UnsavedSession, place: Place, file: string):
  * The arguments of `claude` for a run in `dir`, the folder of the conversation. `--setting-sources ""`
  * loads no settings file, so no plugin: no kb hook runs in the run, and no allow rule of the user
  * widens what it may do. In dontAsk mode a call that no rule allows is denied.
- * Read gets one rule per folder: the conversation and the save skill, never the repo. The setting
+ * Read gets one rule per folder: the conversation and the save skill, never the repo. Edit, which
+ * also covers Write, gets the run's own folder only: a headless run has no scratchpad, and without
+ * it dontAsk denies the note file that `kb add --file` reads (measured on Claude Code 2.1.322). The setting
  * blockReadsOutsideWorkingDirectories is not used: it also denies `kb search --repo <checkout>`,
  * because the checkout is a path outside the working directories (measured on Claude Code 2.1.322).
  */
 export function recoverArgs(prompt: string, dir: string): string[] {
   const read = (folder: string) => `Read(/${folder}/**)`;
-  return ["-p", prompt, "--model", RECOVER_MODEL, "--setting-sources", "", "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA), "--allowedTools", ...RECOVER_TOOLS, read(dir), read(SAVE_SKILL)];
+  const edit = `Edit(/${dir}/**)`;
+  return ["-p", prompt, "--model", RECOVER_MODEL, "--setting-sources", "", "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA), "--allowedTools", ...RECOVER_TOOLS, read(dir), read(SAVE_SKILL), edit];
 }
 
 export interface RunAnswer {
