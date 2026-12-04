@@ -616,7 +616,6 @@ function cmdMove(store: Store, args: Args, toTrash: boolean): Output {
   if (args.positional.length === 0) throw new KbError(`usage: kb ${verb} <id>...`);
   // A part of an id is enough, as in kb show, when only one note it can move has it.
   const given = args.positional.map((word) => ({ word, id: requireIdOrPart(store, word, !toTrash).id }));
-  if (args.flags.has("auto") && !toTrash) throw new KbError("--auto is for kb trash only");
   const titles = new Map(given.map((g) => [g.id, store.find(g.id)?.title ?? g.id]));
   const moved = moveNotes(store, given.map((g) => g.id), toTrash);
   // A trash that kb did by itself, such as open work that a session finished. The restore takes it back.

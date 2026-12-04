@@ -202,8 +202,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   then says one line, such as `kb: saved 2 notes, updated 1`. A headless run and a subagent do not
   get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
-  No person read those notes, so kb marks each one `unconfirmed: true` in its front matter. An
-  unconfirmed note stays out of the session-start index and briefs. It loads at its trigger or
+  No person read a note that `kb add --auto` wrote, so kb marks it `unconfirmed: true` in its front
+  matter. `kb trash --auto` sets no mark: it only lists the move with its `kb restore` undo, so a
+  restore brings the note back as it was. An unconfirmed note stays out of the session-start index and briefs. It loads at its trigger or
   anchored file and in a search. `kb verdict helped <id>` or `kb verify <id>` confirms it. Each
   such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
   note, `kb restore <id>` for a trashed one, and `kb revert <id> <version>` for an update. A revert
@@ -473,7 +474,7 @@ kb add --file <path> [--repo .]     create or update a note from the JSON in a f
 kb add --as-of <ISO time>    the same for a fact from an earlier time: the note is verified then
 kb add --recovered-from <session-id>   also record the note in that unsaved session
 kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
-kb trash <id> --auto         the same for a note the agent moved to the trash by itself
+kb trash <id> --auto         a trash the agent started by itself: no mark, listed with its kb restore
 kb revert <id> <version>     write back the text a note had before kb changed it by itself
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...

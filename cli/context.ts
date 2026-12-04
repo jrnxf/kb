@@ -295,7 +295,7 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
   const unconfirmed = own.length - visible.length;
   const syncError = store.syncError();
   const merged = mergedNotices(store);
-  if (visible.length === 0 && !syncError && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config };
+  if (own.length === 0 && !syncError && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config };
 
   const ranked = rank(visible, lastActivity(store));
   const goneOf = new Map<string, string>();
@@ -463,7 +463,7 @@ function newStart(session: Session): ContextResult {
     lines.push(...index(listed, hidden.length));
     if (sizes) Object.assign(sizes, { briefs: size(lines, briefsFrom, indexFrom), index: size(lines, indexFrom, lines.length) });
     lines.push("");
-    if (ranked.length > 0) lines.push(pointer(triggerOnly.length, session.unconfirmed));
+    if (ranked.length > 0 || session.unconfirmed > 0) lines.push(pointer(triggerOnly.length, session.unconfirmed));
     return `${lines.join("\n")}\n`;
   };
 

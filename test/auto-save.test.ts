@@ -99,6 +99,15 @@ describe("an unconfirmed note", () => {
     expect(kb(store, ["search", "Title of auto-gotcha"]).stdout).toContain("auto-gotcha");
   });
 
+  test("still gets the pointer line when every note of the session is unconfirmed", () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    putNote(store, { id: "first-auto", unconfirmed: true });
+    const context = buildContext(store, repo);
+    expect(context.index).toEqual([]);
+    expect(context.text).toContain("1 note that kb saved by itself loads only at its trigger or file");
+  });
+
   test("a helped verdict and kb verify confirm it, and a wrong verdict does not", () => {
     const store = tempStore();
     for (const id of ["one", "two", "three"]) putNote(store, { id, unconfirmed: true });

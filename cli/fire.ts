@@ -32,9 +32,9 @@ export const STOP_WINDOW_MS = 3000;
 /** At most this many changed paths are named for one note. */
 const CHANGED_PATHS = 3;
 /** Under the notes of a call, when one has the mark. It comes with the note, so the session that uses the note checks it. */
+const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
 /** Under the notes of a load that has a note kb wrote by itself (Note.unconfirmed). */
 const UNCONFIRMED_NOTE = 'A note marked "unconfirmed" was saved by kb, and no person read it. It loads only at its trigger or file. If it changed what you did, `kb verdict helped <id>` confirms it, and it loads in the index from then on. If it is false, `kb verdict wrong <id>`.';
-const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
 /** A refusal reads no file at a commit, so it must not wait on git: it points at the lines instead. */
 const CHANGED_STOP_NOTE = `${CHANGED_NOTE} \`kb show <id>\` prints the lines that changed.`;
 /**
