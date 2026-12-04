@@ -1446,17 +1446,26 @@ describe("the flags of a command", () => {
     expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Run `kb help`.\n' });
   });
 
-  test("every flag that the docs and the skills name still parses", () => {
-    const docs = ["README.md", ...new Bun.Glob("skills/*/SKILL.md").scanSync({ cwd: ROOT })].map((file) => readFileSync(join(ROOT, file), "utf8")).join("\n");
-    const used = [...docs.matchAll(/\bkb ([a-z-]+)([^`|)\n]*)/g)].flatMap(([, command, rest]) => [...rest!.split(" -- ")[0]!.matchAll(/(?:^|\s)--([a-z-]+)/g)].map(([, flag]) => `${command} --${flag}`));
+  // One test for each command: a kb run for each flag took about 2 s alone and over 5 s on a busy machine.
+  const docs = ["README.md", ...new Bun.Glob("skills/*/SKILL.md").scanSync({ cwd: ROOT })].map((file) => readFileSync(join(ROOT, file), "utf8")).join("\n");
+  const used = [...docs.matchAll(/\bkb ([a-z-]+)([^`|)\n]*)/g)].flatMap(([, command, rest]) => [...rest!.split(" -- ")[0]!.matchAll(/(?:^|\s)--([a-z-]+)/g)].map(([, flag]) => [command!, flag!] as const));
+  const flagsByCommand = new Map<string, Set<string>>();
+  for (const [command, flag] of used) flagsByCommand.set(command, (flagsByCommand.get(command) ?? new Set()).add(flag));
+
+  test("the docs and the skills name flags", () => {
     expect(used.length).toBeGreaterThan(10);
-    const store = tempStore();
-    for (const pair of new Set(used)) {
-      const [command, flag] = pair.split(" ") as [string, string];
-      const result = kb(store, [command, flag, "x", "--help"]);
-      expect({ pair, error: result.stderr.includes("unknown flag") ? result.stderr : "" }).toEqual({ pair, error: "" });
-    }
   });
+
+  for (const [command, flags] of flagsByCommand) {
+    test(`every flag that the docs and the skills name for kb ${command} still parses`, () => {
+      const store = tempStore();
+      // The flags are checked one at a time, as one unknown flag stops the parse.
+      for (const flag of flags) {
+        const result = kb(store, [command, `--${flag}`, "x", "--help"]);
+        expect({ flag, error: result.stderr.includes("unknown flag") ? result.stderr : "" }).toEqual({ flag, error: "" });
+      }
+    });
+  }
 });
 
 describe("kb version", () => {
