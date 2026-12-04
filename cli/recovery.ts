@@ -276,8 +276,14 @@ export interface Claim {
   attempts: number;
   /** When the last attempt started. */
   started: string;
-  /** The process of the run while it works. It goes when the attempt ends. */
+  /** The process of the runner while the attempt works. It goes when the attempt ends. */
   pid?: number;
+  /**
+   * The agent of the attempt, once it started: its process id, which is also the id of its own
+   * process group, and its start time, so a new process that gets the same id later is not it.
+   * The agent can outlive its runner, so a later runner checks it, and stops it after `deadline`.
+   */
+  agent?: { pid: number; start: string; deadline: string };
   /** Why the last attempt failed. */
   error?: string;
 }
@@ -295,8 +301,44 @@ export const alive = (pid: number) => {
   }
 };
 
-/** An attempt that runs now: its process is there, and it started less than 30 minutes ago. */
-export const inProgress = (claim: Claim | null, now = Date.now()) => claim?.pid !== undefined && alive(claim.pid) && now - Date.parse(claim.started) < CLAIM_MS;
+/** When a process started, as `ps` prints it, or null when no process has this id. */
+export function processStart(pid: number): string | null {
+  try {
+    const ps = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+    const start = ps.stdout.toString().trim();
+    return ps.exitCode === 0 && start ? start : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The agent of a claim runs now: the same process, not a new one with its id. */
+export const agentRuns = (claim: Claim | null): claim is Claim & { agent: NonNullable<Claim["agent"]> } => claim?.agent !== undefined && processStart(claim.agent.pid) === claim.agent.start;
+
+/**
+ * An attempt that runs now. Once its agent started, that is while the agent runs, also when the
+ * runner that started it died. Before that, while its runner is there, for less than 30 minutes.
+ */
+export function inProgress(claim: Claim | null, now = Date.now()): boolean {
+  if (claim?.agent !== undefined) return agentRuns(claim);
+  return claim?.pid !== undefined && alive(claim.pid) && now - Date.parse(claim.started) < CLAIM_MS;
+}
+
+/**
+ * Stop the agent of an attempt that runs past its deadline, with each process it started (its
+ * process group), and record the attempt as failed. Returns true when it stopped one.
+ */
+export function stopOverdue(store: Store, session: string, now = Date.now()): boolean {
+  const claim = readClaim(store, session);
+  if (!agentRuns(claim) || now < Date.parse(claim.agent.deadline)) return false;
+  try {
+    process.kill(-claim.agent.pid, "SIGKILL");
+  } catch {
+    // it ended in the meantime
+  }
+  writeClaim(store, session, { attempts: claim.attempts, started: claim.started, error: "the run went past its deadline and was stopped" });
+  return true;
+}
 
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
 export const givenUp = (claim: Claim | null, now = Date.now()) => claim !== null && claim.attempts >= MAX_ATTEMPTS && !inProgress(claim, now);

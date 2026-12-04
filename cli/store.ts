@@ -255,7 +255,21 @@ function takeOver(path: string, owner: string): void {
  * goes to the first waiter that renames it away. The holder removes only its own lock. Throws when the
  * lock folder cannot be made (a read-only store): a caller that must not throw catches it.
  */
-export function withLock<T>(path: string, fn: () => T, { waitMs = 10_000, staleMs = 300_000 }: LockOptions = {}): T | undefined {
+export function withLock<T>(path: string, fn: () => T, options: LockOptions = {}): T | undefined {
+  const token = takeLock(path, options);
+  if (token === undefined) return undefined;
+  try {
+    return fn();
+  } finally {
+    dropLock(path, token);
+  }
+}
+
+/**
+ * Take the lock folder `path` as withLock does, for a holder that keeps it across awaits. Returns
+ * the token to pass to dropLock, or undefined when the lock stays taken.
+ */
+export function takeLock(path: string, { waitMs = 10_000, staleMs = 300_000 }: LockOptions = {}): string | undefined {
   const token = `${process.pid} ${randomBytes(8).toString("hex")}`;
   const until = Date.now() + waitMs;
   for (;;) {
@@ -283,14 +297,15 @@ export function withLock<T>(path: string, fn: () => T, { waitMs = 10_000, staleM
       }
     }
   }
+  return token;
+}
+
+/** Give back a lock that takeLock gave this token. A lock that another process took over stays. */
+export function dropLock(path: string, token: string): void {
   try {
-    return fn();
-  } finally {
-    try {
-      if (readFileSync(join(path, "owner"), "utf8") === token) rmSync(path, { recursive: true, force: true });
-    } catch {
-      // another process took the lock over: it is not ours to remove
-    }
+    if (readFileSync(join(path, "owner"), "utf8") === token) rmSync(path, { recursive: true, force: true });
+  } catch {
+    // another process took the lock over: it is not ours to remove
   }
 }
 

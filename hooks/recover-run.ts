@@ -14,15 +14,15 @@
 // MAX_ATTEMPTS failed runs per session. A failed run never marks a session saved.
 
 import { spawn } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_DIR_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, candidates, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, unrecoverable, writeClaim } from "../cli/recovery.ts";
+import { type Claim, type Place, RECOVER_DIR_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, candidates, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, processStart, readClaim, readLedger, saveRules, settleSaved, startedToday, stopOverdue, unrecoverable, writeClaim } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
-import { Store } from "../cli/store.ts";
+import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { NO_SYNC_ENV } from "../cli/sync.ts";
 import { nowIso } from "../cli/write.ts";
 import { conversationOf } from "./recover-file.ts";
@@ -38,8 +38,8 @@ export const RECOVER_MODEL = "sonnet";
 const RUN_MS = 10 * 60_000;
 /** The time that the measure of unmeasured sessions may take. No person waits on this process. */
 const MEASURE_MS = 10_000;
-/** One runner per machine. The file holds its process id. */
-const LOCK = "recover-run.lock";
+/** One runner per machine: a lock folder (takeLock), which holds its process id. */
+const LOCK = "recover-run-lock";
 /** What the runner and its runs printed. Cut to its last LOG_KEEP bytes at each start. */
 export const LOG = "recover-run.log";
 const LOG_KEEP = 64 * 1024;
@@ -205,6 +205,18 @@ function isAnswer(value: unknown): value is RunAnswer {
   return typeof report === "string" && Array.isArray(rules) && rules.every((rule) => typeof rule === "string") && typeof failed === "string";
 }
 
+/** The process groups of the agents that run now, so a signal to the runner stops them too. */
+const agents = new Set<number>();
+
+/** Stop an agent and each process it started. */
+function stopGroup(group: number): void {
+  try {
+    process.kill(-group, "SIGKILL");
+  } catch {
+    // it ended
+  }
+}
+
 /** One line for the log and for `kb status`: never more than 200 characters, and masked. */
 const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
 
@@ -212,15 +224,17 @@ const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).
  * Run the agent for one session in `dir`. `run` is the id of the run, `mark` and `place` the
  * session it recovers. Returns its answer, or the error of a failed run.
  */
-async function runAgent(prompt: string, dir: string, store: Store, run: string, mark: UnsavedSession, place: Place): Promise<{ answer: RunAnswer } | { error: string }> {
+async function runAgent(prompt: string, dir: string, store: Store, run: string, mark: UnsavedSession, place: Place, claim: Claim): Promise<{ answer: RunAnswer } | { error: string }> {
   const fake = process.env[RECOVER_AGENT_ENV];
   const claude = fake || Bun.which("claude");
   if (!claude) return { error: "the claude CLI is not on PATH" };
-  const child = Bun.spawn([claude, ...recoverArgs(prompt, dir)], {
+  // The agent leads its own process group, so the deadline stops each process it started. The
+  // claim names it: a runner that dies leaves it running, and the next runner must not start a
+  // second agent for the same session (inProgress), and stops this one after its deadline.
+  const child = spawn(claude, recoverArgs(prompt, dir), {
     cwd: dir,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
     // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway. Its
     // value is the id of the run, which each list entry of the run keeps. With the session, the
     // folder and the checkout, it holds each `kb` command to the limits of the run (checkRunCommand).
@@ -230,10 +244,28 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
     // no zsh file, so the `kb` of this plugin runs (measured on Claude Code 2.1.322).
     env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: run, [RECOVER_SESSION_ENV]: mark.session, [RECOVER_DIR_ENV]: dir, [RECOVER_REPO_ENV]: place.dir ?? "", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
   });
-  const timer = setTimeout(() => child.kill(), RUN_MS);
-  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  const chunks = { out: [] as Buffer[], err: [] as Buffer[] };
+  child.stdout?.on("data", (chunk: Buffer) => chunks.out.push(chunk));
+  child.stderr?.on("data", (chunk: Buffer) => chunks.err.push(chunk));
+  const ended = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((done) => {
+    child.on("error", (error) => done({ code: null, signal: null, error }));
+    child.on("close", (code, signal) => done({ code, signal }));
+  });
+  const group = child.pid;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (group !== undefined) {
+    agents.add(group);
+    const start = processStart(group);
+    if (start) writeClaim(store, mark.session, { ...claim, agent: { pid: group, start, deadline: new Date(Date.now() + RUN_MS).toISOString() } });
+    timer = setTimeout(() => stopGroup(group), RUN_MS);
+  }
+  const { code, signal, error } = await ended;
   clearTimeout(timer);
-  if (child.signalCode) return { error: `the run was stopped after ${RUN_MS / 60_000} minutes` };
+  if (group !== undefined) agents.delete(group);
+  if (error) return { error: oneLine(`claude did not start: ${error.message}`) };
+  if (signal) return { error: `the run was stopped after ${RUN_MS / 60_000} minutes` };
+  const out = Buffer.concat(chunks.out).toString();
+  const err = Buffer.concat(chunks.err).toString();
   let result: { is_error?: boolean; result?: string; subtype?: string; structured_output?: unknown } | null = null;
   try {
     result = JSON.parse(out);
@@ -252,7 +284,8 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
 async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined): Promise<{ notes: number; saved: boolean; error?: string }> {
   const claim = readClaim(store, mark.session);
   const attempts = (claim?.attempts ?? 0) + 1;
-  writeClaim(store, mark.session, { attempts, started: nowIso(), pid: process.pid });
+  const started: Claim = { attempts, started: nowIso(), pid: process.pid };
+  writeClaim(store, mark.session, started);
   countRun(store);
   const run = operationId();
   let dir: string | null = null;
@@ -264,7 +297,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     const file = join(dir, "conversation.md");
     writeFileSync(file, text, { mode: 0o600 });
     copyFileSync(SAVE_SKILL, join(dir, SAVE_COPY));
-    outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, mark, place);
+    outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, mark, place, started);
   } catch (error) {
     outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
   } finally {
@@ -303,32 +336,6 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
   }
 }
 
-/** Take the lock of the runner, or say that another runner holds it. A lock of a dead process is taken over. */
-function lock(store: Store): boolean {
-  const path = store.statePath(LOCK);
-  for (let i = 0; i < 2; i++) {
-    try {
-      const fd = openSync(path, "wx");
-      writeFileSync(fd, String(process.pid));
-      closeSync(fd);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
-      const pid = Number(readFileSync(path, "utf8"));
-      let pidAlive = false;
-      try {
-        process.kill(pid, 0);
-        pidAlive = true;
-      } catch (e) {
-        pidAlive = (e as NodeJS.ErrnoException).code === "EPERM";
-      }
-      if (pidAlive && Date.now() - statSync(path).mtimeMs < RUN_MS * (PER_START + 1)) return false;
-      rmSync(path, { force: true });
-    }
-  }
-  return false;
-}
-
 /** Keep the log short: only its end. */
 function trimLog(store: Store): void {
   const path = store.statePath(LOG);
@@ -344,7 +351,11 @@ function trimLog(store: Store): void {
 export async function runRecovery(store: Store, { cwd, root = null, by, now = new Date() }: { cwd: string; root?: string | null; by?: string; now?: Date }) {
   const done: { session: string; notes: number; saved: boolean; error?: string }[] = [];
   if (process.env[RECOVER_ENV] || !store.exists()) return done;
-  if (!lock(store)) return done;
+  // A runner that died leaves its lock, which the next one takes over. Each run has a deadline,
+  // so a live runner never holds it longer than its runs.
+  const lock = store.statePath(LOCK);
+  const token = takeLock(lock, { waitMs: 0, staleMs: RUN_MS * (PER_START + 1) });
+  if (token === undefined) return done;
   try {
     trimLog(store);
     const cap = store.config().recoverPerDay;
@@ -353,6 +364,8 @@ export async function runRecovery(store: Store, { cwd, root = null, by, now = ne
     // A start measures little in its 5 seconds. Here no person waits, so the rest is measured now.
     const start = performance.now();
     const marks = allUnsaved(store).filter((mark) => mark.session !== by);
+    // The agent of a runner that died runs on. Past its deadline, it stops here, as a failed attempt.
+    for (const mark of marks) stopOverdue(store, mark.session, now.getTime());
     settle(store, marks.filter((mark) => !mark.size && !mark.logged), () => performance.now() - start < MEASURE_MS);
     for (const { mark, place } of pickSessions(store, allUnsaved(store), { cwd, root, by, room, now: now.getTime() })) {
       const result = await recoverOne(store, mark, place, by);
@@ -361,7 +374,7 @@ export async function runRecovery(store: Store, { cwd, root = null, by, now = ne
     }
     return done;
   } finally {
-    rmSync(store.statePath(LOCK), { force: true });
+    dropLock(lock, token);
   }
 }
 
@@ -372,6 +385,14 @@ if (import.meta.main) {
     return i >= 0 ? args[i + 1] : undefined;
   };
   const cwd = flag("--cwd") ?? process.cwd();
+  // A runner that is stopped stops its agents too. One that is killed cannot: the next runner sees
+  // the agent in the claim, waits for it, and stops it after its deadline.
+  for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
+    process.on(signal, () => {
+      for (const group of agents) stopGroup(group);
+      process.exit(1);
+    });
+  }
   try {
     const { resolveRepo } = await import("../cli/scope.ts");
     const store = new Store();

@@ -83,6 +83,47 @@ describe("the automatic recovery", () => {
     expect(existsSync(mark)).toBe(true);
   });
 
+  // A runner can die while its agent works. A second agent for the same session would write the same notes twice.
+  test("an agent whose runner died blocks a second run of its session, and a later runner stops it after its deadline", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const pids = join(tempDir(), "pids");
+    const env = { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "8" };
+    const runner = Bun.spawn([process.execPath, join(ROOT, "hooks", "recover-run.ts"), "--cwd", dir], { env, stdout: "ignore", stderr: "ignore" });
+    for (let i = 0; i < 400 && !existsSync(pids); i++) await Bun.sleep(25);
+    runner.kill("SIGKILL");
+    await runner.exited;
+    const agent = Number(readFileSync(pids, "utf8").trim());
+    const runs = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      expect(runs(agent)).toBe(true);
+      Object.assign(process.env, { FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "1" });
+      expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([]);
+      expect(readFileSync(pids, "utf8").trim().split("\n")).toHaveLength(1);
+      // Past the deadline, the next runner stops it and tries again.
+      process.env.FAKE_RECOVER = "save";
+      const [done] = await runRecovery(store, { cwd: dir, by: "now", now: new Date(Date.now() + 11 * 60_000) });
+      expect(done).toMatchObject({ session: "s1", saved: true });
+      expect(runs(agent)).toBe(false);
+    } finally {
+      try {
+        process.kill(agent, "SIGKILL");
+      } catch {
+        // stopped
+      }
+      delete process.env.FAKE_PIDS;
+      delete process.env.FAKE_SLEEP;
+    }
+  }, 30_000);
+
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
   test("a session whose folder and repo are gone starts no runner and waits in kb status", () => {
     const store = tempStore();

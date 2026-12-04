@@ -334,7 +334,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   - A failed run (no network, a quota, an older Claude Code with no `--json-schema`) records its
     error, and the session stays unsaved. After 2 failed runs kb does not try it again by itself:
     `kb status` lists it with the error, for `/kb:recover all`. A run that is still going holds a
-    claim for 30 minutes, so two starts never read the same session.
+    claim that names its agent, so two starts never read the same session, also when the
+    runner died and its agent works on. The agent leads its own process group. After 10 minutes
+    it stops with each process it started, and a later runner stops one that a dead runner left.
   - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
     session confirms it), has low confidence, and is verified at the time the old session ended.
     Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the

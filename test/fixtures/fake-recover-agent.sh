@@ -23,6 +23,11 @@ case "$FAKE_RECOVER" in
     # A note, then an answer with no failed field.
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"report":"ok","rules":[]}}\n' ;;
+  sleep)
+    # A long run: it says its process id, then works for FAKE_SLEEP seconds.
+    echo "$$" >> "$FAKE_PIDS"
+    sleep "${FAKE_SLEEP:-5}"
+    answer ;;
   beside)
     # A /kb:recover of the same session writes while this run works, then this run fails.
     printf '%s' "{\"title\":\"A note of a recovery by hand\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Written beside the run.\"}" > "$PWD/hand.json"
