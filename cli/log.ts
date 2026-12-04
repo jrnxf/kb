@@ -17,7 +17,8 @@ export type WriteOp = "add" | "update" | "trash" | "restore" | "delete" | "verif
 
 /**
  * Why the record of an unsaved session was dropped. short: a measure found nothing to recover.
- * user: `kb unsaved --forget`. aged: 7 days passed. gone: its transcript is no longer on disk.
+ * user: `kb unsaved --forget`. aged: 7 days passed, and no measure found it worth a recovery.
+ * gone: its transcript is no longer on disk.
  */
 export const FORGET_WHYS = ["short", "user", "aged", "gone"] as const;
 export type ForgetWhy = (typeof FORGET_WHYS)[number];
