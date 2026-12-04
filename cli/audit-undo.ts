@@ -181,7 +181,8 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
     return { report: { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) }, stayed: [] };
   }
   // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
-  const promoted = new Set(store.notes().filter((note) => note.promoted_to).map((note) => note.id));
+  // A note in the trash counts too: a restore brings it back still marked as moved.
+  const promoted = new Set([...store.notes(), ...store.notes({ trashed: true })].filter((note) => note.promoted_to).map((note) => note.id));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
   const held = rules.splices.filter((splice) => holds(splice).length > 0);
   const settled = held.filter((splice) => holds(splice).some((id) => !open.some((note) => note.id === id)));

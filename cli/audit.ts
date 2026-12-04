@@ -448,12 +448,19 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   if (promotes.length > 0) {
     const file = target!;
     checkWritable(file);
-    let content = readInstructions(file);
+    const original = readInstructions(file);
+    let content = original;
     const splices: Splice[] = [];
     // A rule the file holds already is not added again: an Apply that failed after this write and
-    // runs again must not add the same lines twice.
+    // runs again must not add the same lines twice. A rule that an earlier promote of this Apply
+    // added holds the notes of this promote too, so an undo leaves it while one of them is still moved to it.
     for (const { rule, item, written } of promotes) {
-      if (hasRule(content, rule!)) continue;
+      if (hasRule(content, rule!)) {
+        if (hasRule(original, rule!)) continue;
+        const holders = splices.filter((splice) => hasRule(splice.inserted.join(""), rule!));
+        for (const splice of holders.length > 0 ? holders : splices) splice.notes = [...new Set([...(splice.notes ?? []), ...written.map((note) => note.id)])];
+        continue;
+      }
       const after = insertRule(content, rule!, item.section).content;
       splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/), notes: written.map((note) => note.id) });
       content = after;

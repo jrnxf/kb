@@ -526,3 +526,39 @@ describe("kb audit undo leaves what it cannot prove", () => {
     expect(() => refuseGitBusy(new Store(linked), "apply")).toThrow("git has an operation in progress");
   });
 });
+
+describe("kb audit undo keeps what a note or another writer still needs", () => {
+  /** Propose and apply only promotes: each pair is a note and the section its rule goes to. */
+  function promote(store: Store, rules: [id: string, rule: string, section: string][]) {
+    const items = rules.map(([id, rule, section]) => ({ id, action: "promote", why: "x", rule, section }));
+    proposeAudit(store, { items }, GLOBAL);
+    applyAudit(store, "global", { picks: items.map(({ id }) => ({ id, action: "promote" })) });
+  }
+  const edit = (store: Store, id: string) => {
+    const path = join(store.home, `notes/global/${id}.md`);
+    writeFileSync(path, readFileSync(path, "utf8").replace(`body of ${id}`, `body of ${id}, edited after the promote`));
+  };
+
+  test("two notes with one rule: an edit of the second note keeps the rule", () => {
+    const { store, file } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Style"], ["d", "- Keep sentences short.", "Style"]]);
+    edit(store, "d");
+
+    const outcome = undoAudit(store, "global");
+    expect(store.find("d")!.promoted_to).toBeDefined();
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 0, held: [{ notes: ["d"] }] } } });
+  });
+
+  test("a promoted note in the trash keeps its rule, so a restore gets the guidance back", () => {
+    const { store, file } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Style"]]);
+    expect(kb(store, ["trash", "c"]).code).toBe(0);
+
+    expect(undoAudit(store, "global")).toMatchObject({ status: "undone", undone: { instructions: { removed: 0, held: [{ notes: ["c"] }] } } });
+    expect(kb(store, ["restore", "c"]).code).toBe(0);
+    expect(store.find("c")!.promoted_to).toBeDefined();
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+  });
+
+});
