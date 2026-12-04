@@ -181,7 +181,8 @@ kb add reads: {"title", "kind", "body", "scope"?, "id"?, "anchors"?, "triggers"?
   the result is {"status": "newer", "id", "last_verified"}.
   With --recovered-from, a created or updated note is recorded in that unsaved session, so a second
   recovery of the session sees it. Its confidence is low, it is unconfirmed, and without --as-of it
-  is verified at the end of the session. An automatic recovery refuses any other --as-of.
+  is verified at the end of the session. An automatic recovery refuses any other --as-of, and kb
+  drops the time and check fields it passes (last_verified, verified_at_commit and the like).
   Without "id", a note with the same title in the same scope
   is not overwritten: the result is {"status": "exists", "id"}.
   Without "id", kb also compares the words of the new note with the notes of its scope and the

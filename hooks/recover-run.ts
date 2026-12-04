@@ -11,7 +11,7 @@
 // takes it back: `kb trash --recovered-from <session>`.
 //
 // Limits: PER_START sessions per start, recoverPerDay (local.json) per machine and day, and
-// MAX_ATTEMPTS failed runs per session. A failed run never marks a session saved.
+// MAX_ATTEMPTS failed runs per mark of a session. A failed run never marks a session saved.
 //
 // One helper per session: the runner takes the claim of the session with an exclusive create
 // before the spawn (takeClaim). No process signals a process that it did not start: only the
