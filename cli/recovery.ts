@@ -310,3 +310,9 @@ export function placeOf(store: Store, session: UnsavedSession, known: Set<string
   const dir = own ?? (isDir(session.main) ? session.main : scope && scope !== "global" ? (repoRoot(store, scope) ?? null) : null);
   return { scope, exists: isDir(session.cwd), dir, recoverable: scope !== null && (scope === "global" || dir !== null || known.has(scope)) };
 }
+
+/** The sessions that no note can be written for (`placeOf`). A session start does not try them; `kb status` lists them. */
+export function unrecoverable(store: Store, sessions: UnsavedSession[]): UnsavedSession[] {
+  let known: Set<string> | undefined;
+  return sessions.filter((session) => !placeOf(store, session, (known ??= new Set(knownScopes(store)))).recoverable);
+}

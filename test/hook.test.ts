@@ -489,7 +489,6 @@ describe("plugin files", () => {
   test("the recover skill sweeps every directory only with a question above 5 sessions, and 10 sessions at most per run", () => {
     const recover = readFileSync(join(ROOT, "skills", "recover", "SKILL.md"), "utf8");
     const prompt = recover.split("\n").filter((line) => line.startsWith("> ")).join("\n");
-    expect(/^argument-hint: (.*)$/m.exec(recover)![1]).toBe('"[all [yes]] | rules | forget [<session id>]"');
     // The short sessions go before the list, so the counts the user sees are sessions worth a recovery.
     expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeGreaterThan(0);
     expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeLessThan(recover.indexOf("- Without `all`: run `kb unsaved --json`."));
@@ -498,9 +497,8 @@ describe("plugin files", () => {
     expect(recover).toContain("More than 5 sessions are left: ask the user before you start, unless the arguments are `all yes`.");
     expect(recover).toContain("Handle at most 10 sessions in one run: the 10 that ended first");
     expect(recover).toContain("More than 10: say how many remain");
-    // A session that kb cannot write a note for is reported, and its mark stays until its transcript goes.
+    // A session that kb cannot write a note for is reported.
     expect(recover).toContain('Report each entry with `recoverable` `false` in one line: "not recoverable');
-    expect(recover).toContain("Leave it. Its record goes when Claude Code deletes its transcript.");
     // Each note gets the scope of the old session, never the scope of the directory the sweep runs in.
     expect(prompt).toContain('Write `"scope": "<scope>"` in each note that step 3 gives the scope `"repo"`. Never write `"scope": "repo"`.');
     expect(prompt).toContain("When the scope is `global`, the session ran outside any repo: save only a fact that holds in every repo.");

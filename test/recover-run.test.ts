@@ -12,11 +12,11 @@ const FAKE = join(ROOT, "test", "fixtures", "fake-recover-agent.sh");
 const HOOK = join(ROOT, "hooks", "session-start.ts");
 
 /** A session that ended with no save, long enough to be worth a recovery. */
-function lost(store: Store, session: string, cwd: string, ended: string): void {
+function lost(store: Store, session: string, cwd: string, ended: string, scope: string | null = "global"): void {
   const transcript = join(tempDir("kb-transcript-"), `${session}.jsonl`);
   const turn = (type: string, text: string) => JSON.stringify({ type, message: { role: type, content: [{ type: "text", text }] } });
   writeFileSync(transcript, Array.from({ length: 3 }, (_, i) => [turn("user", `prompt ${i} ${"word ".repeat(300)}`), turn("assistant", "answer")]).flat().join("\n"));
-  recordUnsaved(store, { session, transcript, cwd, ended, reason: "clear", scope: "global", root: cwd });
+  recordUnsaved(store, { session, transcript, cwd, ended, reason: "clear", scope, root: cwd });
 }
 
 const unsaved = (store: Store) => allUnsaved(store).map((mark) => mark.session).sort();
@@ -53,6 +53,16 @@ describe("the automatic recovery", () => {
     const items = kb(store, ["status", "--json"], { cwd: dir }).json.items;
     expect(items).toContainEqual({ kind: "recover-failed", part: "wait", what: "kb could not recover 1 past session by itself: API Error: the usage limit is reached", command: "/kb:recover all" });
     expect(items.some((item: { command: string }) => item.command === "/kb:recover")).toBe(false);
+  });
+
+  // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
+  test("a session whose folder and repo are gone starts no runner and waits in kb status", () => {
+    const store = tempStore();
+    const gone = tempDir("kb-gone-");
+    lost(store, "s1", gone, "2026-01-05T10:00:00Z", "github.com/example/deleted");
+    rmSync(gone, { recursive: true, force: true });
+    expect(wanted(store, "now")).toBe(false);
+    expect(kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items).toContainEqual({ kind: "unrecoverable", part: "wait", what: "kb cannot recover 1 past session by itself: its folder and repo are gone.", command: "/kb:recover all" });
   });
 
   test("recovers 2 sessions per start, this checkout first and then the newest, up to the daily limit", async () => {
@@ -128,7 +138,7 @@ describe("the automatic recovery", () => {
         stdin: Buffer.from(JSON.stringify({ source: "startup", session_id: session, cwd: tempDir("kb-plain-") })),
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: "/usr/bin/false", ...vars },
+        env: { ...process.env, CLAUDE_CODE_ENTRYPOINT: "cli", KB_HOME: store.home, KB_RECOVER_AGENT: "/usr/bin/false", ...vars },
       });
       expect(await run.exited).toBe(0);
       return existsSync(store.statePath(LOG));

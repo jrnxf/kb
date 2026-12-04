@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_ENV, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, writeClaim } from "../cli/recovery.ts";
+import { type Place, RECOVER_ENV, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, unrecoverable, writeClaim } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store } from "../cli/store.ts";
@@ -68,7 +68,8 @@ const SCHEMA = {
 export function wanted(store: Store, session: string | undefined, now = new Date()): boolean {
   const cap = store.config().recoverPerDay;
   if (cap <= 0 || startedToday(store, now) >= cap) return false;
-  return allUnsaved(store).some((mark) => mark.session !== session && (mark.logged || !mark.size) && !givenUp(readClaim(store, mark.session), now.getTime()));
+  const open = allUnsaved(store).filter((mark) => mark.session !== session && (mark.logged || !mark.size) && !givenUp(readClaim(store, mark.session), now.getTime()));
+  return open.length > unrecoverable(store, open).length;
 }
 
 /**

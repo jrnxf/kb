@@ -8,14 +8,14 @@
 
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
-import { givenUpSessions, waitingRules } from "../cli/recovery.ts";
+import { givenUpSessions, unrecoverable, waitingRules } from "../cli/recovery.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
 import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
 import type { Store } from "../cli/store.ts";
 import type { Window } from "../cli/window.ts";
 import { autoMemoryState, memoryFix } from "./auto-memory.ts";
-import { ELSEWHERE_FLOOR, lostSessions } from "./unsaved-notice.ts";
+import { BUDGET_MS, ELSEWHERE_FLOOR, lostSessions, settle } from "./unsaved-notice.ts";
 
 /** `wait`: the user must act. `did`: kb acted, and the user may take it back. */
 export type Part = "wait" | "did";
@@ -148,6 +148,18 @@ const recoverFailed: Kind = {
   },
 };
 
+/** Sessions worth a recovery that the recovery by itself skips: their folder and repo are gone. */
+const unrecoverableKind: Kind = {
+  id: "unrecoverable",
+  part: "wait",
+  find({ store, session, budget = BUDGET_MS, unsaved }) {
+    if (store.config().recoverPerDay <= 0) return [];
+    const start = performance.now();
+    const n = settle(store, unrecoverable(store, unsaved().filter((entry) => entry.session !== session)), () => performance.now() - start < budget).worth;
+    return n === 0 ? [] : [{ kind: "unrecoverable", part: "wait", what: `kb cannot recover ${count(n, "past session")} by itself: ${n === 1 ? "its folder and repo are" : "their folders and repos are"} gone.`, command: "/kb:recover all" }];
+  },
+};
+
 /** Rules that a recovery found in a past session. A rule goes to an instruction file only with the user's yes. */
 const recoverRules: Kind = {
   id: "recover-rules",
@@ -238,7 +250,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, recoverRules, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
