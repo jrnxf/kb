@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, proposeAudit, readAudit } from "../cli/audit.ts";
 import { undoAudit, undoText } from "../cli/audit-undo.ts";
 import { readLog } from "../cli/log.ts";
+import { updateNote } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
 import { kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
@@ -122,6 +123,28 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
     expect(readFileSync(file, "utf8")).toContain("Keep sentences short.");
     expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+  });
+
+  test("a later kb write in another part of a note merges, and the note keeps the later check", () => {
+    const { store, picks } = setup();
+    // The Apply and the later writes each give the note another time of its last check.
+    setSystemTime(new Date(Date.now() - 60_000));
+    applyAudit(store, "global", { picks });
+    setSystemTime();
+    // Both write the check lines of the note, which the Apply wrote too.
+    expect(kb(store, ["verify", "a"]).code).toBe(0);
+    setSystemTime(new Date(Date.now() + 60_000));
+    updateNote(store, { id: "a", title: "A title from later" }, GLOBAL);
+    setSystemTime();
+    const later = store.find("a")!;
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    const a = store.find("a")!;
+    expect(a.body.trim()).toBe("body of a");
+    expect(a.title).toBe("A title from later");
+    expect(a.last_verified).toBe(later.last_verified);
+    expect(store.find("b")!.trashed).toBeFalsy();
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
   });
 
   test("a rule line that the user edited since the Apply stays in the file", () => {

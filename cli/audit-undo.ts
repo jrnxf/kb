@@ -5,19 +5,59 @@
 //
 // A later change to a note the Apply changed can stop the undo. kb takes the merge git makes and
 // nothing more: when git finds a conflict in a note, the undo stops, the store is as it was, and the
-// error names the notes. kb never picks a side for a note.
+// error names the notes. kb never picks a side for a note. Only the lines of a note's last check
+// differ: every kb write of a note sets them, so the later check stays, and git merges the rest.
 
-import { accessSync, constants, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { canUndo, findApplyCommit, readAll, writeAll } from "./audit.ts";
 import { unsplice } from "./instructions.ts";
-import { KbError } from "./note.ts";
+import { KbError, type Note, parseNote, serializeNote } from "./note.ts";
 import { type Store, git } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
 /** A path of the store that holds a note. Every other file an Apply commits is generated, so a revert never takes it back. */
 const isNote = (path: string) => path.startsWith("notes/") || path.startsWith("trash/");
+
+/** The lines that say when and at what commit a note was last checked. The Apply sets them, and so does every later kb write of the note. */
+const CHECK = ["last_verified", "verified_at_commit", "anchor_hashes"] as const;
+
+/**
+ * Merge a note in conflict again, with the check of the later write in all three versions. The
+ * later write checked the note after the Apply, so its check stays. Returns false when the rest of
+ * the note still conflicts, or when the conflict is not in the check lines.
+ */
+function mergeKeepingCheck(store: Store, path: string): boolean {
+  let base: Note, ours: Note, theirs: Note;
+  try {
+    // A revert stages the Apply as 1, HEAD as 2 and the state before the Apply as 3.
+    [base, ours, theirs] = [1, 2, 3].map((stage) => {
+      const shown = git(store.home, "show", `:${stage}:${path}`);
+      if (!shown.ok) throw new KbError(`no stage ${stage}`);
+      return parseNote(shown.out);
+    }) as [Note, Note, Note];
+  } catch {
+    return false;
+  }
+  const later = CHECK.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
+  if (later.length === 0) return false;
+  const withLater = (note: Note): Note => ({ ...note, ...Object.fromEntries(later.map((key) => [key, ours[key]])) });
+  const dir = mkdtempSync(join(tmpdir(), "kb-undo-"));
+  try {
+    const [current, original, other] = ["ours", "base", "theirs"].map((name) => join(dir, name));
+    writeFileSync(current!, serializeNote(ours));
+    writeFileSync(original!, serializeNote(withLater(base)));
+    writeFileSync(other!, serializeNote(withLater(theirs)));
+    if (!git(store.home, "merge-file", current!, original!, other!).ok) return false;
+    writeFileSync(join(store.home, path), readFileSync(current!));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return git(store.home, "add", "--", `:(literal)${path}`).ok;
+}
 
 export function undoAudit(store: Store, scope: string): UndoOutcome {
   const all = readAll(store);
@@ -53,9 +93,10 @@ export function undoAudit(store: Store, scope: string): UndoOutcome {
     const step = git(store.home, "revert", "--no-commit", commit);
     if (!step.ok) {
       const conflicts = git(store.home, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
-      if (conflicts.some(isNote)) {
+      const unmerged = conflicts.filter(isNote).filter((path) => !mergeKeepingCheck(store, path));
+      if (unmerged.length > 0) {
         git(store.home, "revert", "--abort");
-        return conflicts.filter(isNote);
+        return unmerged;
       }
       // A conflict in a generated file only: the next step takes the file as it is.
       if (conflicts.length === 0) {
