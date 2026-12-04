@@ -638,7 +638,7 @@ export class Store {
           // Only the paths that changed: a path that was made and removed again is not a pathspec git knows.
           const status = gitRaw(this.home, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...(options.all ? ["."] : touched.map((path) => `:(literal)${path}`)));
           if (!status.ok) return { committed: false, error: status.err.trim() || "git status failed" };
-          const changed = status.out.split(" ").filter(Boolean).map((entry) => entry.slice(3));
+          const changed = status.out.split("\0").filter(Boolean).map((entry) => entry.slice(3));
           if (changed.length > 0) {
             const paths = changed.map((path) => `:(literal)${path}`);
             const added = git(this.home, "add", "-A", "--", ...paths);
