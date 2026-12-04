@@ -148,6 +148,22 @@ describe("kb audit undo", () => {
     expect(store.find("c")!.promoted_to).toBeUndefined();
   });
 
+  test("a note the Apply trashed, that the user restored and trashed again, comes back with no trash time", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    moveNotes(store, ["b"], false);
+    setSystemTime(new Date(Date.now() + 86_400_000));
+    try {
+      moveNotes(store, ["b"], true);
+    } finally {
+      setSystemTime();
+    }
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(store.find("b")!.trashed).toBeFalsy();
+    expect(store.find("b")!.trashed_at).toBeUndefined();
+  });
+
   test("a note whose trash time ran out comes back from the receipt", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });

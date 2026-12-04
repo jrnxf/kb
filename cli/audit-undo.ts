@@ -52,10 +52,11 @@ function merge3(store: Store, current: string, base: string, other: string): str
 
 /**
  * The text that the undo writes for a note, or undefined when the changes overlap. A later check of
- * the note stays, and so does a later trash time: when only those lines make the conflict, the merge
- * runs again with the later lines in all three texts.
+ * the note stays: when only those lines make the conflict, the merge runs again with the later lines
+ * in all three texts. A later trash time stays only when the note stays in the trash. A note that
+ * leaves the trash gets no trash time.
  */
-function mergeNote(store: Store, current: string, applied: AppliedNote): string | undefined {
+function mergeNote(store: Store, current: string, applied: AppliedNote, staysInTrash: boolean): string | undefined {
   if (current === applied.before.text) return current;
   if (current === applied.after.text) return applied.before.text;
   const plain = merge3(store, current, applied.after.text, applied.before.text);
@@ -66,8 +67,10 @@ function mergeNote(store: Store, current: string, applied: AppliedNote): string 
   } catch {
     return undefined;
   }
-  const later = LATER.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
-  if (later.length === 0) return undefined;
+  const reset = !staysInTrash && !isDeepStrictEqual(ours.trashed_at, base.trashed_at);
+  if (reset) ours = { ...ours, trashed_at: base.trashed_at };
+  const later = LATER.filter((key) => (staysInTrash || key !== "trashed_at") && !isDeepStrictEqual(ours[key], base[key]));
+  if (later.length === 0 && !reset) return undefined;
   const withLater = (note: Note): string => serializeNote({ ...note, ...Object.fromEntries(later.map((key) => [key, ours[key]])) });
   return merge3(store, serializeNote(ours), withLater(base), withLater(other));
 }
@@ -118,14 +121,14 @@ export function undoAudit(store: Store, scope: string, applyId?: string): UndoOu
       if (inTrash !== undefined && there !== undefined) {
         conflicts.push(`${note.id} (${before.path} is taken)`);
       } else if (inTrash !== undefined) {
-        const text = mergeNote(store, inTrash, note);
+        const text = mergeNote(store, inTrash, note, false);
         if (text === undefined) conflicts.push(note.id);
         else {
           changes.push({ path: after.path }, { path: before.path, text });
           restored.add(note.id);
         }
       } else if (there !== undefined) {
-        const text = mergeNote(store, there, note);
+        const text = mergeNote(store, there, note, false);
         if (text === undefined) conflicts.push(note.id);
         else if (text !== there) changes.push({ path: before.path, text });
       } else {
@@ -143,7 +146,7 @@ export function undoAudit(store: Store, scope: string, applyId?: string): UndoOu
       continue;
     }
     const current = read(path)!;
-    const text = mergeNote(store, current, note);
+    const text = mergeNote(store, current, note, path.startsWith("trash/"));
     if (text === undefined) conflicts.push(note.id);
     else if (text !== current) changes.push({ path, text });
     back.push(note.id);
