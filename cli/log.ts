@@ -49,8 +49,6 @@ export interface StartEvent {
   hidden: string[];
   /** HOLDBACK: true for a start that kept the old policy for bodies. A line of an older kb has no flag. */
   holdback?: boolean;
-  /** A start that no person watched: a headless run. A line of an older kb has no flag. */
-  headless?: true;
   /** Characters of the whole hook output. `fixed` is all that is not a brief, an index line or a body. */
   chars: { fixed: number; briefs?: number; index: number; bodies: number; total: number };
 }
@@ -294,14 +292,12 @@ export function readSpan(store: Store, from: LogMark | null, to: LogMark, ev?: L
   return events;
 }
 
-/** The events in time order, of one session, of one kind, or from a start time on. A line that does not parse is skipped. */
-export function readLog(store: Store, filter: { since?: Date; session?: string; ev?: Logged["ev"] } = {}): Logged[] {
+/** The events in time order, of one session or from a start time on. A line that does not parse is skipped. */
+export function readLog(store: Store, filter: { since?: Date; session?: string } = {}): Logged[] {
   const from = filter.since ? stamp(filter.since) : "";
-  const ofKind = (event: Logged) => filter.ev === undefined || event.ev === filter.ev;
-  // A line holds its kind as JSON text, so a line of another kind is not even parsed.
-  if (filter.session === undefined) return scanLog(store, from, filter.ev ? `"ev":"${filter.ev}"` : undefined).filter(ofKind);
+  if (filter.session === undefined) return scanLog(store, from);
   // A line holds its session id as JSON text. Only a line with that text can belong to the session.
-  return scanLog(store, from, JSON.stringify(filter.session).slice(1, -1)).filter((event) => event.session === filter.session && ofKind(event));
+  return scanLog(store, from, JSON.stringify(filter.session).slice(1, -1)).filter((event) => event.session === filter.session);
 }
 
 // ---- summary ----

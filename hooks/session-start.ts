@@ -122,7 +122,6 @@ try {
     source: typeof input.source === "string" ? input.source : "unknown",
     // HOLDBACK: the flag says which policy this start had. Only the hold-back arm has bodies.
     holdback: context.holdback,
-    ...(attended() ? {} : { headless: true as const }),
     briefs: context.briefs,
     bodies: context.bodies,
     index: context.index,

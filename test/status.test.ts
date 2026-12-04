@@ -125,6 +125,12 @@ describe("the digest of a session start", () => {
     // With no session, the newest window of the checkout. The third thing is in no window yet.
     expect(status().items.map((item: Item) => item.what)).toEqual(["Second thing."]);
     expect(status(["--session", "b"]).since).toEqual(expect.any(String));
+    // The session started in this checkout. For another checkout it lists the newest window of that one.
+    const other = tempDir("kb-plain-");
+    await start(store, other, "o1");
+    act(store, "Fourth thing.");
+    await start(store, other, "o2");
+    expect(status(["--session", "b", "--repo", other]).items.map((item: Item) => item.what)).toEqual(["Fourth thing."]);
     // The command is whole: no item shows a cut command.
     expect(kb(store, ["status"], { cwd: dir, env }).stdout).not.toContain("...");
   }, 30_000);

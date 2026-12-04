@@ -79,9 +79,11 @@ export function openWindow(store: Store, checkout: string, session: string | und
 
 /**
  * The window that `kb status` shows. In a session, the window that the start of that session
- * counted. Else, and for a session that had none (a resumed one), the newest window of the checkout.
+ * counted in this checkout. Else, and for a session that had none there (a resumed one, or one
+ * started in another checkout), the newest window of the checkout.
  */
 export function windowOf(store: Store, checkout: string, session?: string): Window | null {
   const state = read(store);
-  return (session !== undefined ? state.sessions[session]?.window : undefined) ?? state.checkouts[checkout] ?? null;
+  const own = session !== undefined ? state.sessions[session] : undefined;
+  return (own?.checkout === checkout ? own.window : undefined) ?? state.checkouts[checkout] ?? null;
 }
