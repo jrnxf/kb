@@ -14,12 +14,12 @@
 // MAX_ATTEMPTS failed runs per session. A failed run never marks a session saved.
 
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_ENV, candidates, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, unrecoverable, writeClaim } from "../cli/recovery.ts";
+import { type Place, RECOVER_DIR_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, candidates, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, unrecoverable, writeClaim } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store } from "../cli/store.ts";
@@ -46,7 +46,9 @@ const LOG_KEEP = 64 * 1024;
 
 const PLUGIN = join(import.meta.dir, "..");
 const BASH = "/bin/bash";
-const SAVE_SKILL = join(PLUGIN, "skills", "save");
+const SAVE_SKILL = join(PLUGIN, "skills", "save", "SKILL.md");
+/** The copy of the save skill in the run's folder: the run reads nothing outside that folder. */
+const SAVE_COPY = "save-skill.md";
 
 /** What the run may do with kb: search, read and write notes. */
 export const RECOVER_TOOLS = ["Bash(kb search *)", "Bash(kb show *)", "Bash(kb add *)", "Bash(kb help*)"];
@@ -126,9 +128,10 @@ function skillPrompt(): string {
 /** The prompt of one run: the skill's subagent prompt with the values filled in, then what changes with nobody there. */
 export function recoverPrompt(mark: UnsavedSession, place: Place, file: string): string {
   const scope = place.scope ?? "global";
-  const repo = place.dir ? `Pass \`--repo ${place.dir}\` to every \`kb add\` and \`kb search\`.` : "The directory of the session is gone. Pass no `--repo`.";
+  // kb takes the checkout from the run's environment (checkRunCommand), so the run names no path outside its folder.
+  const repo = "Pass no `--repo`: kb knows the checkout of the old session.";
   const filled = skillPrompt()
-    .replaceAll("<this skill's base directory>/../save/SKILL.md", join(SAVE_SKILL, "SKILL.md"))
+    .replaceAll("<this skill's base directory>/../save/SKILL.md", join(dirname(file), SAVE_COPY))
     .replaceAll("<the --repo sentence>", repo)
     .replaceAll("<date of ended>", mark.ended.slice(0, 10))
     .replaceAll("<file>", file)
@@ -150,19 +153,43 @@ export function recoverPrompt(mark: UnsavedSession, place: Place, file: string):
 }
 
 /**
- * The arguments of `claude` for a run in `dir`, the folder of the conversation. `--setting-sources ""`
- * loads no settings file, so no plugin: no kb hook runs in the run, and no allow rule of the user
- * widens what it may do. In dontAsk mode a call that no rule allows is denied.
- * Read gets one rule per folder: the conversation and the save skill, never the repo. Edit, which
- * also covers Write, gets the run's own folder only: a headless run has no scratchpad, and without
- * it dontAsk denies the note file that `kb add --file` reads (measured on Claude Code 2.1.322). The setting
- * blockReadsOutsideWorkingDirectories is not used: it also denies `kb search --repo <checkout>`,
- * because the checkout is a path outside the working directories (measured on Claude Code 2.1.322).
+ * The arguments of `claude` for a run in `dir`, its own folder: the conversation, a copy of the save
+ * skill and the note files. `--setting-sources ""` loads no settings file, so no plugin: no kb
+ * hook runs in the run, and no allow rule of the user widens what it may do. `--strict-mcp-config`
+ * loads no MCP server, `--tools` gives the four tools the save needs, and
+ * blockReadsOutsideWorkingDirectories keeps every read in `dir`. In dontAsk mode a call that no
+ * rule allows is denied. Read and Edit (which also covers Write) get `dir` only. The run passes
+ * kb no path outside `dir`: kb takes the checkout from the environment (checkRunCommand).
+ * `--no-session-persistence` keeps no transcript of the run on disk.
+ * Measured on Claude Code 2.1.322: a Read, `cat`, `ls`, `env`, `printenv`, `git log` and a write
+ * outside `dir` were all denied, and a read and a write in `dir` worked.
  */
 export function recoverArgs(prompt: string, dir: string): string[] {
-  const read = (folder: string) => `Read(/${folder}/**)`;
-  const edit = `Edit(/${dir}/**)`;
-  return ["-p", prompt, "--model", RECOVER_MODEL, "--setting-sources", "", "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA), "--allowedTools", ...RECOVER_TOOLS, read(dir), read(SAVE_SKILL), edit];
+  const settings = { permissions: { blockReadsOutsideWorkingDirectories: true } };
+  return [
+    "-p",
+    prompt,
+    "--model",
+    RECOVER_MODEL,
+    "--setting-sources",
+    "",
+    "--settings",
+    JSON.stringify(settings),
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--tools",
+    "Bash,Read,Edit,Write",
+    "--permission-mode",
+    "dontAsk",
+    "--output-format",
+    "json",
+    "--json-schema",
+    JSON.stringify(SCHEMA),
+    "--allowedTools",
+    ...RECOVER_TOOLS,
+    `Read(/${dir}/**)`,
+    `Edit(/${dir}/**)`,
+  ];
 }
 
 export interface RunAnswer {
@@ -174,8 +201,11 @@ export interface RunAnswer {
 /** One line for the log and for `kb status`: never more than 200 characters, and masked. */
 const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
 
-/** Run the agent for one session in `dir`. Returns its answer, or the error of a failed run. */
-async function runAgent(prompt: string, dir: string, store: Store): Promise<{ answer: RunAnswer } | { error: string }> {
+/**
+ * Run the agent for one session in `dir`. `run` is the id of the run, `mark` and `place` the
+ * session it recovers. Returns its answer, or the error of a failed run.
+ */
+async function runAgent(prompt: string, dir: string, store: Store, run: string, mark: UnsavedSession, place: Place): Promise<{ answer: RunAnswer } | { error: string }> {
   const fake = process.env[RECOVER_AGENT_ENV];
   const claude = fake || Bun.which("claude");
   if (!claude) return { error: "the claude CLI is not on PATH" };
@@ -184,12 +214,14 @@ async function runAgent(prompt: string, dir: string, store: Store): Promise<{ an
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway.
+    // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway. Its
+    // value is the id of the run, which each list entry of the run keeps. With the session, the
+    // folder and the checkout, it holds each `kb` command to the limits of the run (checkRunCommand).
     // No sync: the runner's process is not the place to push or pull.
     // The Bash tool loads the functions and aliases of the user's shell. A zsh function named `kb`
     // that runs another copy of kb wins over PATH, and an older kb writes no undo list. Bash reads
     // no zsh file, so the `kb` of this plugin runs (measured on Claude Code 2.1.322).
-    env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: "1", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
+    env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: run, [RECOVER_SESSION_ENV]: mark.session, [RECOVER_DIR_ENV]: dir, [RECOVER_REPO_ENV]: place.dir ?? "", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
   });
   const timer = setTimeout(() => child.kill(), RUN_MS);
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -209,11 +241,11 @@ async function runAgent(prompt: string, dir: string, store: Store): Promise<{ an
 
 /** Recover one session. Returns how many notes the run wrote and if it saved the session. */
 async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined): Promise<{ notes: number; saved: boolean; error?: string }> {
-  const before = readLedger(store, mark.session)?.entries.length ?? 0;
   const claim = readClaim(store, mark.session);
   const attempts = (claim?.attempts ?? 0) + 1;
   writeClaim(store, mark.session, { attempts, started: nowIso(), pid: process.pid });
   countRun(store);
+  const run = operationId();
   let dir: string | null = null;
   let outcome: { answer: RunAnswer } | { error: string };
   try {
@@ -222,21 +254,22 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
     const file = join(dir, "conversation.md");
     writeFileSync(file, text, { mode: 0o600 });
-    outcome = await runAgent(recoverPrompt(mark, place, file), dir, store);
+    copyFileSync(SAVE_SKILL, join(dir, SAVE_COPY));
+    outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, mark, place);
   } catch (error) {
     outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
   } finally {
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
-  const ledger = readLedger(store, mark.session);
-  const wrote = new Set((ledger?.entries ?? []).slice(before).map((entry) => entry.id)).size;
+  // Only what this run wrote: a /kb:recover of the same session may write beside it.
+  const wrote = new Set((readLedger(store, mark.session)?.entries ?? []).filter((entry) => entry.run === run).map((entry) => entry.id)).size;
   // One line for each recovery that wrote a note, also for one that failed later: the notes are there, and the command takes them back.
   if (wrote > 0) {
     logEvent(store, {
       ev: "did",
       kind: "recover",
       session: mark.session,
-      op: operationId(),
+      op: run,
       notes: wrote,
       what: `Recovered ${wrote === 1 ? "1 note" : `${wrote} notes`} from the session of ${mark.ended.slice(0, 10)} in ${mark.cwd}.`,
       command: `kb trash --recovered-from ${mark.session}`,

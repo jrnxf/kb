@@ -319,8 +319,14 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     start measured yet, then recovers up to 2 that are worth it: those of this checkout first,
     then those of other directories, the newest first. Each one is one headless Sonnet run
     (`claude -p --setting-sources ""`, so no plugin and no kb hook loads in it) with the prompt of
-    `/kb:recover`. It may run `kb search`, `kb show`, `kb add` and `kb help`, read its
-    conversation and the save skill, and write note files in its own temp folder. Nothing else.
+    `/kb:recover`. It may run `kb search`, `kb show`, `kb add` and `kb help`, and read and write
+    files in its own temp folder, which holds its conversation and a copy of the save skill.
+    Nothing else: it loads no MCP server, reads nothing outside that folder
+    (`blockReadsOutsideWorkingDirectories`), and keeps no transcript of its own
+    (`--no-session-persistence`). kb holds each command of the run to the same limits, whatever
+    the run passes: no other `kb` command, no `--repo` (kb knows the checkout of the old
+    session), no changed lines in `kb show`, and `kb add` only with `--recovered-from` that
+    session and a `--file` in the run's folder.
   - A machine starts at most `recoverPerDay` runs per day (local.json, 15 by default, local time).
     `0` turns the recovery by itself off, and `kb status` then lists the sessions for `/kb:recover`.
     A measured run took 26 s and 11 turns: 3,200 output tokens and 371,000 input tokens, most of

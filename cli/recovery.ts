@@ -7,7 +7,8 @@
 // - recover-count.json: how many automatic runs started today.
 // Nothing here is synced: a recovery is of a transcript on this machine.
 
-import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { logEvent } from "./log.ts";
 import { KbError } from "./note.ts";
@@ -22,6 +23,52 @@ import { moveNotes, nowIso, revertChange } from "./write.ts";
  * its SessionEnd leaves no mark, should a kb hook run in it at all.
  */
 export const RECOVER_ENV = "KB_RECOVER_RUN";
+/** The session that the run recovers: its `kb add` must name it in `--recovered-from`. */
+export const RECOVER_SESSION_ENV = "KB_RECOVER_SESSION";
+/** The run's own folder: the only folder that `kb add --file` reads in the run. */
+export const RECOVER_DIR_ENV = "KB_RECOVER_DIR";
+/** The checkout of the old session, or empty when it is gone. kb takes it in place of `--repo`. */
+export const RECOVER_REPO_ENV = "KB_RECOVER_REPO";
+
+/** What a `kb` command in a run may be: read notes, and write the notes of that one recovery. */
+const RUN_COMMANDS = ["add", "search", "show", "help", "--help", "-h"];
+
+/**
+ * The limits of a `kb` command inside an automatic run (RECOVER_ENV set). Claude Code lets the run
+ * call `kb search`, `kb show` and `kb add` only, and these limits hold whatever flags it passes:
+ * - no other command, so the run trashes, reverts and syncs nothing;
+ * - no `--repo`: kb takes the checkout of the old session from RECOVER_REPO_ENV, so the run names
+ *   no path outside its folder;
+ * - `kb add` writes only for this session (`--recovered-from`, so each note is unconfirmed and on
+ *   the undo list) and reads its JSON only from a file in the run's folder, never stdin.
+ * `kb show` prints no changed lines in a run (cmdShow): a diff of the repo can hold a secret.
+ * It sets the repo flag to that checkout.
+ */
+export function checkRunCommand(command: string | undefined, flags: Map<string, unknown>): void {
+  const run = process.env[RECOVER_ENV];
+  if (!run) return;
+  if (command === undefined || !RUN_COMMANDS.includes(command)) {
+    throw new KbError(`${command ? `kb ${command}` : "kb with no command"} is not open to an automatic recovery. It runs \`kb search\`, \`kb show\` and \`kb add\` only.`);
+  }
+  if (flags.has("repo")) throw new KbError("an automatic recovery passes no --repo: kb knows the checkout of the old session.");
+  const repo = process.env[RECOVER_REPO_ENV];
+  // With the checkout gone, the run's folder is no repo, so its notes are global or name their scope.
+  flags.set("repo", repo || process.env[RECOVER_DIR_ENV] || ".");
+  if (command !== "add") return;
+  const session = process.env[RECOVER_SESSION_ENV];
+  if (!session || flags.get("recovered-from") !== session) throw new KbError(`an automatic recovery writes with \`--recovered-from ${session ?? "<session>"}\`, the session it recovers.`);
+  const file = flags.get("file");
+  const dir = process.env[RECOVER_DIR_ENV];
+  if (typeof file !== "string" || !dir) throw new KbError("an automatic recovery passes its note with `--file <path>` in its own folder, not stdin.");
+  let path: string;
+  try {
+    path = realpathSync(resolve(file));
+  } catch {
+    throw new KbError(`cannot read --file ${file}: no such file`);
+  }
+  const top = realpathSync(dir);
+  if (!path.startsWith(`${top}/`)) throw new KbError(`an automatic recovery reads --file only in its own folder, ${top}.`);
+}
 
 /** tidyTrash prunes this folder by name (cli/write.ts). */
 const LEDGERS = "recovered";
@@ -52,6 +99,8 @@ export interface LedgerEntry {
    * note only while the file holds those bytes, so an edit, a confirm or a later write stays.
    */
   sha256?: string;
+  /** The automatic run that wrote it (RECOVER_ENV). A /kb:recover beside it has none. */
+  run?: string;
   at: string;
   /** Taken back by `kb trash --recovered-from`. */
   done?: true;

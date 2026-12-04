@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { dropRules, inProgress, knownScopes, placeOf, readClaim, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, readClaim, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -334,7 +334,8 @@ function addNote(store: Store, args: Args, text: string): Output {
   const recovered = (id: string, change: "created" | "updated", receipt: { op: string } | { sha256: string }) => {
     if (from === undefined) return;
     recordRecovered(store, from, id);
-    recordInLedger(store, from, { id, change, ...receipt });
+    const run = process.env[RECOVER_ENV];
+    recordInLedger(store, from, { id, change, ...receipt, ...(run ? { run } : {}) });
   };
   // --auto: kb writes this note by itself, and no person read it first (Note.unconfirmed). So does a
   // recovery: nobody reads its notes before they are saved, and nobody can check an old conversation
@@ -556,7 +557,9 @@ function cmdShow(store: Store, args: Args): Output {
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
   let diff: ChangedLines = { text: "", unknown: [], late: false };
-  if (!note.trashed && note.scope !== "global" && note.anchors.length > 0) {
+  // An automatic recovery run gets no lines of the repo: a diff can hold a secret, and the run is
+  // there to save an old session, not to check notes against today's code.
+  if (!note.trashed && note.scope !== "global" && note.anchors.length > 0 && !process.env[RECOVER_ENV]) {
     const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store, { record: false });
     if (repo.root && repo.scope === note.scope) changed = changedSinceCheck(note, repo.root);
     if (repo.root && changed.length > 0) diff = changedLines(note, changed, repo.root, SHOW_DIFF_CHARS);
@@ -1209,6 +1212,8 @@ async function main(): Promise<number> {
     }
     const args = parseArgs(rest, command);
     json = args.flags.has("json");
+    // Inside an automatic recovery run, kb holds the run to its own limits, whatever it passes.
+    checkRunCommand(command, args.flags);
     const store = new Store();
     // A note whose time in the trash is up is gone before any command reads the store.
     if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {

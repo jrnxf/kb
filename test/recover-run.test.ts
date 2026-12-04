@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
 import { readClaim, readLedger } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, runRecovery, wanted } from "../hooks/recover-run.ts";
-import { ROOT, kb, machineConfig, putNote, tempDir, tempStore } from "./helpers.ts";
+import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const FAKE = join(ROOT, "test", "fixtures", "fake-recover-agent.sh");
 const HOOK = join(ROOT, "hooks", "session-start.ts");
@@ -226,5 +226,89 @@ describe("the undo of a recovery", () => {
     expect(undo.code).toBe(0);
     expect(store.find("existing")!.body).toBe("The text before.");
     expect(readLedger(store, "s1")!.entries.every((e) => e.done)).toBe(true);
+  });
+});
+
+// The run reads an old conversation with nobody there. Its kb commands must stay inside the run's limits, whatever it passes.
+describe("the limits of a kb command in a run", () => {
+  /** A store with a recovery of s1 under way, a repo with a note on a changed file, and the run's folder. */
+  function setup() {
+    const store = tempStore();
+    const repo = tempRepo({ remote: "https://github.com/example/limits.git" });
+    const login = (password: string) => writeFileSync(join(repo, "db.ts"), `export function connect() {\n  return login("admin", "${password}");\n}\n`);
+    login("hunter2");
+    sh(repo, "git", "add", "-A");
+    sh(repo, "git", "commit", "-q", "-m", "db");
+    const id = kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ title: "The connect function holds the database login", kind: "gotcha", body: "See connect.", anchors: ["db.ts#connect"] }) }).json.id as string;
+    login("hunter3");
+    lost(store, "s1", repo, "2026-01-05T10:00:00Z");
+    const dir = tempDir("kb-run-");
+    const outside = tempDir("kb-outside-");
+    const note = (folder: string) => {
+      const path = join(folder, "note.json");
+      writeFileSync(path, JSON.stringify({ title: "A fact of the old session", kind: "gotcha", scope: "global", new: true, body: "The old session found it." }));
+      return path;
+    };
+    const env = { KB_RECOVER_RUN: "run1", KB_RECOVER_SESSION: "s1", KB_RECOVER_DIR: dir, KB_RECOVER_REPO: repo };
+    return { store, repo, id, dir, outside, note, env };
+  }
+
+  test("kb show prints no changed lines of the repo, and no command takes --repo", () => {
+    const { store, repo, id, dir, env } = setup();
+    // Outside a run, the changed lines are there: the plain password is too short for the mask.
+    expect(kb(store, ["show", id], { cwd: repo }).stdout).toContain("hunter");
+    const shown = kb(store, ["show", id], { cwd: dir, env });
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toContain("See connect.");
+    expect(shown.stdout).not.toContain("hunter");
+    for (const args of [["show", id, "--repo", repo], ["search", "database", "--repo", repo]]) {
+      const refused = kb(store, args, { cwd: dir, env });
+      expect([args[0], refused.code]).toEqual([args[0], 1]);
+      expect(refused.stdout + refused.stderr).not.toContain("hunter");
+    }
+    // The checkout comes from the run: a search ranks the notes of the old session's repo.
+    expect(kb(store, ["search", "database"], { cwd: dir, env }).stdout).toContain(id);
+  });
+
+  test("kb add writes only for the session of the run, from a file in its folder, and no other command runs", () => {
+    const { store, dir, outside, note, env } = setup();
+    const count = () => store.notes().length;
+    const before = count();
+    const refused = [
+      ["add", "--file", note(outside), "--recovered-from", "s1"],
+      ["add", "--file", note(dir)],
+      ["add", "--file", note(dir), "--recovered-from", "other"],
+      ["add", "--recovered-from", "s1"],
+      ["list"],
+      ["trash", "--recovered-from", "s1"],
+      ["sync"],
+      ["saved", "s1"],
+    ];
+    for (const args of refused) {
+      const result = kb(store, args, { cwd: dir, env, stdin: args.includes("--file") ? undefined : readFileSync(note(dir), "utf8") });
+      expect([args.join(" "), result.code]).toEqual([args.join(" "), 1]);
+    }
+    expect(count()).toBe(before);
+    expect(allUnsaved(store).map((mark) => mark.session)).toEqual(["s1"]);
+    // A link in the folder to a file outside it is outside it too.
+    symlinkSync(note(outside), join(dir, "link.json"));
+    expect(kb(store, ["add", "--file", join(dir, "link.json"), "--recovered-from", "s1"], { cwd: dir, env }).code).toBe(1);
+    // The write the run needs: unconfirmed, on the list of the run.
+    const added = kb(store, ["add", "--json", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env });
+    expect(added.code).toBe(0);
+    expect(store.find(added.json.id)).toMatchObject({ unconfirmed: true, confidence: "low" });
+    expect(readLedger(store, "s1")!.entries).toMatchObject([{ id: added.json.id, change: "created", run: "run1" }]);
+  });
+
+  // A /kb:recover of the same session may write while the run works. The run must not claim that write as its own.
+  test("the did line of a run counts only the notes of that run", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    process.env.FAKE_RECOVER = "beside";
+    const [done] = await runRecovery(store, { cwd: dir, by: "now" });
+    expect(done).toMatchObject({ session: "s1", saved: false, notes: 0 });
+    expect(readLedger(store, "s1")!.entries).toHaveLength(1);
+    expect(readLog(store).some((e) => e.ev === "did")).toBe(false);
   });
 });
