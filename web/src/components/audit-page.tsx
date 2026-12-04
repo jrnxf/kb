@@ -756,6 +756,7 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
                 {result.undone.instructions.file}: took out {result.undone.instructions.removed} {result.undone.instructions.removed === 1 ? "rule" : "rules"} the Apply added
                 {result.undone.instructions.gone > 0 && `, ${result.undone.instructions.gone} ${result.undone.instructions.gone === 1 ? "was" : "were"} not in the file any more`}
                 {result.undone.instructions.kept > 0 && `, and left ${result.undone.instructions.kept} that moved or that the file has twice. Check the file.`}
+                {!!result.undone.instructions.waiting && ` Left ${result.undone.instructions.waiting} ${result.undone.instructions.waiting === 1 ? "rule" : "rules"} next to a rule that waits for a note with more than one file. The next undo takes ${result.undone.instructions.waiting === 1 ? "it" : "them"} out.`}
                 {!!result.undone.instructions.unmarked && ` Left ${result.undone.instructions.unmarked} ${result.undone.instructions.unmarked === 1 ? "rule" : "rules"}, since the Apply stopped before it marked them as written. Check them by hand.`}
                 {result.undone.instructions.held?.map(({ rule, notes }) => (
                   <span key={rule} className="block break-words">

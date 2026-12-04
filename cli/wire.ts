@@ -156,7 +156,7 @@ export interface AuditUndone {
    * The rules that the Apply added to an instruction file: `removed` came out now, `gone` were out already (removed or edited), `kept` are in the file in another place, so kb left them.
    * `held` stayed, since notes are still marked as moved to them. `unmarked` stayed, since the Apply stopped before it marked them as its own. `error` says why the undo could not change the file.
    */
-  instructions?: { file: string; removed: number; gone: number; kept: number; held?: { rule: string; notes: string[] }[]; unmarked?: number; error?: string };
+  instructions?: { file: string; removed: number; gone: number; kept: number; held?: { rule: string; notes: string[] }[]; unmarked?: number; waiting?: number; error?: string };
   /** Set when the undo did not finish: what the user must do before the next undo can. The receipt stays. */
   left?: string;
 }

@@ -477,7 +477,8 @@ describe("kb audit undo leaves what it cannot prove", () => {
     writeFileSync(copy, readFileSync(d, "utf8"));
 
     const first = undoAudit(store, "global");
-    expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "d", open: true }], instructions: { removed: 0, kept: 1, held: [{ notes: ["d"] }] } } });
+    // The rule of c is not moved: it waits for d, so the undo does not tell the user to check the file.
+    expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "d", open: true }], instructions: { removed: 0, kept: 0, waiting: 1, held: [{ notes: ["d"] }] } } });
     expect(store.find("c")!.promoted_to).toBeUndefined();
 
     rmSync(copy);

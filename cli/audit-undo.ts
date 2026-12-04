@@ -211,7 +211,11 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   else if (removed > 0) replaceFile(rules.path, content);
   const ruleOf = (splice: Splice) => (splice.rule ?? splice.inserted).map((line) => line.trim()).find(Boolean) ?? "";
   const stayed = rules.splices.filter((splice) => held.includes(splice) || moved.includes(splice));
-  return { report: { file: rules.name, removed, gone, kept: moved.length, ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) }, stayed };
+  // A rule next to a rule that only an open note holds is not moved: it waits for that note, and the next undo takes it out.
+  const unsettled = held.filter((splice) => !settled.includes(splice));
+  const blocked = unsettled.length > 0 ? unsplice(content, moved, held).kept : moved;
+  const waiting = moved.length - blocked.length;
+  return { report: { file: rules.name, removed, gone, kept: blocked.length, ...(waiting > 0 ? { waiting } : {}), ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) }, stayed };
 }
 
 /** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
@@ -250,12 +254,13 @@ export function undoText(outcome: UndoOutcome): string {
 
 /** What the undo did to the rules, for the terminal and the page. */
 export function rulesText(rules: NonNullable<AuditUndone["instructions"]>): string[] {
-  const { file, removed, gone, kept, held, unmarked, error } = rules;
+  const { file, removed, gone, kept, held, unmarked, waiting, error } = rules;
   if (error) return [`${file}: ${error}. Its rules wait for the next undo.`];
   const parts = [`took out ${removed} ${removed === 1 ? "rule" : "rules"} that the Apply added`];
   if (gone > 0) parts.push(`${gone} ${gone === 1 ? "was" : "were"} not in the file any more`);
   if (kept > 0) parts.push(`left ${kept} that moved or that the file has twice. Check the file.`);
   const lines = [`${file}: ${parts.join(", ")}`];
+  if (waiting) lines.push(`${file}: left ${waiting} ${waiting === 1 ? "rule" : "rules"} next to a rule that waits for a note with more than one file. The next undo takes ${waiting === 1 ? "it" : "them"} out.`);
   if (unmarked) lines.push(`${file}: left ${unmarked} ${unmarked === 1 ? "rule" : "rules"}, since the Apply stopped before it marked them as written. Check them by hand.`);
   for (const { rule, notes } of held ?? []) lines.push(`${file}: left the rule "${rule}", since ${notes.join(", ")} ${notes.length === 1 ? "is" : "are"} still marked as moved to it`);
   return lines;
