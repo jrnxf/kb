@@ -730,7 +730,8 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
     onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: auditQuery(scope).queryKey }), reloadPage()]),
   });
   // An undo that did nothing, or did not finish, says why. The Undo button stays for the next try.
-  const said = undo.data && (undo.data.status === "nothing" || undo.data.undone.left) ? undo.data.text : "";
+  // A page loaded after an undo that did not finish shows the step left.
+  const said = undo.data && (undo.data.status === "nothing" || undo.data.undone.left) ? undo.data.text : result.left ? `not finished: ${result.left}` : "";
   return (
     <main className="mx-auto w-[min(660px,100%)] px-4 py-10">
       <section className="rounded-xl border bg-card px-6 py-5 max-wide:px-4">

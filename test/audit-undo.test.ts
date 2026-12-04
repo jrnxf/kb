@@ -496,6 +496,8 @@ describe("kb audit undo leaves what it cannot prove", () => {
     const outcome = undoAudit(store, "global");
     expect(outcome).toMatchObject({ status: "undone", undone: { notes: expect.arrayContaining(["a", "b", "c", "d", "e"]), instructions: { error: expect.any(String) }, left: expect.stringContaining("kb can read and write") } });
     expect(readAudit(store, "global")!.applied).toMatchObject({ notes: [], left: expect.any(String) });
+    // The page still loads, with the Undo button and the step left.
+    expect(auditData(store, "global")).toMatchObject({ cards: [], result: { undoable: true, left: expect.stringContaining("kb can read and write") } });
     proposeAudit(store, { items: [{ id: "e", action: "rewrite", why: "x", body: "the new body of e" }] }, GLOBAL);
     expect(() => applyAudit(store, "global", { picks: [{ id: "e", action: "rewrite" }] })).toThrow("kb can read and write");
 

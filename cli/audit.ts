@@ -277,7 +277,8 @@ export function auditData(store: Store, scope: string): AuditData {
   });
   // A note that changed or left since the proposal is not on a card: the proposal no longer fits it.
   // So is a card whose action this kb does not know: an older kb wrote it, and Apply would refuse it.
-  const items = audit.items.filter((item) => ACTIONS.includes(item.action) && live(item, active));
+  // An applied audit shows its result, not its cards, so it reads no instruction file: an undo may wait for that file.
+  const items = audit.result ? [] : audit.items.filter((item) => ACTIONS.includes(item.action) && live(item, active));
   // A promote card shows the file as it will be when every card before it is accepted, as Apply
   // adds the rules in this order. So two rules in one new section add its heading once. The file is
   // read once, and only when a card needs it.
@@ -335,7 +336,9 @@ export const canUndo = (applied: Applied | undefined) => applied !== undefined &
  * names the receipt of the Apply that made it, so an Apply that changed nothing shows no Undo for an earlier one.
  */
 const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult =>
-  result.applyId !== undefined && applied?.id === result.applyId ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : { ...result, undoable: false };
+  result.applyId !== undefined && applied?.id === result.applyId
+    ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}), ...(applied.left ? { left: applied.left } : {}) }
+    : { ...result, undoable: false };
 
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.

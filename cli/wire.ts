@@ -141,6 +141,8 @@ export interface AuditResult {
   undoable?: boolean;
   /** Set once the Apply was taken back. */
   undone?: AuditUndone;
+  /** Set while an undo of this Apply is not finished: what the user must do before the next undo finishes it. */
+  left?: string;
 }
 
 /** What `kb audit undo` did. */
