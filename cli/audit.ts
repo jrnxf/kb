@@ -411,10 +411,12 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     const checked = pick.action === "keep" && !item.merge && (pick.checked === true || item.checked === true);
     // The note that stays loads where each merged note loaded, so it takes the triggers of all of them.
     const triggers = [...new Set([note, ...partners].flatMap((each) => each.triggers ?? []))];
+    // A checked keep, a rewrite and a merge are a person's review, so each also confirms a note that kb wrote by itself.
+    const confirmed = { unconfirmed: undefined, unconfirmed_by: undefined };
     const fields: Partial<Note> | null =
-      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note) } : null)
-      : pick.action === "rewrite" ? { ...text, last_verified: now, ...verifiedAt(note) }
-      : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
+      pick.action === "keep" ? (checked ? { last_verified: now, ...verifiedAt(note), ...confirmed } : null)
+      : pick.action === "rewrite" ? { ...text, last_verified: now, ...verifiedAt(note), ...confirmed }
+      : pick.action === "merge" ? { ...text, last_verified: now, ...verifiedAt(note), ...confirmed, ...(triggers.length > 0 ? { triggers } : {}), supersedes: [...new Set([...(note.supersedes ?? []), ...item.merge!])] }
       : null;
     const moving = pick.action === "promote" ? [note, ...partners] : [];
     const written = fields ? [next(note, fields, i)] : moving.map((each) => next(each, { promoted_to: promotedTo() }, i));

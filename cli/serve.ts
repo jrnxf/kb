@@ -160,8 +160,8 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     if (edit === null) throw new KbError("the request needs one JSON object");
     const input: Record<string, unknown> & { id: string } = { id };
     for (const key of EDITABLE) if (key in edit) input[key] = edit[key];
-    // An edit in the page is made outside any repo, so it records no commit.
-    return json(updateNote(store, input, { scope: null, head: null }));
+    // An edit in the page is made outside any repo, so it records no commit. A person made it, so it confirms the note.
+    return json(updateNote(store, input, { scope: null, head: null }, undefined, undefined, { confirm: true }));
   }
   return json({ error: "not found" }, 404);
 }

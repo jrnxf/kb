@@ -6,8 +6,11 @@
 // wider masks for tool text. An error is text that a tool wrote, so it stands in a marked block.
 // `kb-transcript <session id>` (hooks/kb-transcript.ts) writes the result for /kb:recover.
 
-import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { maskKeys, maskSecrets, maskToolText } from "../cli/secrets.ts";
+import { commandAt, simpleCommands } from "../cli/trigger.ts";
+import { claudeConfigDir } from "./auto-memory.ts";
 
 /** How much a session holds. A later session start measures it once, and the mark keeps it. */
 export interface Size {
@@ -469,4 +472,136 @@ export function promptAfter(path: string, since: string): { offset?: number } | 
   if (!timed) return null;
   if (!before && start > 0) return {};
   return typed ? { offset: first } : null;
+}
+
+/** The kb programs. */
+const KB_NAMES = new Set(["kb", "kb-transcript"]);
+const baseName = (word: string) => word.slice(word.lastIndexOf("/") + 1);
+/** The command word of a simple command, without its folder. */
+const nameOf = (words: string[]): string | undefined => {
+  const at = commandAt(words);
+  return at === -1 ? undefined : baseName(words[at]!);
+};
+/** The simple commands of a shell line that runs only kb, read with quotes. Null when any part runs another program. */
+const kbCommands = (command: string): string[][] | null => {
+  const commands = simpleCommands(command).filter((words) => words.length > 0);
+  return commands.length > 0 && commands.every((words) => KB_NAMES.has(nameOf(words) ?? "")) ? commands : null;
+};
+/** The files that a kb command line reads with --file, such as the draft of `kb add --file`. */
+const fileArgs = (commands: string[][]): string[] =>
+  commands.flatMap((words) =>
+    words.flatMap((word, i) => {
+      const value = word === "--file" ? words[i + 1] : word.startsWith("--file=") ? word.slice("--file=".length) : undefined;
+      return value && value !== "-" ? [value, resolve(value)] : [];
+    }),
+  );
+
+/**
+ * A tool call that is part of a save, or a kb command: no new work to save. `later` holds the files
+ * that a kb command after this call reads with --file. A Write of one of them is the draft of the
+ * save. An Edit is always work, and so is a Write of a file that no later kb command reads.
+ */
+const ownCall = (block: Block, later: Set<string>): boolean => {
+  const input = block.input as { skill?: unknown; command?: unknown; file_path?: unknown } | undefined;
+  if (block.name === "Skill") return typeof input?.skill === "string" && /(^|:)save$/.test(input.skill);
+  if (block.name === "Bash") return typeof input?.command === "string" && kbCommands(input.command) !== null;
+  if (block.name === "Write") return typeof input?.file_path === "string" && later.has(input.file_path);
+  return false;
+};
+
+/**
+ * True when the session did new work after a save at `since`: the user typed a prompt, or the
+ * agent made a tool call that is not a kb command and not the save skill. False when it did none,
+ * so a second save has nothing to save. Null for a transcript with no times, or one that cannot be
+ * read. It reads only the last TAIL_BYTES. When even the first line there is after the save, the
+ * session went on far past it: true. `files` are the files that the kb command which asks reads,
+ * such as the draft of `kb add --file`: a write of one of them is a step of the save.
+ */
+export function workAfter(path: string, since: string, files: string[] = []): boolean | null {
+  const at = Date.parse(since);
+  if (Number.isNaN(at)) return null;
+  let bytes: Buffer;
+  let start: number;
+  try {
+    start = Math.max(0, statSync(path).size - TAIL_BYTES);
+    bytes = readBytes(path, start);
+  } catch {
+    return null;
+  }
+  let pos = 0;
+  if (start > 0) {
+    const nl = bytes.indexOf(10);
+    pos = nl < 0 ? bytes.length : nl + 1;
+  }
+  let timed = false;
+  let before = false;
+  let typed = false;
+  /** The tool calls after the save. */
+  let calls: Block[] = [];
+  const none = new Set<string>();
+  while (pos < bytes.length) {
+    const nl = bytes.indexOf(10, pos);
+    const end = nl < 0 ? bytes.length : nl;
+    const lineStart = pos;
+    pos = end + 1;
+    let line: Line | null;
+    try {
+      line = JSON.parse(bytes.subarray(lineStart, end).toString("utf8")) as Line | null;
+    } catch {
+      continue;
+    }
+    if (!line || typeof line !== "object" || typeof line.timestamp !== "string") continue;
+    const time = Date.parse(line.timestamp);
+    if (Number.isNaN(time)) continue;
+    timed = true;
+    if (time <= at) {
+      before = true;
+      typed = false;
+      calls = [];
+      continue;
+    }
+    if (line.isMeta || line.isSidechain || line.isCompactSummary) continue;
+    if (line.type === "assistant") {
+      const content = line.message?.content;
+      if (Array.isArray(content)) calls.push(...content.filter((block): block is Block => block?.type === "tool_use"));
+    } else if (line.type === "user") {
+      if (userSaid(line, none).some((said) => said.kind === "prompt" || (said.kind === "command" && said.args !== "" && said.name !== RECOVER))) typed = true;
+    }
+  }
+  if (!timed) return null;
+  if (!before && start > 0) return true;
+  if (typed) return true;
+  // A draft comes before the kb command that reads it, so the calls are read from the last one back.
+  // The kb command that asks is not in the transcript yet, so it names its own file in `files`.
+  const later = new Set(files);
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const block = calls[i]!;
+    if (!ownCall(block, later)) return true;
+    const command = (block.input as { command?: unknown } | undefined)?.command;
+    if (block.name === "Bash" && typeof command === "string") for (const file of fileArgs(kbCommands(command) ?? [])) later.add(file);
+  }
+  return false;
+}
+
+/**
+ * The transcript of a session, from a command that runs in it, where Claude Code gives no path.
+ * It is `<config>/projects/<folder>/<session>.jsonl`. The folder of this directory comes first,
+ * then each other folder, as the session may have started in another directory. Null when none has it.
+ */
+export function transcriptOf(session: string, env: Record<string, string | undefined> = process.env): string | null {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(session)) return null;
+  const projects = join(claudeConfigDir(env), "projects");
+  const file = `${session}.jsonl`;
+  try {
+    const here = join(projects, realpathSync(env.CLAUDE_PROJECT_DIR || process.cwd()).replace(/[^a-zA-Z0-9]/g, "-"), file);
+    if (existsSync(here)) return here;
+  } catch {
+    // no such directory: look in every folder
+  }
+  try {
+    for (const folder of readdirSync(projects)) if (existsSync(join(projects, folder, file))) return join(projects, folder, file);
+  } catch {
+    // no projects folder
+  }
+  return null;
 }
