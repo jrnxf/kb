@@ -1616,17 +1616,22 @@ describe("session notices", () => {
       expect(logged(store).at(-1)).toMatchObject({ ev: "recover", session: "back", by: "other", notes: ["the-queue-drops-a-job"] });
     });
 
-    test("with any source, and a session that then saves itself is saved", () => {
-      const store = tempStore();
-      const repo = tempRepo();
-      // The source is the word of the harness. A session id that has a record is live, whatever the word is.
-      for (const source of ["resume", "startup", "clear", "compact", "fork", "a_later_source"]) {
+    // One test for each source: all of them in one test took about 2.5 s alone and over 5 s on a busy machine.
+    for (const source of ["resume", "startup", "clear", "compact", "fork", "a_later_source"]) {
+      test(`a start with the source ${source} takes the mark of its own session, whatever the word is`, () => {
+        const store = tempStore();
+        const repo = tempRepo();
+        // The source is the word of the harness. A session id that has a record is live, whatever the word is.
         end(store.home, endInput(repo, "back", "other"));
         expect(unsavedSession(store, "back")).not.toBeNull();
         runHook({ home: store.home, stdin: startInput(repo, source, "back") });
         expect(unsavedSession(store, "back")).toBeNull();
-      }
-      // A start of another session, and a start inside a subagent, change no record.
+      });
+    }
+
+    test("a start of another session or a subagent changes no record, and a session that then saves itself is saved", () => {
+      const store = tempStore();
+      const repo = tempRepo();
       end(store.home, endInput(repo, "back", "other"));
       runHook({ home: store.home, stdin: startInput(repo, "resume", "another") });
       runHook({ home: store.home, stdin: JSON.stringify({ ...JSON.parse(startInput(repo, "resume", "back")), agent_id: "agent-a1" }) });
