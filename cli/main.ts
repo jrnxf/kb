@@ -30,7 +30,7 @@ import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, i
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote, NewerNoteError } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -387,18 +387,21 @@ function addNote(store: Store, args: Args, text: string): Output {
       throw new KbError(`the note ${existing.id} has the scope "${existing.scope}", and an update keeps it. Remove "scope" from the input to update the note.`);
     }
     // The note was checked after that time. Old text must not go under the newer check, so nothing changes.
-    if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) {
-      return {
-        json: { status: "newer", id: existing.id, last_verified: existing.last_verified },
-        text: `newer ${existing.id}: the note was checked at ${existing.last_verified}, after the time of --as-of. Nothing changed.`,
-      };
-    }
+    // The write checks again under the lock: a check may land while it waits.
+    const newer = (error: NewerNoteError): Output => ({ json: { status: "newer", id: error.id, last_verified: error.lastVerified }, text: error.message });
+    if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) return newer(new NewerNoteError(existing.id, existing.last_verified));
     if (mark) input.confidence = "low";
     // The undo writes the old bytes back, by the receipt that kb saved before the write. A trash
     // would lose the note that was there before. The list of a recovery keeps the operation id.
     // An update of a run that changes no content would only mark the note unconfirmed again.
     const unchanged = fenced === undefined ? undefined : (id: string) => new KbError(`an automatic recovery updates a note only to change its content (${CONTENT_FIELDS.join(", ")}), and this update of ${id} changes none (kb drops ${CHECK_FIELDS.join(", ")}). Nothing changed.`);
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }), unchanged } : {});
+    let updated: ReturnType<typeof updateNote>;
+    try {
+      updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }), unchanged } : {});
+    } catch (error) {
+      if (error instanceof NewerNoteError) return newer(error);
+      throw error;
+    }
     // A recovery says what it did in one line for the whole session, not one per note.
     const undo = auto && !mark && updated.op ? logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${updated.op}`) : [];
     return withLines(added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null), undo);

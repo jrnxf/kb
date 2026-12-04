@@ -131,34 +131,68 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * `confirm`: a person made the change, in the page, so it ends the mark, and the mark of an automatic audit rewrite (Note.rewritten_by_audit).
  */
 export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
-  let written: { id: string; path: string; op?: string };
-  if (!auto) {
+  let written: { id: string; path: string; op?: string } | undefined;
+  // The hashes of the anchors run git, and its filters, which may be slow: kb finds them before it takes the lock.
+  // Under the lock the note must still be the one they were found for. Else kb finds them again.
+  for (let tries = 0; written === undefined; tries++) {
+    const seen = store.notes().find((n) => n.id === given.id);
+    if (!seen) throw new KbError(`no active note with id "${given.id}"`);
+    if (tries === 3) throw new KbError(`${given.id} changed while kb wrote it, three times. Nothing changed. Try again.`);
+    const checks = anchorChecks(seen, given, repo, asOf);
     // Under the lock, from the read of the note to its write: an Apply or an undo that writes the note in between would lose this edit, or this edit theirs.
-    const held = store.withGitLock(() => {
-      const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
-      return { id: note.id, path: store.writeNote(note) };
-    });
-    if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
-    written = held;
-  } else {
-    const held = store.withGitLock(() => {
-      const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
-      if (unchanged && !changesContent(note, existing)) throw unchanged(existing.id);
-      const before = readFileSync(existing.path);
+    const held = store.withGitLock((): { id: string; path: string; op?: string } | null => {
+      const existing = store.notes().find((n) => n.id === given.id);
+      // Old text must not go under a check that landed while this write waited for the lock.
+      if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
+      if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
+      const { note } = buildUpdate(store, given, repo, asOf, auto, confirm, checks);
+      if (!auto) return { id: note.id, path: store.writeNote(note) };
+      const stored = existing!;
+      if (unchanged && !changesContent(note, stored)) throw unchanged(stored.id);
+      const before = readFileSync(stored.path);
       const after = Buffer.from(serializeNote(note), "utf8");
       const op = saveReceipt(store, note.id, before, after);
       onReceipt?.(note.id, op);
-      writeAtomic(existing.path, after);
-      store.track(existing.path);
-      return { id: note.id, path: existing.path, op };
+      writeAtomic(stored.path, after);
+      store.track(stored.path);
+      return { id: note.id, path: stored.path, op };
     });
     if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
-    written = held;
+    if (held !== null) written = held;
   }
   // The commit takes the git lock itself, so it runs after the lock above is free.
   afterWrite(store, `kb: update ${written.id}`);
   logWrites(store, "update", [written.id], [], from);
   return written;
+}
+
+/** The note was checked after the time of `--as-of`, so kb changed nothing. */
+export class NewerNoteError extends KbError {
+  constructor(
+    readonly id: string,
+    readonly lastVerified: string,
+  ) {
+    super(`newer ${id}: the note was checked at ${lastVerified}, after the time of --as-of. Nothing changed.`);
+  }
+}
+
+/** The scope and the anchors that an update leaves, as one string to compare. */
+const anchorsOf = (existing: Note, given: Record<string, unknown>) => `${existing.scope} ${JSON.stringify("anchors" in given ? given.anchors : existing.anchors)}`;
+
+/** What a change of content records of the code: the commit, and the hashes of the anchors. Found before the lock. */
+interface AnchorChecks {
+  anchors: string;
+  commit: string | null;
+  hashes?: AnchorHashes;
+}
+
+function anchorChecks(existing: StoredNote, given: Record<string, unknown>, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined): AnchorChecks | undefined {
+  if (!["title", "body", "anchors"].some((key) => key in given)) return undefined;
+  const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
+  const anchors = "anchors" in given ? given.anchors : existing.anchors;
+  // In the repo of the note, the check saw the files: their hashes go with it.
+  const hashes = repo.scope === existing.scope && repo.root ? checkedHashes(anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
+  return { anchors: anchorsOf(existing, given), commit, hashes };
 }
 
 /** The fields of a note that hold what it says and when it loads. */
@@ -168,7 +202,7 @@ export const CONTENT_FIELDS = ["title", "body", "kind", "anchors", "triggers", "
 const changesContent = (note: Note, existing: Note) => CONTENT_FIELDS.some((field) => JSON.stringify(note[field]) !== JSON.stringify(existing[field]));
 
 /** The note that an update makes: the given fields merged over the active note. Nothing is written. */
-function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false): { note: Note; existing: StoredNote } {
+function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false, checks?: AnchorChecks): { note: Note; existing: StoredNote } {
   // Only kb sets or ends the mark of a note that no person read: the mark from a writer is left out.
   const { unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...input } = given;
   const existing = store.notes().find((n) => n.id === input.id);
@@ -190,13 +224,12 @@ function buildUpdate(store: Store, given: Record<string, unknown> & { id: string
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
   // Only a change of content says that somebody looked at the fact again. A trigger says when the
   // note loads, not what is true, so new triggers alone verify nothing.
-  if (["title", "body", "anchors"].some((key) => key in input)) {
+  if (checks) {
     merged.last_verified = asOf ?? nowIso();
-    const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
-    if (repo.scope === existing.scope && commit) merged.verified_at_commit = commit;
+    if (repo.scope === existing.scope && checks.commit) merged.verified_at_commit = checks.commit;
     // In the repo of the note, the check saw the files: their hashes go with it. A change from
     // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
-    if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
+    if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checks.hashes;
   }
   return { note: validateNote(merged), existing };
 }
