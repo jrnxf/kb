@@ -8,7 +8,7 @@ import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
 import { auditBase, blockedBy, openAudits, proposeAudit, readAudit } from "./audit.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
-import { BASE_ENV, costNotice, RUN_ENV, startRun, TOKEN_ENV, waitRun } from "./audit-run.ts";
+import { BASE_ENV, checkWeeklyCommand, costNotice, READ_FILE, RUN_ENV, startRun, TOKEN_ENV, waitRun } from "./audit-run.ts";
 import { rememberRepo } from "./repos.ts";
 import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
 import { REPO_FILES, globalInstructions } from "./instructions.ts";
@@ -1150,7 +1150,7 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   if (sub === "propose") {
     const proposal = parseInput(await input(), 'kb audit propose reads {"items": [...]}, from --file <path> or on stdin');
     store.ensure();
-    const audit = proposeAudit(store, proposal, repo, autoPropose(scope));
+    const audit = proposeAudit(store, proposal, repo, autoPropose(store, scope));
     return open(audit.items.length, `saved ${audit.items.length} cards for ${scope}`);
   }
   if (sub === undefined) {
@@ -1185,12 +1185,21 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
  * saved only while the audit of the scope is as it was when the run started, and no Apply of the
  * scope waits for an undo: a proposal or picks of the user from the meantime stay.
  */
-function autoPropose(scope: string): Parameters<typeof proposeAudit>[3] {
+function autoPropose(store: Store, scope: string): Parameters<typeof proposeAudit>[3] {
   const token = process.env[TOKEN_ENV];
   if (!token) return undefined;
   if (process.env[RUN_ENV] !== scope) throw new KbError(`the weekly run audits ${process.env[RUN_ENV]}, not ${scope}`);
   const base = process.env[BASE_ENV] ?? "";
-  return { token, may: (old) => (auditBase(old) !== base ? `the audit of ${scope} changed while the weekly run read the notes. It proposes nothing.` : blockedBy(old)) };
+  // The revisions of the notes when the agent started. The runner wrote them, out of the agent's reach.
+  let read: Record<string, string> | undefined;
+  try {
+    const saved = JSON.parse(readFileSync(store.statePath(READ_FILE), "utf8")) as { token?: unknown; revs?: unknown };
+    if (saved?.token === token && saved.revs && typeof saved.revs === "object") read = saved.revs as Record<string, string>;
+  } catch {
+    // no record
+  }
+  if (!read) throw new KbError("the weekly run has no record of the notes that its agent read. It proposes nothing.");
+  return { token, read, may: (old) => (auditBase(old) !== base ? `the audit of ${scope} changed while the weekly run read the notes. It proposes nothing.` : blockedBy(old)) };
 }
 
 /** Where a rule the user states goes. The note skill writes it there, never to kb. */
@@ -1267,6 +1276,8 @@ async function main(): Promise<number> {
     json = args.flags.has("json");
     // Inside an automatic recovery run, kb holds the run to its own limits, whatever it passes.
     checkRunCommand(command, args.flags);
+    // In the weekly audit run, `kb audit propose` is the agent's only write.
+    checkWeeklyCommand(command, args.positional);
     const store = new Store();
     // A note whose time in the trash is up is gone before any command reads the store.
     if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {

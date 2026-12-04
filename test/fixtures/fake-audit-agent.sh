@@ -19,17 +19,25 @@ printf '%s' "$dir" > "$FAKE_OUT/dir.txt"
 # The answer of `--output-format json`: one line at the end.
 answer() { printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","total_cost_usd":0.25,"num_turns":4}\n' "$1"; }
 case "$FAKE_AUDIT" in
+  # FAKE_ANSWER and FAKE_EXIT change how a run that proposed ends.
   propose)
     printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
     kb audit propose --file "$dir/proposal.json"
-    answer "saved" ;;
+    answer "${FAKE_ANSWER-kb-audit: proposed}"
+    exit "${FAKE_EXIT:-0}" ;;
+  # The user edits a note with kb add while the weekly run reads it, and the run then proposes from the old text.
+  edit)
+    printf '%s' "$FAKE_EDIT" | env -u KB_AUDIT_TOKEN -u KB_AUDIT_BASE -u KB_AUDIT_RUN kb add
+    printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
+    kb audit propose --file "$dir/proposal.json"
+    answer "kb-audit: proposed" ;;
   # The user proposes an audit of the scope while the weekly run reads the notes.
   race)
     printf '%s' "$FAKE_USER_ITEMS" > "$dir/user.json"
     env -u KB_AUDIT_TOKEN -u KB_AUDIT_BASE kb audit propose --file "$dir/user.json"
     printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
     kb audit propose --file "$dir/proposal.json"
-    answer "saved" ;;
+    answer "kb-audit: proposed" ;;
   nothing) answer 'every note still holds\nkb-audit: nothing to propose' ;;
   # Ends with code 0 and no proposal, as a run that was denied its tools does.
   silent) answer 'I could not write the proposal file.' ;;

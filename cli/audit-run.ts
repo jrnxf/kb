@@ -23,6 +23,8 @@ export const AGENT_ENV = "KB_AUDIT_AGENT";
 export const TOKEN_ENV = "KB_AUDIT_TOKEN";
 /** Set beside TOKEN_ENV: the audit of the scope when the run started (auditBase). The proposal waits when it changed. */
 export const BASE_ENV = "KB_AUDIT_BASE";
+/** The state file where the weekly runner keeps the revision of each note when its agent starts, with the run's token. */
+export const READ_FILE = "audit-auto-read.json";
 
 const RUNS = "audit-runs.json";
 const PLUGIN = join(import.meta.dir, "..");
@@ -68,6 +70,8 @@ function tail(path: string, lines = 12): string {
 
 /** The last line of an agent that checked the scope and found nothing to propose. Any other end with no proposal is a failure. */
 export const NOTHING = "kb-audit: nothing to propose";
+/** The last line of a weekly agent that saved its proposal. Only a run that ends with it, and with code 0, is applied. */
+export const PROPOSED = "kb-audit: proposed";
 
 /** What `claude -p --output-format json` says at its end: its last text, what the run cost, and how many turns it took. */
 export interface AgentResult {
@@ -112,6 +116,18 @@ export function readResult(path: string): AgentResult | undefined {
 /** The last line of a text, with no blank lines after it. */
 const lastLine = (text: string) => text.trimEnd().split("\n").at(-1)?.trim() ?? "";
 
+/** The agent of this log ended with code 0 and with `line` as the last line of its answer. */
+export function endedWith(log: string, line: string): boolean {
+  let code: number;
+  try {
+    code = Number(readFileSync(`${log}.exit`, "utf8").trim());
+  } catch {
+    return false;
+  }
+  const result = readResult(log);
+  return code === 0 && result !== undefined && !result.error && lastLine(result.text) === line;
+}
+
 /** Where the last agent run for the scope stands. */
 export function runState(store: Store, scope: string): AuditRunState | undefined {
   const run = readJson<Run>(store, RUNS)[scope];
@@ -155,7 +171,7 @@ export function auditPrompt(dir: string, auto = false): string {
   return [
     ...head,
     `When there is nothing to propose, stop without \`kb audit propose\`, and end your answer with this line: ${NOTHING}`,
-    "When `kb audit propose` has saved the cards, stop. Give no report.",
+    auto ? `When \`kb audit propose\` has saved the cards, stop. Give no report, and end your answer with this line: ${PROPOSED}` : "When `kb audit propose` has saved the cards, stop. Give no report.",
     "",
     skill.trim(),
   ].join("\n");
@@ -180,6 +196,24 @@ export function skillTools(): string[] {
 export const AGENT_TOOLS = [...skillTools(), "Read", "Grep", "Glob"];
 
 /**
+ * The weekly agent writes no note: kb applies its proposal as one Apply, with one receipt. So it
+ * has no \`kb add\`, and kb refuses every other write in its run (checkWeeklyCommand).
+ */
+export const WEEKLY_TOOLS = AGENT_TOOLS.filter((tool) => !tool.startsWith("Bash(kb add"));
+
+/** The commands that only read the store. The weekly agent runs these, and \`kb audit status\` and \`kb audit propose\`. */
+const READS = ["stale", "budget", "show", "list", "search", "instructions", "log", "status", "help", "--help", "-h", "version", "--version"];
+
+/** In the weekly run, \`kb audit propose\` is the agent's only write: kb refuses every other command that writes. */
+export function checkWeeklyCommand(command: string | undefined, positional: string[]): void {
+  if (!process.env[TOKEN_ENV]) return;
+  if (command !== undefined && READS.includes(command)) return;
+  if (command === "audit" && (positional[0] === undefined || positional[0] === "status" || positional[0] === "propose")) return;
+  const what = command === undefined ? "kb with no command" : `kb ${[command, ...(command === "audit" ? positional.slice(0, 1) : [])].join(" ")}`;
+  throw new KbError(`${what} is not open to the weekly audit. Its agent reads the notes, and \`kb audit propose\` is its only write.`);
+}
+
+/**
  * Read, Grep and Glob reach the working directories only: the repo or the run folder. The agent
  * reads the notes and the instruction files through kb.
  */
@@ -202,7 +236,7 @@ export const MAX_TURNS = 60;
  * - `--output-format json` ends the output with the answer, its cost and its turns (readResult).
  * - `--no-session-persistence` keeps no transcript of the run, and `--max-turns` ends it by itself.
  */
-export function agentArgs(prompt: string, model: string, dir: string): string[] {
+export function agentArgs(prompt: string, model: string, dir: string, auto = false): string[] {
   return [
     "-p",
     prompt,
@@ -225,15 +259,15 @@ export function agentArgs(prompt: string, model: string, dir: string): string[] 
     "--output-format",
     "json",
     "--allowedTools",
-    ...AGENT_TOOLS,
+    ...(auto ? WEEKLY_TOOLS : AGENT_TOOLS),
     `Read(/${dir}/**)`,
     `Edit(/${dir}/**)`,
   ];
 }
 
 /** The agent command: `claude`, or the stand-in of a test, with the arguments of agentArgs. */
-function agentCommand(prompt: string, model: string, dir: string): string[] {
-  const args = agentArgs(prompt, model, dir);
+function agentCommand(prompt: string, model: string, dir: string, auto: boolean): string[] {
+  const args = agentArgs(prompt, model, dir, auto);
   const fake = process.env[AGENT_ENV];
   if (fake) return [fake, ...args];
   const claude = Bun.which("claude");
@@ -294,7 +328,7 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   try {
     writeAtomic(log, "");
     rmSync(exit, { force: true });
-    const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir);
+    const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir, auto !== undefined);
     const out = openSync(log, "a");
     // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
     // from an agent that found nothing to change.

@@ -19,8 +19,8 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Audit, applyAuto, auditBase, blockedBy, readAudit } from "../cli/audit.ts";
-import { RUN_ENV, launch, readResult, runState } from "../cli/audit-run.ts";
+import { type Audit, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
+import { PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState } from "../cli/audit-run.ts";
 import { logEvent } from "../cli/log.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
@@ -89,19 +89,24 @@ export interface Signal {
  * the session start. The runner asks again under its lock.
  */
 export function due(store: Store, scope: string, signal: Signal, now = new Date()): boolean {
+  return dueWith(store, scope, signal, now) !== null;
+}
+
+/** As due, but it gives the audit of the scope that it read, so the run holds to that one. */
+function dueWith(store: Store, scope: string, signal: Signal, now: Date): { audit: Audit | undefined } | null {
   const every = store.config().auditEveryDays;
-  if (every <= 0) return false;
-  if ((signal.stale ?? 0) <= 0 && signal.hidden <= 0) return false;
+  if (every <= 0) return null;
+  if ((signal.stale ?? 0) <= 0 && signal.hidden <= 0) return null;
   const state = readState(store);
-  if (runsToday(state, now) >= PER_DAY) return false;
+  if (runsToday(state, now) >= PER_DAY) return null;
   // The last weekly run, proposal or Apply of the scope on this machine: a user who audited this week has no need of it.
   // The mark of the last weekly run comes first, because it is the common reason and needs no audit file.
   const recent = (at: string | undefined) => !!at && now.getTime() - Date.parse(at) < every * DAY_MS;
-  if (recent(state.scopes[scope]?.started)) return false;
+  if (recent(state.scopes[scope]?.started)) return null;
   const audit = readAudit(store, scope);
-  if (recent(audit?.created) || recent(audit?.result?.at)) return false;
-  if (blockedBy(audit) || failedOut(state, scope, audit)) return false;
-  return runState(store, scope)?.status !== "running";
+  if (recent(audit?.created) || recent(audit?.result?.at)) return null;
+  if (blockedBy(audit) || failedOut(state, scope, audit)) return null;
+  return runState(store, scope)?.status !== "running" ? { audit } : null;
 }
 
 /**
@@ -191,7 +196,10 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
   if (lockToken === undefined) return skipped;
   try {
     trimLog(store);
-    if (!due(store, scope, signal, clock())) return skipped;
+    // The run holds to the audit that it found due: a proposal that the user saves after this read stays (autoPropose).
+    const found = dueWith(store, scope, signal, clock());
+    if (!found) return skipped;
+    const base = auditBase(found.audit);
     // The run is counted before the spawn: a runner that dies still used its day and its week.
     const state = readState(store);
     const now = clock();
@@ -205,7 +213,9 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
     const begin = performance.now();
     let outcome: AutoOutcome;
     try {
-      const run = launch(store, scope, root ?? undefined, { token, base: auditBase(readAudit(store, scope)) });
+      // What the agent reads: a note that changes after this differs from its proposal, and the Apply leaves it.
+      writeAtomic(store.statePath(READ_FILE), `${JSON.stringify({ token, revs: noteRevs(store, scope) })}\n`);
+      const run = launch(store, scope, root ?? undefined, { token, base });
       if (!run.child) return skipped;
       running = run.child;
       const ended = await new Promise<boolean>((done) => {
@@ -228,7 +238,10 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
       const cost = result?.cost;
       const audit = readAudit(store, scope);
       if (!ended) outcome = { scope, status: "failed", error: `the run was stopped after ${runMs / 60_000} minutes` };
-      else if (ran?.status === "proposed" && audit?.auto === token && !audit.result) {
+      else if (ran?.status === "proposed" && audit?.auto === token && !audit.result && !endedWith(run.state.log, PROPOSED)) {
+        // An agent that failed after its proposal may have proposed less than it meant to: the user picks.
+        outcome = { scope, status: "failed", error: `the agent saved a proposal but did not end its run cleanly, so the proposal waits for your picks` };
+      } else if (ran?.status === "proposed" && audit?.auto === token && !audit.result) {
         const applied = applyAuto(store, scope, token);
         outcome = { scope, status: "applied", ...(applied.applyId ? { applyId: applied.applyId } : {}) };
         if (applied.applyId) logEvent(store, { ev: "did", kind: "audit", op: applied.applyId, what: didWhat(scope, applied), command: `kb audit undo ${applied.applyId}` });

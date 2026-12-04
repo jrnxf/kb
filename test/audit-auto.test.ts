@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
-import { AGENT_ENV } from "../cli/audit-run.ts";
+import { AGENT_ENV, agentArgs } from "../cli/audit-run.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
 import { due, runAutoAudit } from "../hooks/audit-auto.ts";
@@ -108,6 +108,63 @@ describe("the weekly audit", () => {
     expect(readAudit(store, "global")).toMatchObject({ items: [{ id: "d", why: "the user's own audit" }] });
     expect(readAudit(store, "global")!.auto).toBeUndefined();
     expect(store.find("a")!.body).toBe("body of a");
+  });
+
+  test("a run that proposes but then fails, or does not end with the line of a proposal, applies nothing", async () => {
+    const { store } = setup();
+    const before = bytes(store, "a");
+    expect(await weekly(store, "propose", { FAKE_EXIT: "3" })).toMatchObject({ status: "failed" });
+    expect(bytes(store, "a")).toEqual(before);
+    expect(lastReceipt(readAudit(store, "global"))).toBeUndefined();
+    writeFileSync(store.statePath("audit-auto.json"), JSON.stringify({ scopes: {} }));
+    rmSync(store.statePath("audits.json"));
+    expect(await weekly(store, "propose", { FAKE_ANSWER: "saved" })).toMatchObject({ status: "failed" });
+    expect(bytes(store, "a")).toEqual(before);
+  });
+
+  test("a note that the user edits while the run reads it keeps the edit", async () => {
+    const { store } = setup();
+    const outcome = await weekly(store, "edit", { FAKE_EDIT: JSON.stringify({ id: "a", body: "the user's edit of a" }) });
+    expect(outcome.status).toBe("applied");
+    expect(store.find("a")!.body).toBe("the user's edit of a");
+    expect(store.find("b")!.trashed).toBe(true);
+  });
+
+  test("a proposal that the user saves after the run is found due keeps its place", async () => {
+    const { store } = setup();
+    let calls = 0;
+    const clock = () => {
+      if (++calls === 2) proposeAudit(store, { items: [{ id: "d", action: "keep", why: "the user's own audit" }] }, GLOBAL);
+      return new Date();
+    };
+    const env: Record<string, string> = { [AGENT_ENV]: FAKE, FAKE_AUDIT: "propose", FAKE_OUT: tempDir(), FAKE_ITEMS: JSON.stringify({ items: ITEMS }) };
+    const saved = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      expect((await runAutoAudit(store, { scope: "global", root: null, signal: STALE, clock })).status).toBe("failed");
+    } finally {
+      for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value);
+    }
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(readAudit(store, "global")).toMatchObject({ items: [{ id: "d", why: "the user's own audit" }] });
+    expect(store.find("a")!.body).toBe("body of a");
+  });
+
+  test("the weekly agent writes no note: it may not run kb add, and kb refuses every write in its run", () => {
+    const { store } = setup();
+    const dir = tempDir();
+    expect(agentArgs("p", "opus", dir, true)).not.toContain("Bash(kb add *)");
+    expect(agentArgs("p", "opus", dir)).toContain("Bash(kb add *)");
+    const before = bytes(store, "a");
+    const run = { KB_AUDIT_RUN: "global", KB_AUDIT_TOKEN: "t", KB_AUDIT_BASE: "|" };
+    for (const args of [["add"], ["trash", "a"], ["verify", "a"], ["audit", "undo"]]) {
+      const out = kb(store, args, { env: run, stdin: JSON.stringify({ id: "a", body: "the agent's edit" }) });
+      expect(out.code, args.join(" ")).not.toBe(0);
+      expect(out.stderr, args.join(" ")).toContain("the weekly audit");
+    }
+    expect(bytes(store, "a")).toEqual(before);
+    expect(store.find("a")!.trashed).toBeFalsy();
+    expect(kb(store, ["show", "a"], { env: run }).code).toBe(0);
   });
 
   test("a run that ends with no proposal and no line of a run that found nothing failed", async () => {
