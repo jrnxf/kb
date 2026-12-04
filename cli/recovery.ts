@@ -311,6 +311,11 @@ export function placeOf(store: Store, session: UnsavedSession, known: Set<string
   return { scope, exists: isDir(session.cwd), dir, recoverable: scope !== null && (scope === "global" || dir !== null || known.has(scope)) };
 }
 
+/** The sessions that a session start may still recover: not the live one, maybe worth it, and not given up. */
+export function candidates(store: Store, marks: UnsavedSession[], session: string | undefined, now = Date.now()): UnsavedSession[] {
+  return marks.filter((mark) => mark.session !== session && (mark.logged || !mark.size) && !givenUp(readClaim(store, mark.session), now));
+}
+
 /** The sessions that no note can be written for (`placeOf`). A session start does not try them; `kb status` lists them. */
 export function unrecoverable(store: Store, sessions: UnsavedSession[]): UnsavedSession[] {
   let known: Set<string> | undefined;

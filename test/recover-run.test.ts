@@ -62,7 +62,7 @@ describe("the automatic recovery", () => {
     lost(store, "s1", gone, "2026-01-05T10:00:00Z", "github.com/example/deleted");
     rmSync(gone, { recursive: true, force: true });
     expect(wanted(store, "now")).toBe(false);
-    expect(kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items).toContainEqual({ kind: "unrecoverable", part: "wait", what: "kb cannot recover 1 past session by itself: its folder and repo are gone.", command: "/kb:recover all" });
+    expect(kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items).toContainEqual({ kind: "unrecoverable", part: "wait", what: "kb cannot save session s1: its folder and repo are gone.", command: "/kb:recover forget s1" });
   });
 
   test("recovers 2 sessions per start, this checkout first and then the newest, up to the daily limit", async () => {

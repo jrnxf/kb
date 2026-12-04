@@ -187,8 +187,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   `kb status` says that older history is not available. The hook and `kb status` find the
   waiting items with one function and one rule of freshness. A stale count that only `kb status`
   could make, because the cache is old, is labeled as new since the digest line. Items that wait:
-  past sessions that kb could not recover by itself, or cannot because their folder and repo are
-  gone (`/kb:recover all`), rules that a recovery
+  past sessions that kb could not recover by itself (`/kb:recover all`), a past session that
+  kb cannot save because its folder and repo are gone (`/kb:recover forget <session id>`), rules that a recovery
   found (`/kb:recover rules`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
