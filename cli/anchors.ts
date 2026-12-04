@@ -211,12 +211,7 @@ class Late extends Error {}
 function textAt(root: string, commit: string, path: string, filters: boolean, deadline = Infinity): string | null {
   const clean = samePath(path);
   if (clean === "" || clean.split("/").includes("..")) return null;
-  const run = (...args: string[]) => {
-    if (deadline === Infinity) return git(root, ...args);
-    const result = gitWithin(root, deadline - performance.now(), ...args);
-    if (result.late) throw new Late();
-    return result;
-  };
+  const run = (...args: string[]) => gitBy(root, deadline, ...args);
   // "<mode> <type> <object> <size>\t<path>": one entry, the path itself.
   const entry = run("ls-tree", "-l", "-z", commit, "--", clean);
   const [info, named] = entry.ok ? entry.out.replace(/\0$/, "").split("\t") : [];
@@ -224,6 +219,22 @@ function textAt(root: string, commit: string, path: string, filters: boolean, de
   if (named !== clean || type !== "blob" || mode === SYMLINK_MODE || !object || Number(size) > READ_MAX_BYTES) return null;
   const shown = filters ? run("cat-file", "--filters", `${commit}:${clean}`) : run("cat-file", "blob", object);
   return shown.ok && Buffer.byteLength(shown.out) <= READ_MAX_BYTES ? shown.out : null;
+}
+
+/** git that is killed at `deadline` (a `performance.now()` time), and throws Late then. */
+function gitBy(root: string, deadline: number, ...args: string[]): { ok: boolean; out: string } {
+  if (deadline === Infinity) return git(root, ...args);
+  const result = gitWithin(root, deadline - performance.now(), ...args);
+  if (result.late) throw new Late();
+  return result;
+}
+
+/** True when the checkout gives a file a filter, so its blob is not the text a checkout gives. */
+function hasFilter(root: string, path: string, deadline: number): boolean {
+  // "<path>\0filter\0<value>\0". check-attr reads the attributes and runs no filter.
+  const attr = gitBy(root, deadline, "check-attr", "-z", "filter", "--", samePath(path));
+  const value = attr.ok ? attr.out.split("\0")[2] : undefined;
+  return value !== "unspecified" && value !== "unset";
 }
 
 /** True when a file is in the checkout at root once every link on its way is followed. */
@@ -264,12 +275,13 @@ function sameAnchor(anchor: string): string {
  * The changes of the anchors of a note since its last check, as text a session reads: a line with
  * the anchor, then its lines that left ("- ") and came ("+ "), with each secret masked. The text
  * of the check is the file at `verified_at_commit`, and only when it is the text the check saw:
- * for an anchor with a hash, the hash of that text must match. Else the anchor is in `unknown`:
- * a check of text that no commit holds, no commit, a binary or too large file, a symbolic link
- * at the commit, or a file that is outside the checkout once its links are followed. The text is cut at
+ * for an anchor with a hash, the hash of that text must match, and an anchor with no hash must
+ * have no filter. Else the anchor is in `unknown`: a check of text that no commit holds, no
+ * commit, a filter, a binary or too large file, a symbolic link at the commit, or a file that is
+ * outside the checkout once its links are followed. The text is cut at
  * `max` characters with "\n..." in them. The text at the commit is the blob as git stores it, with
- * no filter. Each anchor costs two git calls, so the work stops when the text is full, after
- * `anchorsMax` anchors, or at `deadline` (a `performance.now()` time) with `late` set.
+ * no filter. Each anchor costs two git calls, and three with no hash, so the work stops when the
+ * text is full, after `anchorsMax` anchors, or at `deadline` (a `performance.now()` time) with `late` set.
  */
 export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHashes; verified_at_commit?: string }, changed: string[], root: string, max: number, read: AnchorReader = anchorReader(), anchorsMax = Infinity, deadline = Infinity): ChangedLines {
   const result: ChangedLines = { text: "", unknown: [], late: false };
@@ -291,9 +303,11 @@ export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHa
       result.unknown.push(anchor);
       continue;
     }
+    const hash = note.anchor_hashes?.[anchor];
     let atCommit: string | null | Late;
     try {
       atCommit = commit ? textAt(root, commit, path, false, deadline) : null;
+      if (atCommit !== null && hash === undefined && hasFilter(root, path, deadline)) atCommit = null;
     } catch (error) {
       if (!(error instanceof Late)) throw error;
       atCommit = error;
@@ -303,7 +317,6 @@ export function changedLines(note: { anchors: string[]; anchor_hashes?: AnchorHa
       break;
     }
     const then = atCommit;
-    const hash = note.anchor_hashes?.[anchor];
     const known = then !== null && then.length <= PREVIEW_MAX_CHARS && now.length <= PREVIEW_MAX_CHARS && !BINARY.test(then) && !BINARY.test(now) && (hash === undefined || hashText(then, symbol) === hash);
     // The secrets go before the diff, so a key over several lines is still seen whole.
     // The masks are those of a tool's output: code says `password = "x"` with a value of any length.
