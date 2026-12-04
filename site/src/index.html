@@ -291,7 +291,7 @@ Before you change this file, read the notes that apply with `kb show &lt;id&gt;`
 kb has notes on api/webhooks.ts.
 
 <span class="i">### stripe-signature-check-needs-the-raw-body [gotcha]</span> Stripe signature check needs the raw body
-<span class="c">anchor on api/webhooks.ts#verifySignature</span>
+<span class="c">anchor on api/webhooks.ts</span>
 <span class="e">changed since the last check: api/webhooks.ts#verifySignature</span>
 Check the signature before any JSON parse. A parsed body fails the check, and the error names no cause.
 The lines that changed since the last check (- then, + now):
@@ -305,7 +305,7 @@ A note with "changed since the last check" is on a file that changed after the n
       <div class="cmds">
         <div><b>a hash per anchor</b><span>Each check saves a hash of the code of each anchor. A load compares it with the file on disk.</span></div>
         <div><b>no git</b><span>So the mark is right after a pull, after a branch switch, and for a change that is not committed.</span></div>
-        <div><b>path#symbol</b><span>An anchor on one function marks the note only when that function changes. When a note names a function of its file, kb add anchors on that function by itself.</span></div>
+        <div><b>path#symbol</b><span>An anchor on one function marks the note only when that function changes. When a code span in a note names a top-level function of its file, kb add anchors on that function by itself.</span></div>
         <div><b>/kb:audit</b><span>The backstop. A changed note that no session checked goes up for review.</span></div>
       </div>
     </div></li>

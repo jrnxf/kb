@@ -197,9 +197,13 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   for `path#symbol` the lines of the symbol. At every later load kb hashes the file as it is now
   and compares. A note whose code changed has the word `changed` in its index line, and the line
   `changed since the last check` with the anchors when a command, an error or a file loads it.
-  Under the note come the lines of the anchors that changed since the commit of the check, cut
-  at 300 characters, for at most 2 notes of one load. So the session can judge the note in place.
-  `kb show` says it too, in the repo of the note, with up to 2,000 characters of lines. The mark comes with what to do: read the code,
+  Under the note come the lines of the anchors that changed since the commit of the check, with
+  secrets masked, cut at 300 characters, for at most 2 notes and 3 anchors of one load, and only
+  while the whole hook output stays under 9,800 characters. So the session can judge the note in
+  place. kb shows them only when the file at the commit of the check has the hash that the check
+  saved: a check of uncommitted code, a missing commit, a binary file or a file over 256 KB
+  gives no lines. `kb show` says it too, in the repo of the note, with up to 2,000 characters of
+  lines, or a line that says it cannot show them (`changed_lines_unknown` in `--json`). The mark comes with what to do: read the code,
   then `kb verify <id>` when the note still holds, an update with `kb add` when it does not, or
   `kb verdict wrong <id>`. So the session that uses a note checks it, and the audit is the
   backstop. A check takes the new hashes, which ends the mark.
@@ -397,7 +401,7 @@ Pass `--project <name>`. A wipe with no project takes ten minutes to rebuild.
 - `id` is the title in short form. `scope` is `global` or a repo id.
 - `kind` is `open-work`, `gotcha`, `convention`, `decision` or `how-to`. `confidence` is `high`, `medium` or `low`.
 - `last_verified` and `verified_at_commit` say when somebody last checked the fact. A new title, body or anchor is a check. A new trigger is not.
-- `anchors` are repo-relative paths, or `path#symbol`. They let kb find a note that the code left behind, and they load the note by path. When `kb add` gets a new anchor on a whole file, and the title or the body names 1 to 3 symbols that the file defines (a name in a code span, or a name such as `retryFetch` or `MAX_ROWS`), it writes `path#symbol` for each and says so. A change elsewhere in the file then gives no mark. To anchor the whole file, update the note with that path in `anchors`.
+- `anchors` are repo-relative paths, or `path#symbol`. They let kb find a note that the code left behind, and they load the note by path. When `kb add` gets a new anchor on a whole file, and a code span in the title or the body is the name of 1 to 3 symbols that the file declares once at the top level (JavaScript, TypeScript, Python, Rust or Go), it writes `path#symbol` for each and says so. It reads the file as of `--as-of` when given. It keeps the whole file when it is not sure, or when the note already has a `path#symbol` anchor on that file. A change elsewhere in the file then gives no mark. To anchor the whole file, update the note with that path in `anchors`.
 - `anchor_hashes` has a hash of the code of each anchor, as the last check saw it. kb writes it, and ignores one that a caller gives.
 - `triggers` are optional: `cmd:`, `stop:` and `err:`, as "Notes load at their trigger" says. A path is an anchor, not a trigger.
   kb writes each in quotes. A trigger that a hand wrote with no quotes (`- cmd: zorp --wipe`) reads as the same trigger. An item that is no trigger is left out, and the note still loads. `kb add` refuses a trigger that is not valid.
