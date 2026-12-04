@@ -166,10 +166,11 @@ export function openWindow(store: Store, checkout: string, session: string | und
 
 /**
  * Make a window final (`keep`), or give it back, so that the next start of the checkout counts
- * what it counted. A start calls it after its output is written. When the lock cannot be taken
- * the reservation stays open, and the next start decides by whether the process is alive.
+ * what it counted. A start calls it after its output is written, and waits for the lock as long as
+ * its output can still count: a start that is killed first lost its output, so the reservation
+ * stays open and the next start gives it back.
  */
-export function settle(store: Store, checkout: string, window: Window, keep: boolean, waitMs = 500): void {
+export function settle(store: Store, checkout: string, window: Window, keep: boolean, waitMs: number): void {
   try {
     withLock(
       store.statePath("digest-lock"),

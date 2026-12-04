@@ -127,8 +127,8 @@ try {
   if (store.exists() && text && !stale?.fresh) detached(store, ["stale", "--repo", cwd, "--quiet"]);
   // The reservation is final only when the output is written. A start that dies first gives it back.
   // So does a start whose line has no room for what it counted: the next start counts it.
-  await new Promise<void>((done) => process.stdout.write(output, () => done()));
-  if (window) settle(store, key, window, didItems === 0 || output !== head);
+  const wrote = await new Promise<boolean>((done) => process.stdout.write(output, (error) => done(!error)));
+  if (window) settle(store, key, window, wrote && (didItems === 0 || output !== head), Math.max(0, HOOK_MS - performance.now()));
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;
   logEvent(store, {

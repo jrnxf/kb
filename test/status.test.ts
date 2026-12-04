@@ -232,13 +232,13 @@ describe("the digest of a session start", () => {
     const next = openWindow(store, key, "c");
     expect(things(next)).toEqual(["One.", "Two."]);
     expect(next!.since).toBe(lost!.since);
-    settle(store, key, next!, true);
+    settle(store, key, next!, true, 500);
     act(store, "Three.");
     // A start that printed its window keeps it: no later window counts it again.
     const after = openWindow(store, key, "d");
     expect(things(after)).toEqual(["Three."]);
     // A start that could not print what it counted gives it back.
-    settle(store, key, after!, false);
+    settle(store, key, after!, false, 500);
     act(store, "Four.");
     expect(things(openWindow(store, key, "e"))).toEqual(["Three.", "Four."]);
   });
