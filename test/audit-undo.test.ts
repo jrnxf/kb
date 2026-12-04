@@ -456,6 +456,18 @@ describe("kb audit undo leaves what it cannot prove", () => {
     expect(readFileSync(file, "utf8")).not.toContain("- Prefer plain words.");
   });
 
+  test("a rule that an edited note holds stays, and the rule of the Apply right above it goes", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const d = join(store.home, "notes/global/d.md");
+    writeFileSync(d, readFileSync(d, "utf8").replace("body of d", "body of d, edited after the promote"));
+
+    const outcome = undoAudit(store, "global");
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 1, kept: 0, held: [{ notes: ["d"] }] } } });
+    expect(store.find("c")!.promoted_to).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n\n## Writing\n\n- Prefer plain words.\n`);
+  });
+
   test("a rule held by a note with two files waits in the receipt with the rule next to it, and both go once the note is settled", () => {
     const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });

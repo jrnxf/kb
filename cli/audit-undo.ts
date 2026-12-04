@@ -88,7 +88,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   let rulesStayed: Splice[] = [];
   if (rules) {
     try {
-      ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, applied, rules));
+      ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, applied, rules, open));
     } catch (error) {
       // The notes are done. Only the rules wait, for a file that kb can read and write again.
       undone.instructions = { file: rules.name, removed: 0, gone: 0, kept: 0, error: `cannot change ${shortPath(rules.path)}: ${(error as Error).message}` };
@@ -173,7 +173,7 @@ function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (
 }
 
 /** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
-function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
+function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>, open: AppliedNote[]): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
   const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
   // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
   if (applied.pending && !rules.written) {
@@ -184,7 +184,8 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   const promoted = new Set(store.notes().filter((note) => note.promoted_to).map((note) => note.id));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
   const held = rules.splices.filter((splice) => holds(splice).length > 0);
-  const { content, removed, gone, kept: moved } = unsplice(text, rules.splices.filter((splice) => holds(splice).length === 0));
+  const settled = held.filter((splice) => holds(splice).some((id) => !open.some((note) => note.id === id)));
+  const { content, removed, gone, kept: moved } = unsplice(text, rules.splices.filter((splice) => holds(splice).length === 0), settled);
   // A file that the Apply created goes away when nothing else is in it.
   if (existsSync(rules.path) && rules.created && content === "") rmSync(rules.path, { force: true });
   else if (removed > 0) replaceFile(rules.path, content);

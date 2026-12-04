@@ -310,8 +310,10 @@ function countLines(lines: string[], want: string[]): number {
  * duplicate. `gone` counts the rules whose lines the file has nowhere: an earlier undo or the user
  * took them out, or the user edited them. `kept` holds the splices of the rules that the file still has, in a
  * place that does not match: lines that the file has twice, or a rule that the user moved.
+ * `staying` are splices of the same Apply whose rules stay in the file: a neighbour may be past
+ * the lines of one of them, as the Apply may have put that rule there after this one.
  */
-export function unsplice(content: string, splices: Splice[]): { content: string; removed: number; gone: number; kept: Splice[] } {
+export function unsplice(content: string, splices: Splice[], staying: Splice[] = []): { content: string; removed: number; gone: number; kept: Splice[] } {
   let removed = 0;
   let gone = 0;
   const kept: Splice[] = [];
@@ -326,14 +328,25 @@ export function unsplice(content: string, splices: Splice[]): { content: string;
     const at: number[] = [];
     for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
     const i = at[0]!;
-    if (at.length !== 1 || (i > 0 ? lines[i - 1] : undefined) !== above || lines[i + inserted.length] !== below || countLines(lines, own) !== 1) {
+    const end = i + inserted.length;
+    if (at.length !== 1 || !nextTo(lines, i - 1, -1, above, staying) || !nextTo(lines, end, 1, below, staying) || countLines(lines, own) !== 1) {
       kept.push(splice);
       continue;
     }
-    const left = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];
-    if (eofAdded) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
+    const left = [...lines.slice(0, i), ...lines.slice(end)];
+    if (eofAdded && end === lines.length) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
     content = left.join("");
     removed++;
   }
   return { content, removed, gone, kept };
+}
+
+/** The line at `at` is `want`, or it is once the lines of the staying splices that start there, going in `step`, are passed. */
+function nextTo(lines: string[], at: number, step: 1 | -1, want: string | undefined, staying: Splice[]): boolean {
+  for (;;) {
+    if (lines[at] === want) return true;
+    const block = staying.find(({ inserted }) => inserted.length > 0 && inserted.every((line, j) => lines[step === 1 ? at + j : at - inserted.length + 1 + j] === line));
+    if (!block) return false;
+    at += step * block.inserted.length;
+  }
 }
