@@ -16,7 +16,7 @@ import { join, sep } from "node:path";
 import { type Applied, type AppliedNote, type NoteFile, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
-import { type Store, type StoredNote, writeAtomic } from "./store.ts";
+import { type Store, type StoredNote, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -68,10 +68,16 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     store.track(path);
     wrote = true;
   };
+  const create = (path: string, text: string) => {
+    if (!writeNew(path, text)) return false;
+    store.track(path);
+    wrote = true;
+    return true;
+  };
 
   const open: AppliedNote[] = [];
   for (const note of applied.notes) {
-    const outcome = undoNote(store, note, byId.get(note.id) ?? [], write, remove);
+    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if ("done" in outcome) {
       undone.notes.push(note.id);
       if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
@@ -120,7 +126,14 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
  * Put one note back. `files` are the files that have the note's id now. Each is read once and sorted
  * from that one read, and a write or a delete goes only to a file that still has the bytes it was sorted by.
  */
-function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (path: string, text: string) => void, remove: (path: string) => void): NoteOutcome {
+/** The writes of an undo. `create` writes only a file that does not exist, and returns false when one does. */
+interface Writes {
+  write: (path: string, text: string) => void;
+  remove: (path: string) => void;
+  create: (path: string, text: string) => boolean;
+}
+
+function undoNote(store: Store, note: AppliedNote, files: StoredNote[], { write, remove, create }: Writes): NoteOutcome {
   if (files.length === 0) return { kept: "no file has this id now" };
   const seen: Seen[] = files.map((file) => {
     const text = readFileSync(file.path, "utf8");
@@ -148,7 +161,10 @@ function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (
     const to = join(store.home, note.before.path);
     if (existsSync(to)) return { kept: `${note.before.path} is taken` };
     if (!still(one)) return { kept: moved };
-    write(to, note.before.text);
+    // A file may appear at the target after the check: the restore never writes over it.
+    if (!create(to, note.before.text)) return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
+    // A writer may change the copy that goes while the restore runs: then both copies stay, for the next undo.
+    if (!still(one)) return { open: `${where(one)} changed while the undo ran, so it and ${note.before.path} both stay` };
     remove(one.file.path);
     return { done: "back" };
   }

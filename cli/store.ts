@@ -1,6 +1,6 @@
 // The store on disk: paths, config, notes, generated files and git.
 
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -170,6 +170,32 @@ export function writeAtomic(path: string, content: string | Uint8Array, mode: nu
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   writeFileSync(temp, content, { mode });
   renameSync(temp, path);
+}
+
+/**
+ * Write a file that does not exist yet, whole, and never over another file. Returns false, and
+ * writes nothing, when a file is at the path. A link makes the full file appear in one step.
+ */
+export function writeNew(path: string, content: string, mode: number = FILE_MODE): boolean {
+  mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
+  const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(temp, content, { mode });
+    try {
+      linkSync(temp, path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
+      // A file system with no links: an exclusive create still never writes over a file.
+      writeFileSync(path, content, { mode, flag: "wx" });
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 export interface LockOptions {

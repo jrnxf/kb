@@ -561,4 +561,51 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
   });
 
+  test("a file that appears at the restore target while the undo runs is not overwritten, and both copies are named", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const active = join(store.home, b.before.path);
+    const theirs = b.before.text.replace("body of b", "body of b, written by another clone");
+    // Another writer creates the file right after the undo looked for it.
+    const exists = ((path: fs.PathLike) => {
+      const there = realFs.existsSync(path);
+      if (path === active && !there && calledFrom("audit-undo.ts")) realFs.writeFileSync(active, theirs);
+      return there;
+    }) as typeof fs.existsSync;
+
+    const first = withFs({ existsSync: exists }, () => undoAudit(store, "global"));
+    expect(readFileSync(active, "utf8")).toBe(theirs);
+    expect(filesOf(store, "b").sort()).toEqual([b.before.path, b.after.path].sort());
+    expect(first).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining(b.before.path) }], left: expect.stringContaining("b") } });
+
+    // The copy in the trash is the one the Apply wrote: the next undo takes it out and keeps the other writer's file.
+    undoAudit(store, "global");
+    expect(filesOf(store, "b")).toEqual([b.before.path]);
+    expect(readFileSync(active, "utf8")).toBe(theirs);
+  });
+
+  test("a trash copy edited while the undo restores it is not deleted", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const active = join(store.home, b.before.path);
+    const trash = join(store.home, b.after.path);
+    const edited = b.after.text.replace("body of b", "body of b, edited in the trash");
+    // Another writer edits the trash copy right after the undo wrote the restored file.
+    const write = ((path: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      (realFs.writeFileSync as (...args: unknown[]) => void)(path, ...rest);
+      if (typeof path === "string" && path.startsWith(`${active}.`)) realFs.writeFileSync(trash, edited);
+    }) as typeof fs.writeFileSync;
+
+    const first = withFs({ writeFileSync: write }, () => undoAudit(store, "global"));
+    expect(readFileSync(trash, "utf8")).toBe(edited);
+    expect(first).toMatchObject({ undone: { kept: [{ id: "b", open: true }] } });
+
+    // The edited copy is the note: the next undo takes out the restored copy.
+    undoAudit(store, "global");
+    expect(filesOf(store, "b")).toEqual([b.after.path]);
+    expect(readFileSync(trash, "utf8")).toBe(edited);
+  });
+
 });
