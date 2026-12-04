@@ -549,23 +549,33 @@ describe("kb add with triggers", () => {
     expect(store.find("by-hand")!.triggers).toEqual(triggers);
   });
 
-  test("a saved gotcha or how-to with no trigger and no anchor, and a long body, come with warnings, never a refusal", () => {
+  // Each test below runs its own `kb add` calls. One test for all of them took about 3 s alone and over 5 s on a busy machine.
+  const none = "with no trigger and no anchor is only an index line at the session start, and nothing loads its body";
+  const noTrigger = (kind: string) => `a ${kind} ${none}. Give it "triggers" (cmd:, stop: or err:) or "anchors", or say in your report why it has none.`;
+
+  test("a saved gotcha or how-to with no trigger and no anchor comes with a warning, never a refusal", () => {
     const store = tempStore();
-    const none = "with no trigger and no anchor is only an index line at the session start, and nothing loads its body";
     const bare = add(store, gotcha);
     expect(bare.json.status).toBe("created");
-    expect(bare.json.warnings).toEqual([`a gotcha ${none}. Give it "triggers" (cmd:, stop: or err:) or "anchors", or say in your report why it has none.`]);
+    expect(bare.json.warnings).toEqual([noTrigger("gotcha")]);
     expect(add(store, { ...gotcha, title: "A how-to", kind: "how-to" }).json.warnings[0]).toStartWith(`a how-to ${none}`);
     // A trigger or an anchor is enough, and the other kinds load by their place in the session start.
     expect(add(store, { ...gotcha, title: "With a trigger", triggers: ["err: flux capacitor underflow"] }).json.warnings).toBeUndefined();
     expect(add(store, { ...gotcha, title: "With an anchor", anchors: ["src/pay.ts"] }).json.warnings).toBeUndefined();
     for (const kind of ["decision", "convention"]) expect(add(store, { ...gotcha, title: `A ${kind}`, kind }).json.warnings).toBeUndefined();
-    // A repo note with no anchor is never compared with the code, also when a trigger loads it. Open work and a global note need none.
+  });
+
+  test("a repo note with no anchor warns, also when a trigger loads it", () => {
+    const store = tempStore();
     const billing = tempRepo({ remote: "git@github.com:acme/billing.git" });
     const noAnchor = 'a repo note with no anchor is never compared with the code: when the code changes, nothing marks the note. Give it "anchors" on the files the fact depends on, or say in your report why no file fits.';
     expect(add(store, { ...gotcha, title: "A repo decision", kind: "decision", scope: "repo" }, billing).json.warnings).toEqual([noAnchor]);
     expect(add(store, { ...gotcha, title: "A repo gotcha with a trigger", scope: "repo", triggers: ["err: flux capacitor overflow"] }, billing).json.warnings).toEqual([noAnchor]);
     expect(add(store, { ...gotcha, title: "A repo gotcha with an anchor", scope: "repo", anchors: ["README.md"] }, billing).json.warnings).toBeUndefined();
+  });
+
+  test("open work belongs to a repo, and a global open-work note or an update from inside a repo warns", () => {
+    const store = tempStore();
     // Open work belongs to a repo: with the scope global no repo session shows its next step.
     const inRepo = kb(store, ["add", "--json"], { cwd: tempRepo({ remote: "git@github.com:acme/billing.git" }), stdin: JSON.stringify({ title: "Ship the export", kind: "open-work", body: "Next: write the pager." }) });
     expect(inRepo.json).toMatchObject({ status: "created" });
@@ -577,6 +587,10 @@ describe("kb add with triggers", () => {
     // An update from inside a repo warns too. Outside any repo, global is the one scope there is, so nothing is wrong.
     expect(add(store, { id: work.json.id, body: "Next: the older laptop." }, tempRepo()).json.warnings).toEqual([globalWork]);
     expect(add(store, { id: work.json.id, body: "Next: the newer laptop." }).json).toEqual({ status: "updated", id: work.json.id, path: work.json.path });
+  });
+
+  test("open work outside any repo is global, with a warning when no scope was given", () => {
+    const store = tempStore();
     for (const scope of ["global", undefined]) {
       const outside = add(store, { ...gotcha, title: `Set up the printer ${scope}`, kind: "open-work", scope });
       expect(outside.json.status).toBe("created");
@@ -585,6 +599,11 @@ describe("kb add with triggers", () => {
       else expect(outside.json.warnings).toEqual([expect.stringContaining("so the note is global: it loads in every repo.")]);
       expect(store.find(outside.json.id)!.scope).toBe("global");
     }
+  });
+
+  test("a long body comes with a warning, an update answers for the note as stored, and the text form prints each warning", () => {
+    const store = tempStore();
+    const bare = add(store, gotcha);
     // A body of 700 characters is fine: a trigger loads it whole. One more is worth a second look.
     expect(add(store, { ...gotcha, title: "At the aim", kind: "decision", body: "x".repeat(700) }).json.warnings).toBeUndefined();
     const long = add(store, { ...gotcha, title: "Over the aim", body: "x".repeat(701) });
@@ -593,9 +612,9 @@ describe("kb add with triggers", () => {
     // An update answers for the note as it is stored now, and the text form prints each warning on a line.
     expect(add(store, { id: bare.json.id, confidence: "high" }).json.warnings).toHaveLength(1);
     expect(add(store, { id: bare.json.id, triggers: ["cmd: zorp --wipe"] }).json).toEqual({ status: "updated", id: bare.json.id, path: bare.json.path });
-    const text = kb(store, ["add"], { stdin: JSON.stringify({ ...gotcha, title: "In text" }) });
+    const text = kb(store, ["add"], { stdin: JSON.stringify({ ...gotcha, title: "In text", body: "The text form of this note has words that no other note has." }) });
     expect(text.code).toBe(0);
-    expect(text.stdout).toBe(`created in-text\nwarning: a gotcha ${none}. Give it "triggers" (cmd:, stop: or err:) or "anchors", or say in your report why it has none.\n`);
+    expect(text.stdout).toBe(`created in-text\nwarning: ${noTrigger("gotcha")}\n`);
   });
 });
 
@@ -1213,14 +1232,18 @@ describe("kb trash, delete, list", () => {
     expect(kb(store, ["list", "--trash", "--json"]).json.map((n: { id: string }) => n.id)).toEqual(["fresh", "older", "oldest"]);
   });
 
-  test("every command gives JSON with --json, also on an error", () => {
-    const store = tempStore();
-    putNote(store, { id: "a" });
-    for (const args of [["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["restore", "a"], ["empty-trash"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["unsaved"], ["unsaved", "--forget", "s"], ["show", "zzz"], ["bogus"]]) {
-      const result = kb(store, [...args, "--json"]);
-      expect(result.json, args.join(" ")).toBeDefined();
-    }
-  });
+  // One test for each command: all of them in one test took about 2.6 s alone and over 5 s on a busy machine.
+  const jsonCommands: { args: string[]; trashed?: boolean }[] = [
+    ...[["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["empty-trash"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["unsaved"], ["unsaved", "--forget", "s"], ["show", "zzz"], ["bogus"]].map((args) => ({ args })),
+    { args: ["restore", "a"], trashed: true },
+  ];
+  for (const { args, trashed } of jsonCommands) {
+    test(`kb ${args.join(" ")} gives JSON with --json, also on an error`, () => {
+      const store = tempStore();
+      putNote(store, { id: "a" }, trashed);
+      expect(kb(store, [...args, "--json"]).json, args.join(" ")).toBeDefined();
+    });
+  }
 });
 
 // A note in a scope that no repo resolves to never loads in a session, and nothing says so.
@@ -1427,17 +1450,26 @@ describe("the flags of a command", () => {
     expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Run `kb help`.\n' });
   });
 
-  test("every flag that the docs and the skills name still parses", () => {
-    const docs = ["README.md", ...new Bun.Glob("skills/*/SKILL.md").scanSync({ cwd: ROOT })].map((file) => readFileSync(join(ROOT, file), "utf8")).join("\n");
-    const used = [...docs.matchAll(/\bkb ([a-z-]+)([^`|)\n]*)/g)].flatMap(([, command, rest]) => [...rest!.split(" -- ")[0]!.matchAll(/(?:^|\s)--([a-z-]+)/g)].map(([, flag]) => `${command} --${flag}`));
+  // One test for each command: a kb run for each flag took about 2 s alone and over 5 s on a busy machine.
+  const docs = ["README.md", ...new Bun.Glob("skills/*/SKILL.md").scanSync({ cwd: ROOT })].map((file) => readFileSync(join(ROOT, file), "utf8")).join("\n");
+  const used = [...docs.matchAll(/\bkb ([a-z-]+)([^`|)\n]*)/g)].flatMap(([, command, rest]) => [...rest!.split(" -- ")[0]!.matchAll(/(?:^|\s)--([a-z-]+)/g)].map(([, flag]) => [command!, flag!] as const));
+  const flagsByCommand = new Map<string, Set<string>>();
+  for (const [command, flag] of used) flagsByCommand.set(command, (flagsByCommand.get(command) ?? new Set()).add(flag));
+
+  test("the docs and the skills name flags", () => {
     expect(used.length).toBeGreaterThan(10);
-    const store = tempStore();
-    for (const pair of new Set(used)) {
-      const [command, flag] = pair.split(" ") as [string, string];
-      const result = kb(store, [command, flag, "x", "--help"]);
-      expect({ pair, error: result.stderr.includes("unknown flag") ? result.stderr : "" }).toEqual({ pair, error: "" });
-    }
   });
+
+  for (const [command, flags] of flagsByCommand) {
+    test(`every flag that the docs and the skills name for kb ${command} still parses`, () => {
+      const store = tempStore();
+      // The flags are checked one at a time, as one unknown flag stops the parse.
+      for (const flag of flags) {
+        const result = kb(store, [command, `--${flag}`, "x", "--help"]);
+        expect({ flag, error: result.stderr.includes("unknown flag") ? result.stderr : "" }).toEqual({ flag, error: "" });
+      }
+    });
+  }
 });
 
 describe("kb version", () => {
