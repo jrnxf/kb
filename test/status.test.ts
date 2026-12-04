@@ -193,29 +193,42 @@ describe("the digest of a session start", () => {
   }, 30_000);
 
   test("a lock that another start holds does not cost a slow start its output: it prints its notes, and a later start counts the action", async () => {
-    const store = tempStore();
-    const repo = tempRepo();
     const vars = { CLAUDE_CONFIG_DIR: ON };
-    // The first start has no waiting item, so it leaves the line of the day for the slow one.
-    await start(store, repo, "first");
-    act(store);
     // Every git call takes 0.45 s, as on a slow disk. A start that waits for the lock as if it had the whole 5 s would be killed (hooks.json) with nothing printed.
     const shim = tempDir("kb-shim-");
     const git = join(shim, "git");
     writeFileSync(git, `#!/bin/sh\nsleep 0.45\nexec ${Bun.which("git")} "$@"\n`);
     chmodSync(git, 0o755);
+    const slow = { ...vars, PATH: `${shim}:${process.env.PATH}` };
+    const setup = async () => {
+      const store = tempStore();
+      const repo = tempRepo();
+      // The first start has no waiting item, so it leaves the line of the day for the slow one.
+      await start(store, repo, "first");
+      act(store);
+      return { store, repo };
+    };
+    const timed = async (store: ReturnType<typeof tempStore>, repo: string) => {
+      const began = performance.now();
+      const out = await start(store, repo, "slow", "startup", {}, slow);
+      return { out, ms: performance.now() - began };
+    };
+    // The same slow start with no lock is the baseline: the shim alone uses most of the hook time.
+    const free = await setup();
+    const baseline = await timed(free.store, free.repo);
+    const { store, repo } = await setup();
     const lock = join(store.home, ".state", "digest-lock");
     mkdirSync(lock);
     writeFileSync(join(lock, "owner"), `${process.pid} another-start`);
-    const began = performance.now();
-    const out = await start(store, repo, "slow", "startup", {}, { ...vars, PATH: `${shim}:${process.env.PATH}` });
-    expect(performance.now() - began).toBeLessThan(5000);
-    expect(out).toContain(WAIT);
-    expect(out).not.toContain(DID);
+    const held = await timed(store, repo);
+    // The wait for the lock fits in the hook time that is left, so it adds far less than a fixed 2 s wait.
+    expect(held.ms - baseline.ms).toBeLessThan(1000);
+    expect(held.out).toContain(WAIT);
+    expect(held.out).not.toContain(DID);
     rmSync(lock, { recursive: true });
     // The action was not counted by that start, so the next one does.
     expect(await start(store, repo, "next")).toContain(DID);
-  }, 30_000);
+  }, 60_000);
 
   test("a window is final once its start has printed it: a start that died before gives it back, and a start that printed does not", async () => {
     const store = tempStore();
