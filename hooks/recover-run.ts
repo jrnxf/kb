@@ -198,6 +198,13 @@ export interface RunAnswer {
   failed: string;
 }
 
+/** An answer with each field of SCHEMA, each of its type. */
+function isAnswer(value: unknown): value is RunAnswer {
+  if (typeof value !== "object" || value === null) return false;
+  const { report, rules, failed } = value as Record<string, unknown>;
+  return typeof report === "string" && Array.isArray(rules) && rules.every((rule) => typeof rule === "string") && typeof failed === "string";
+}
+
 /** One line for the log and for `kb status`: never more than 200 characters, and masked. */
 const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
 
@@ -227,16 +234,18 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   clearTimeout(timer);
   if (child.signalCode) return { error: `the run was stopped after ${RUN_MS / 60_000} minutes` };
-  let result: { is_error?: boolean; result?: string; subtype?: string; structured_output?: RunAnswer } | null = null;
+  let result: { is_error?: boolean; result?: string; subtype?: string; structured_output?: unknown } | null = null;
   try {
     result = JSON.parse(out);
   } catch {
     // no JSON: an older claude, or a failure before the run
   }
   if (code !== 0 || !result || result.is_error) return { error: oneLine(result?.result || err.split("\n").filter(Boolean).at(-1) || out || (code === 0 ? "the run gave no JSON answer" : `claude exited with code ${code}`)) };
-  const answer = result.structured_output;
-  if (!answer || typeof answer.report !== "string") return { error: `the run gave no structured answer (${result.subtype ?? "no subtype"}). An older Claude Code has no --json-schema.` };
-  return { answer: { report: answer.report, rules: Array.isArray(answer.rules) ? answer.rules.filter((r) => typeof r === "string" && r.trim()) : [], failed: typeof answer.failed === "string" ? answer.failed : "" } };
+  const answer: unknown = result.structured_output;
+  if (!answer) return { error: `the run gave no structured answer (${result.subtype ?? "no subtype"}). An older Claude Code has no --json-schema.` };
+  // Only a whole answer marks the session saved: an answer with no `failed` says nothing of a failure.
+  if (!isAnswer(answer)) return { error: "the run gave an answer with no report, rules or failed field of the right type" };
+  return { answer: { report: answer.report, rules: answer.rules.filter((r) => r.trim()), failed: answer.failed } };
 }
 
 /** Recover one session. Returns how many notes the run wrote and if it saved the session. */

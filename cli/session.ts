@@ -1,8 +1,8 @@
 // Session marks: which sessions saved their knowledge, and which ended without doing so.
 // Per-machine state in .state/, never committed. One small file per session, so sessions never race.
 
-import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, futimesSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, futimesSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { type ForgetWhy, type LogEvent, logEvent } from "./log.ts";
 import { localDate } from "./note.ts";
@@ -144,10 +144,14 @@ function readMark(path: string): UnsavedSession | null {
   }
 }
 
-export function markSaved(store: Store, session: string): void {
+/**
+ * Record that a session saved its knowledge, and drop its marks. `keepMark` leaves the unsaved mark:
+ * a recovery took the mark that it read already (takeMark), and a mark there now is a newer end.
+ */
+export function markSaved(store: Store, session: string, { keepMark = false } = {}): void {
   store.ensure(); // keeps .state/ out of git in a store made by an older version
   writeAtomic(store.statePath(`saved-${safe(session)}`), `${new Date().toISOString()}\n`);
-  rmSync(markPath(store, session), { force: true });
+  if (!keepMark) rmSync(markPath(store, session), { force: true });
   rmSync(livePath(store, session), { force: true });
   rmSync(recoverPath(store, session), { force: true });
   rmSync(sessionFile(store, CLAIMS, session), { force: true });
@@ -213,6 +217,43 @@ export function reopenSession(store: Store, session: string): boolean {
   } catch {
     return false; // no mark, or the store is read-only
   }
+}
+
+/** Two times of a mark that are the same moment, however they are written. */
+export const sameTime = (a: string, b: string) => a === b || Date.parse(a) === Date.parse(b);
+
+/** The name of a mark that a recovery took: its session, then the process that took it. */
+const SETTLING = /^settling-(.+)-(\d+)-[0-9a-f]{8}\.json$/;
+
+/**
+ * Take the mark of a session that a recovery read, in one step: a rename moves it out of the way,
+ * and then its end time is checked. A resume renames the mark too (reopenSession), so either the
+ * resume wins and the recovery finds no mark, or the recovery wins and the resume finds none.
+ * Returns the mark and the file that now holds it, null when there is no mark, or the newer mark
+ * when the session ended again after `ended`: that one goes back in place, unless a mark that is
+ * newer still came in the meantime. The caller removes `held` once the session is marked saved.
+ */
+export function takeMark(store: Store, session: string, ended: string): { mark: UnsavedSession; held: string } | { newer: UnsavedSession } | null {
+  const held = store.statePath(`settling-${safe(session)}-${process.pid}-${randomBytes(4).toString("hex")}.json`);
+  try {
+    renameSync(markPath(store, session), held);
+  } catch {
+    return null;
+  }
+  const mark = readMark(held);
+  if (mark && sameTime(mark.ended, ended)) return { mark, held };
+  putBack(store, session, held);
+  return mark ? { newer: mark } : null;
+}
+
+/** Put a taken mark back. A mark that is there now is newer, and it wins. */
+export function putBack(store: Store, session: string, held: string): void {
+  try {
+    linkSync(held, markPath(store, session));
+  } catch {
+    // a newer mark is there, or the store is read-only
+  }
+  rmSync(held, { force: true });
 }
 
 /** True for a session that ended with no checkpoint and runs again now. */
@@ -413,7 +454,7 @@ function dropOld(path: string): boolean {
 }
 
 /** The files that hold state of a session or of a day, which lose their value with age. */
-const AGES = /^(unsaved|live|saved|told|compacted)-/;
+const AGES = /^(unsaved|live|saved|told|compacted|settling)-/;
 
 /**
  * Drop the mark of an unsaved session, and say in the log why: it is short, the user said so, it
@@ -433,6 +474,16 @@ export function forgetUnsaved(store: Store, session: string, why: ForgetWhy, by?
   return true;
 }
 
+/** True while a process with this id runs. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** A directory that is there now. */
 export function isDir(path: string | null | undefined): path is string {
   try {
@@ -450,12 +501,28 @@ export function isDir(path: string | null | undefined): path is string {
  */
 export function allUnsaved(store: Store): UnsavedSession[] {
   const dir = store.statePath("");
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return [];
+  const list = () => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return [];
+    }
+  };
+  // A mark that a recovery took and did not settle, as its process died: it goes back first, so
+  // the session waits again in this same list.
+  for (const name of list()) {
+    const settling = SETTLING.exec(name);
+    if (!settling || running(Number(settling[2]))) continue;
+    const path = join(dir, name);
+    try {
+      const mark = readMark(path);
+      if (mark) putBack(store, mark.session, path);
+      else dropOld(path);
+    } catch {
+      // a broken file is not worth a failure
+    }
   }
+  const names = list();
   // What a session said can hold a secret, so a file that no recovery finished does not stay.
   const recover = store.statePath("recover");
   try {

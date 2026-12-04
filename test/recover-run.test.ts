@@ -55,6 +55,34 @@ describe("the automatic recovery", () => {
     expect(items.some((item: { command: string }) => item.command === "/kb:recover")).toBe(false);
   });
 
+  // An answer that says nothing of a failure is not an answer that the save is done.
+  test("an answer with no failed field keeps the session unsaved and counts as a failed run", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    process.env.FAKE_RECOVER = "partial";
+    const [done] = await runRecovery(store, { cwd: dir, by: "now" });
+    expect(done).toMatchObject({ session: "s1", saved: false });
+    expect(done?.error).toContain("no report, rules or failed field");
+    expect(unsaved(store)).toEqual(["s1"]);
+    expect(readClaim(store, "s1")).toMatchObject({ attempts: 1 });
+  });
+
+  // A recovery takes the mark of the session aside while it marks it saved. A process that dies in that step must not lose the mark.
+  test("a mark that a dead recovery took aside is unsaved again", () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const dead = Bun.spawnSync(["true"]).pid;
+    const mark = store.statePath("unsaved-s1.json");
+    const aside = store.statePath(`settling-s1-${dead}-abcd1234.json`);
+    writeFileSync(aside, readFileSync(mark));
+    rmSync(mark);
+    expect(unsaved(store)).toEqual(["s1"]);
+    expect(existsSync(aside)).toBe(false);
+    expect(existsSync(mark)).toBe(true);
+  });
+
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
   test("a session whose folder and repo are gone starts no runner and waits in kb status", () => {
     const store = tempStore();

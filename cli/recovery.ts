@@ -14,7 +14,7 @@ import { logEvent } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
-import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, sessionFile, unsavedSession } from "./session.ts";
+import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession } from "./session.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
 import { moveNotes, nowIso, revertChange } from "./write.ts";
 
@@ -224,9 +224,6 @@ function undoUnlocked(store: Store, session: string): Undo {
 
 // --- The mark that a session is saved ---
 
-/** Two times of a mark that are the same moment, however they are written. */
-const sameTime = (a: string, b: string) => a === b || Date.parse(a) === Date.parse(b);
-
 /**
  * Record that a session saved its knowledge: `kb saved`, and the end of an automatic recovery.
  * `by` is the session that asks. `read` is the end of the session that a recovery read. Returns
@@ -234,9 +231,15 @@ const sameTime = (a: string, b: string) => a === b || Date.parse(a) === Date.par
  * again or ran again after the read: what it said since is in no note.
  */
 export function settleSaved(store: Store, session: string, by: string | undefined, read?: string): boolean {
+  // A recovery takes the mark that it read in one step, so a resume or a new end cannot come
+  // between the check and the record (takeMark). Any other save reads the mark.
+  const taken = read !== undefined && store.exists() ? takeMark(store, session, read) : undefined;
+  if (taken && "newer" in taken) {
+    throw new KbError(`session ${session} ran again and ended at ${taken.newer.ended}, after this recovery read it. Nothing was recorded. Recover it again: /kb:recover reads what it said since.`);
+  }
   // A session that ended with no checkpoint, and that another session now saves, is recovered. A
   // session that was resumed and saves itself is saved, as any session is.
-  const mark = store.exists() ? unsavedSession(store, session) : null;
+  const mark = taken !== undefined ? (taken?.mark ?? null) : store.exists() ? unsavedSession(store, session) : null;
   // The session was resumed while another session recovered it. What it learns from now on is
   // not in the notes of that recovery, so only the session itself can say that it is saved.
   if (mark === null && (read !== undefined || (by !== undefined && by !== session)) && store.exists() && isLive(store, session)) {
@@ -248,7 +251,14 @@ export function settleSaved(store: Store, session: string, by: string | undefine
     throw new KbError(`session ${session} ran again and ended at ${mark.ended}, after this recovery read it. Nothing was recorded. Recover it again: /kb:recover reads what it said since.`);
   }
   const recovered = mark !== null && by !== session;
-  if (store.exists()) markSaved(store, session);
+  try {
+    if (store.exists()) markSaved(store, session, { keepMark: taken != null });
+  } catch (error) {
+    // Not recorded: the taken mark goes back, so the session still waits.
+    if (taken) putBack(store, session, taken.held);
+    throw error;
+  }
+  if (taken) rmSync(taken.held, { force: true });
   // The event has the scope of the old session, so the audit can count the recoveries of a project.
   if (recovered) logEvent(store, { ev: "recover", session, by, notes: mark.notes ?? [], ...(mark.reason ? { reason: mark.reason } : {}), ...(mark.scope !== undefined ? { scope: mark.scope ?? "global" } : {}) });
   else logEvent(store, { ev: "checkpoint", session });

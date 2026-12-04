@@ -19,6 +19,10 @@ case "$FAKE_RECOVER" in
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     add "{\"id\":\"$FAKE_ID\",\"body\":\"The text of the recovery.\"}"
     answer ;;
+  partial)
+    # A note, then an answer with no failed field.
+    add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"report":"ok","rules":[]}}\n' ;;
   beside)
     # A /kb:recover of the same session writes while this run works, then this run fails.
     printf '%s' "{\"title\":\"A note of a recovery by hand\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Written beside the run.\"}" > "$PWD/hand.json"
