@@ -129,9 +129,9 @@ export function kbHome(): string {
   return resolve(process.env.KB_HOME || join(userHome(), ".kb"));
 }
 
-export function git(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
+export function git(cwd: string, ...args: string[]): { ok: boolean; out: string } {
   const result = gitRaw(cwd, ...args);
-  return { ok: result.ok, out: result.out.trim(), err: result.err.trim() };
+  return { ok: result.ok, out: result.out.trim() };
 }
 
 /**
@@ -149,18 +149,14 @@ export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boo
   }
 }
 
-/** git with its output as git wrote it, for output where a leading space counts. `err` is what git said on stderr, such as the answer of a hook. */
-function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
-  return gitWith(cwd, process.env, args);
-}
-
-function gitWith(cwd: string, env: Record<string, string | undefined>, args: string[]): { ok: boolean; out: string; err: string } {
+/** git with its output as git wrote it, for output where a leading space counts. */
+function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string } {
   try {
     // Bun gives a child the environment of the start without `env`, so a change to process.env would not reach git.
-    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
-    return { ok: result.exitCode === 0, out: result.stdout.toString(), err: result.stderr.toString() };
+    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env });
+    return { ok: result.exitCode === 0, out: result.stdout.toString() };
   } catch {
-    return { ok: false, out: "", err: "" };
+    return { ok: false, out: "" };
   }
 }
 
@@ -619,143 +615,60 @@ export class Store {
    * was made.
    */
   commit(message: string, options: { all?: boolean } = {}): boolean {
-    return this.tryCommit(message, options).committed;
-  }
-
-  /**
-   * Like `commit`, and it says why when git refuses (a hook, a lock), so a caller that needs the
-   * commit can put its files back. `committed` is false, with no `error`, when there was nothing to
-   * commit or the store does not commit.
-   */
-  tryCommit(message: string, options: { all?: boolean } = {}): { committed: boolean; error?: string } {
     if (!this.isGitRepo() || !this.config().autocommit) {
       this.touched.clear();
-      return { committed: false };
+      return false;
     }
     // A path leaves the set only after a commit that took it, so a lock timeout keeps it for the next one.
     // .gitignore is written by kb alone, and a command that does not commit (a read that ran ensure()) may have changed it.
     const touched = [...new Set([...this.touched, ".gitignore"])];
     try {
       return (
-        this.withGitLock((): { committed: boolean; error?: string } => {
+        this.withGitLock(() => {
           // isGitRepo() looks for .git in the store itself, so the store is the repo root and git's paths are relative to it.
           // Only the paths that changed: a path that was made and removed again is not a pathspec git knows.
           const status = gitRaw(this.home, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...(options.all ? ["."] : touched.map((path) => `:(literal)${path}`)));
-          if (!status.ok) return { committed: false, error: status.err.trim() || "git status failed" };
+          if (!status.ok) return false;
           const changed = status.out.split("\0").filter(Boolean).map((entry) => entry.slice(3));
           if (changed.length > 0) {
             const paths = changed.map((path) => `:(literal)${path}`);
-            const added = git(this.home, "add", "-A", "--", ...paths);
-            if (!added.ok) return { committed: false, error: added.err || added.out || "git add failed" };
+            if (!git(this.home, "add", "-A", "--", ...paths).ok) return false;
             // A machine with no git identity still keeps its history.
             const who = git(this.home, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"];
-            const made = git(this.home, ...who, "commit", "-q", "-m", message, "--", ...paths);
-            if (!made.ok) return { committed: false, error: [made.out, made.err].filter(Boolean).join("\n") || "git commit failed" };
+            if (!git(this.home, ...who, "commit", "-q", "-m", message, "--", ...paths).ok) return false;
           }
           for (const path of touched) this.touched.delete(path);
-          return { committed: changed.length > 0 };
-        }) ?? { committed: false, error: "a write holds the store's git lock" }
+          return changed.length > 0;
+        }) ?? false
       );
     } catch (error) {
       // The note is saved already: a store that git cannot lock must not fail the write.
       process.stderr.write(`kb: warning: could not commit to the store's git history (${(error as Error).message})\n`);
-      return { committed: false, error: (error as Error).message };
+      return false;
     }
   }
 
   /** How long a commit waits for the git lock. A test sets it low. */
   gitLockWaitMs = 10_000;
 
-  /** How many `withGitLock` calls of this process are open. A call inside another one takes no second lock. */
-  private lockDepth = 0;
+  /** True while this process holds the git lock, so a commit inside `withGitLock` takes no second lock. */
+  private lockHeld = false;
 
-  /** True inside `withGitLock`: this process holds the lock now. */
-  holdsLock(): boolean {
-    return this.lockDepth > 0;
-  }
-
-  /**
-   * Run `fn` while no other kb process changes the store's git index or its notes. A call inside
-   * `fn` takes the lock again without a wait, so a command can hold it from its first read to its
-   * last write and still commit. Returns undefined when the lock stays taken.
-   */
+  /** Run `fn` while no other kb process changes the store's git index. A call inside `fn` runs at once. */
   withGitLock<T>(fn: () => T): T | undefined {
-    if (this.lockDepth > 0) return fn();
+    if (this.lockHeld) return fn();
     return withLock(
       this.statePath("git-lock"),
       () => {
-        this.lockDepth++;
+        this.lockHeld = true;
         try {
           return fn();
         } finally {
-          this.lockDepth--;
+          this.lockHeld = false;
         }
       },
       { waitMs: this.gitLockWaitMs, staleMs: 600_000 },
     );
-  }
-
-  /**
-   * Commit exactly `paths` (relative to the store), from a temporary index that holds HEAD plus
-   * those paths. The real index is never read, so work that the user staged stays staged and out of
-   * this commit. Hooks run. A caller makes sure that no path has a change that is not committed, so
-   * the real index holds the old version of each path. The caller then sets it to the new one with
-   * `syncIndex`, and keeps its journal until that worked.
-   * Returns `committed: false` with no `error` when the store does not commit or nothing differs.
-   */
-  commitPaths(message: string, paths: string[]): { committed: boolean; error?: string } {
-    if (!this.isGitRepo() || !this.config().autocommit || paths.length === 0) return { committed: false };
-    try {
-      return (
-        this.withGitLock((): { committed: boolean; error?: string } => {
-          const file = resolve(this.home, git(this.home, "rev-parse", "--git-path", "kb-index").out);
-          const env = { ...process.env, GIT_INDEX_FILE: file };
-          const run = (...args: string[]) => gitWith(this.home, env, args);
-          const fail = (what: string, result: { out: string; err: string }) => ({ committed: false, error: [result.out.trim(), result.err.trim()].filter(Boolean).join("\n") || `git ${what} failed` });
-          rmSync(file, { force: true });
-          try {
-            const head = gitRaw(this.home, "rev-parse", "-q", "--verify", "HEAD").ok;
-            const read = run("read-tree", ...(head ? ["HEAD"] : ["--empty"]));
-            if (!read.ok) return fail("read-tree", read);
-            // A path that is in neither HEAD nor the folder (made and removed again) is no pathspec git knows.
-            const known = new Set(run("ls-files", "-z").out.split("\0").filter(Boolean));
-            const named = paths.filter((path) => known.has(path) || existsSync(join(this.home, path))).map((path) => `:(literal)${path}`);
-            if (named.length > 0) {
-              const added = run("add", "-A", "--", ...named);
-              if (!added.ok) return fail("add", added);
-            }
-            if (run("diff", "--cached", "--quiet").ok) return { committed: false };
-            // A machine with no git identity still keeps its history.
-            const who = git(this.home, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"];
-            const made = run(...who, "commit", "-q", "-m", message);
-            if (!made.ok) return fail("commit", made);
-            return { committed: true };
-          } finally {
-            rmSync(file, { force: true });
-          }
-        }) ?? { committed: false, error: "a write holds the store's git lock" }
-      );
-    } catch (error) {
-      return { committed: false, error: (error as Error).message };
-    }
-  }
-
-  /**
-   * Set the real index to HEAD for `paths` only, after a commit that bypassed it. Returns why it
-   * failed (an index that another process holds), or null once the index holds what HEAD holds for
-   * each path.
-   */
-  syncIndex(paths: string[]): string | null {
-    if (!this.isGitRepo() || paths.length === 0) return null;
-    const specs = paths.map((path) => `:(literal)${path}`);
-    const reset = gitRaw(this.home, "reset", "-q", "--", ...specs);
-    if (!reset.ok) return reset.err.trim() || "git reset failed";
-    return gitRaw(this.home, "diff", "--cached", "--quiet", "--", ...specs).ok ? null : "the index still differs from HEAD";
-  }
-
-  /** True when the history of the store has a commit whose message holds `line`. */
-  hasCommit(line: string): boolean {
-    return this.isGitRepo() && git(this.home, "log", "-n", "1", "--fixed-strings", `--grep=${line}`, "--format=%H").out !== "";
   }
 
   syncErrorPath(): string {

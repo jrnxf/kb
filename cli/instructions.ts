@@ -285,24 +285,32 @@ function countLines(lines: string[], want: string[]): number {
  * Apply saw, exactly: a neighbour that an earlier splice of the same Apply put there counts as any
  * other line, so an edit of it keeps the rule next to it. A receipt with the rule's own lines also
  * needs those lines in the file once, so a copy of the rule outside the generated heading is a
- * duplicate. `left` counts the splices that did not go: an edited line, a line that went, lines that
- * the file has twice, or a rule that the user moved next to other lines.
+ * duplicate. `gone` counts the rules whose lines the file has nowhere: an earlier undo or the user
+ * took them out, or the user edited them. `kept` counts the rules that the file still has, in a
+ * place that does not match: lines that the file has twice, or a rule that the user moved.
  */
-export function unsplice(content: string, splices: Splice[]): { content: string; undone: number; left: number } {
-  let undone = 0;
-  const order = [...splices].reverse();
-  for (const { inserted, above, below, eofAdded, rule } of order) {
+export function unsplice(content: string, splices: Splice[]): { content: string; removed: number; gone: number; kept: number } {
+  let removed = 0;
+  let gone = 0;
+  let kept = 0;
+  for (const { inserted, above, below, eofAdded, rule } of [...splices].reverse()) {
     const lines = linesOf(content);
+    const own = rule && rule.length > 0 ? rule : inserted;
+    if (own.length === 0 || countLines(lines, own) === 0) {
+      gone++;
+      continue;
+    }
     const at: number[] = [];
-    if (inserted.length > 0) for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
-    if (at.length !== 1) continue;
+    for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
     const i = at[0]!;
-    if ((i > 0 ? lines[i - 1] : undefined) !== above || lines[i + inserted.length] !== below) continue;
-    if (rule && rule.length > 0 && countLines(lines, rule) !== 1) continue;
-    const kept = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];
-    if (eofAdded) kept[i - 1] = kept[i - 1]!.replace(/\r?\n$/, "");
-    content = kept.join("");
-    undone++;
+    if (at.length !== 1 || (i > 0 ? lines[i - 1] : undefined) !== above || lines[i + inserted.length] !== below || countLines(lines, own) !== 1) {
+      kept++;
+      continue;
+    }
+    const left = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];
+    if (eofAdded) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
+    content = left.join("");
+    removed++;
   }
-  return { content, undone, left: splices.length - undone };
+  return { content, removed, gone, kept };
 }

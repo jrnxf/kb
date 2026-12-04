@@ -26,7 +26,6 @@ import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
-import { locked } from "./locked.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
 import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
@@ -84,15 +83,12 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          file. Without --file, the JSON comes from stdin
   kb audit status [--repo .]             where the audit of this scope stands, and the notes the user
                                          sent back for a rewrite
-  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it: each
-                                         note it changed goes back, a later edit of another part of a
-                                         note stays, and one new commit holds it. The rules the Apply
-                                         added to an instruction file come out, each only when its
-                                         lines and the two lines around them are as the Apply left
-                                         them. A note is found by its id, in any scope or in the trash.
-                                         An edit that overlaps, an edit that is not committed, or a note
-                                         with no file or with two files stops the undo and changes
-                                         nothing. A second undo says there is none
+  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it. A
+                                         note still as the Apply left it goes back. A note that changed
+                                         since stays, and the undo names it. The rules the Apply added
+                                         to an instruction file come out, each only when its lines and
+                                         the two lines around them are as the Apply left them. A stopped
+                                         undo finishes when it runs again
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
@@ -1019,30 +1015,21 @@ function cmdSync(store: Store): Output {
 }
 
 /** Each command that runs, by name. The words that print the help or the version are in main(). */
-type Handler = (store: Store, args: Args, json: boolean) => Output | Promise<Output>;
-
-/** A command that writes the store's notes holds the store's lock from its first read to its last write, and settles an Apply or undo that a stopped process left. */
-const writing = (what: string, run: (store: Store, args: Args) => Output): Handler => (store, args) => locked(store, what, () => run(store, args));
-
-const HANDLERS: Record<string, Handler> = {
+const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Output | Promise<Output>> = {
   context: cmdContext,
-  scope: (store, args) => (args.positional[0] === "move" ? locked(store, "move the scope", () => cmdScope(store, args)) : cmdScope(store, args)),
-  add: async (store, args) => {
-    // The input is read first: a slow pipe must not hold the lock.
-    const text = await inputText(args, "add");
-    return locked(store, "add a note", () => cmdAdd(store, args, text));
-  },
+  scope: cmdScope,
+  add: async (store, args) => cmdAdd(store, args, await inputText(args, "add")),
   show: cmdShow,
   search: cmdSearch,
   list: cmdList,
   verdict: (store, args) => cmdVerdict(store, args.positional[0], args.positional.slice(1), sessionOf(args.flags.get("session"))),
   log: cmdLog,
-  trash: writing("trash a note", (store, args) => cmdMove(store, args, true)),
-  restore: writing("restore a note", (store, args) => cmdMove(store, args, false)),
-  delete: writing("delete a note", cmdDelete),
-  "empty-trash": writing("empty the trash", cmdEmptyTrash),
+  trash: (store, args) => cmdMove(store, args, true),
+  restore: (store, args) => cmdMove(store, args, false),
+  delete: cmdDelete,
+  "empty-trash": cmdEmptyTrash,
   stale: cmdStale,
-  verify: writing("verify a note", cmdVerify),
+  verify: cmdVerify,
   budget: cmdBudget,
   instructions: cmdInstructions,
   saved: cmdSaved,
@@ -1077,8 +1064,7 @@ async function main(): Promise<number> {
     json = args.flags.has("json");
     const store = new Store();
     // A note whose time in the trash is up is gone before any command reads the store.
-    // `kb audit undo` clears nothing: the commit of an undo holds only the files of the undo, not an unrelated note that expired.
-    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help") && !(command === "audit" && args.positional[0] === "undo")) {
+    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {
       // Housekeeping must never stop the command, above all a restore or a delete.
       try {
         tidyTrash(store);

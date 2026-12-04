@@ -737,10 +737,23 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
         {result.undone && (
           <div className="mt-3 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
             <b className="font-semibold">Undone.</b> {result.undone.notes.length} {result.undone.notes.length === 1 ? "note is" : "notes are"} as before the Apply.
+            {result.undone.kept.length > 0 && (
+              <div className="mt-1.5 text-[12.5px] text-muted-foreground">
+                Kept as {result.undone.kept.length === 1 ? "it is" : "they are"}, since {result.undone.kept.length === 1 ? "it" : "they"} changed after the Apply:
+                <ul className="mt-1 grid gap-0.5">
+                  {result.undone.kept.map(({ id, why }) => (
+                    <li key={id} className="break-words">
+                      <code className="font-mono">{id}</code>: {why}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {result.undone.instructions && (
               <p className="mt-1.5 text-[12.5px] text-muted-foreground">
                 {result.undone.instructions.file}: took out {result.undone.instructions.removed} {result.undone.instructions.removed === 1 ? "rule" : "rules"} the Apply added
-                {result.undone.instructions.left > 0 && `, and left ${result.undone.instructions.left} that changed or went since. Check the file.`}
+                {result.undone.instructions.gone > 0 && `, ${result.undone.instructions.gone} ${result.undone.instructions.gone === 1 ? "was" : "were"} not in the file any more`}
+                {result.undone.instructions.kept > 0 && `, and left ${result.undone.instructions.kept} that moved or that the file has twice. Check the file.`}
               </p>
             )}
           </div>

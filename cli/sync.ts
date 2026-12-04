@@ -2,8 +2,6 @@
 
 import { readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { JournalKept } from "./audit-journal.ts";
-import { LockBusy, locked } from "./locked.ts";
 import { idsWithHistory, rollUp } from "./log.ts";
 import { type Note, parseNote, serializeNote } from "./note.ts";
 import { clearStaleCache } from "./stale.ts";
@@ -66,47 +64,22 @@ function touch(path: string): void {
   }
 }
 
-/** Write the sync error and return it, for a sync that stopped. */
-function failed(store: Store, status: "conflict" | "error", detail: string): SyncResult {
-  writeFileSync(store.syncErrorPath(), `${detail}\n`);
-  return { status, detail };
-}
-
-/**
- * Run `step` with the store's lock held, so the sync reads the worktree, commits, rebases and pushes
- * while no other kb command writes a note. The first step of the lock settles a journal that a
- * stopped Apply or undo left, so the sync never commits the files of a half-done transaction. A
- * lock that stays taken is not an error: the next sync tries again.
- */
-function underLock(store: Store, step: () => SyncResult | undefined): SyncResult | undefined {
-  try {
-    return locked(store, "sync", step);
-  } catch (error) {
-    if (error instanceof LockBusy) return { status: "busy", detail: "a write holds the store's git lock" };
-    if (error instanceof JournalKept) return failed(store, "error", `${error.message} Then run \`kb sync\`.`);
-    throw error;
-  }
-}
-
 /**
  * Commit, rebase on the remote copy, push. On a conflict, keep local state and record one line.
- * The commit takes the roll-up of this machine's log, which is due once per day. The sync holds the
- * store's lock from its first read of the worktree to the push.
+ * The commit takes the roll-up of this machine's log, which is due once per day.
  */
 export function syncNow(store: Store, now: Date = new Date()): SyncResult {
   if (!store.hasRemote()) {
     // A store with git and no remote keeps its history on this machine: commit, and push nowhere.
     if (store.isGitRepo()) {
-      const stopped = underLock(store, () => {
-        store.ensure();
-        rollUp(store, now);
-        store.commit("kb: sync", { all: true });
-        return undefined;
-      });
-      if (stopped) return stopped;
+      store.ensure();
+      rollUp(store, now);
+      store.commit("kb: sync", { all: true });
     }
     return { status: "no-remote", detail: store.isGitRepo() ? "the store has no git remote, so its commits stay on this machine" : "the store has no git remote" };
   }
+  // A fresh clone of an empty remote has no layout yet. Sync is a write, so create it.
+  store.ensure();
 
   try {
     const result = withLock(store.statePath("sync-lock"), () => syncLocked(store, now), { waitMs: 0, staleMs: LOCK_STALE_MS });
@@ -118,53 +91,52 @@ export function syncNow(store: Store, now: Date = new Date()): SyncResult {
 
 function syncLocked(store: Store, now: Date): SyncResult {
   try {
-    // The fetch reads no file of the worktree, so it runs before the lock: a slow network never holds up a write.
+    rollUp(store, now);
+    store.commit("kb: sync", { all: true });
+    const merged: MergedNote[] = [];
+    const fail = (status: "conflict" | "error", detail: string): SyncResult => {
+      writeFileSync(store.syncErrorPath(), `${detail}\n`);
+      return { status, detail };
+    };
+
     const remote = run(store, "remote").out.split("\n")[0]!;
-    const fetched = run(store, "fetch", "-q", remote).ok;
-    return underLock(store, () => syncInLock(store, now, remote, fetched))!;
+    const fetch = run(store, "fetch", "-q", remote);
+    if (!fetch.ok) return fail("error", `the remote ${remote} did not answer. Check the network, then run \`kb sync\`.`);
+    const branch = run(store, "branch", "--show-current").out;
+    if (!branch) return fail("error", `the store is not on a branch. Run \`git -C ${short(store)} switch main\`, then \`kb sync\`.`);
+
+    const hasLocal = run(store, "rev-parse", "-q", "--verify", "HEAD").ok;
+    const hasRemoteBranch = run(store, "rev-parse", "-q", "--verify", `${remote}/${branch}`).ok;
+    if (hasRemoteBranch && hasLocal) {
+      // A write that commits while the rebase runs would break it, so the two take turns.
+      const rebase = store.withGitLock(() => rebaseOnto(store, `${remote}/${branch}`, now));
+      // A write that holds the lock for a long time is not a conflict: nothing is wrong, and the next sync tries again.
+      if (!rebase) return { status: "busy", detail: "a write holds the store's git lock" };
+      if ("files" in rebase) {
+        const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
+        return { ...result, files: rebase.files };
+      }
+      merged.push(...rebase.merged);
+    } else if (hasRemoteBranch) {
+      return fail("error", `the store has no commit yet but the remote has. Move ${short(store)} away, clone the remote to it, then run \`kb sync\`.`);
+    }
+    if (hasLocal) {
+      const push = run(store, "push", "-q", "-u", remote, "HEAD");
+      if (!push.ok) return fail("error", `the push was refused. Run \`git -C ${short(store)} push\` to see why, then \`kb sync\`.`);
+    }
+
+    store.clearSyncError();
+    // Notes may have arrived from another machine, so rebuild the generated files.
+    store.writeIndex();
+    clearStaleCache(store);
+    if (merged.length > 0) {
+      const lines = merged.map((m) => mergedLine(m.id, m.copy, m.kept));
+      return { status: "ok", detail: `the store matches the remote. ${lines.join(" ")}`, merged };
+    }
+    return { status: "ok", detail: "the store matches the remote" };
   } finally {
     touch(store.statePath("sync-last"));
   }
-}
-
-function syncInLock(store: Store, now: Date, remote: string, fetched: boolean): SyncResult {
-  // A fresh clone of an empty remote has no layout yet. Sync is a write, so create it.
-  store.ensure();
-  rollUp(store, now);
-  store.commit("kb: sync", { all: true });
-  const merged: MergedNote[] = [];
-  const fail = (status: "conflict" | "error", detail: string) => failed(store, status, detail);
-
-  if (!fetched) return fail("error", `the remote ${remote} did not answer. Check the network, then run \`kb sync\`.`);
-  const branch = run(store, "branch", "--show-current").out;
-  if (!branch) return fail("error", `the store is not on a branch. Run \`git -C ${short(store)} switch main\`, then \`kb sync\`.`);
-
-  const hasLocal = run(store, "rev-parse", "-q", "--verify", "HEAD").ok;
-  const hasRemoteBranch = run(store, "rev-parse", "-q", "--verify", `${remote}/${branch}`).ok;
-  if (hasRemoteBranch && hasLocal) {
-    const rebase = rebaseOnto(store, `${remote}/${branch}`, now);
-    if ("files" in rebase) {
-      const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
-      return { ...result, files: rebase.files };
-    }
-    merged.push(...rebase.merged);
-  } else if (hasRemoteBranch) {
-    return fail("error", `the store has no commit yet but the remote has. Move ${short(store)} away, clone the remote to it, then run \`kb sync\`.`);
-  }
-  if (hasLocal) {
-    const push = run(store, "push", "-q", "-u", remote, "HEAD");
-    if (!push.ok) return fail("error", `the push was refused. Run \`git -C ${short(store)} push\` to see why, then \`kb sync\`.`);
-  }
-
-  store.clearSyncError();
-  // Notes may have arrived from another machine, so rebuild the generated files.
-  store.writeIndex();
-  clearStaleCache(store);
-  if (merged.length > 0) {
-    const lines = merged.map((m) => mergedLine(m.id, m.copy, m.kept));
-    return { status: "ok", detail: `the store matches the remote. ${lines.join(" ")}`, merged };
-  }
-  return { status: "ok", detail: "the store matches the remote" };
 }
 
 /** The store's folder as the user types it, with ~ for the home folder. */

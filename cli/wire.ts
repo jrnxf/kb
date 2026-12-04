@@ -146,10 +146,12 @@ export interface AuditResult {
 /** What `kb audit undo` did. */
 export interface AuditUndone {
   at: string;
-  /** The notes that the Apply changed and the undo put back. */
+  /** The notes of the Apply that are as they were before it now. */
   notes: string[];
-  /** The rule lines that Apply added to an instruction file: `removed` are out of it, `left` were not in it any more, so kb left them. */
-  instructions?: { file: string; removed: number; left: number };
+  /** The notes that changed since the Apply. The undo left them as they are, and says why. */
+  kept: { id: string; why: string }[];
+  /** The rules that the Apply added to an instruction file: `removed` came out now, `gone` were out already (removed or edited), `kept` are in the file in another place, so kb left them. */
+  instructions?: { file: string; removed: number; gone: number; kept: number };
 }
 
 /** The answer of an undo. `nothing` is no error: no Apply is left to take back. */
