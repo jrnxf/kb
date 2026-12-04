@@ -342,6 +342,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   const all = readAll(store);
   const audit = all[scope];
   if (!audit) throw new KbError(`no audit for ${scope}`);
+  if (audit.applied?.pending) throw new KbError(`the last Apply of ${scope} stopped half way. Run kb audit undo first, then Apply again.`);
   if (audit.result) throw new KbError("this audit is applied already. Run /kb:audit again for a new one.");
   const picks = (input as { picks?: unknown } | null)?.picks;
   if (!Array.isArray(picks)) throw new KbError('apply takes {"picks": [...]}');

@@ -205,6 +205,23 @@ describe("kb audit undo", () => {
     tidyTrash(store);
     expect(JSON.parse(readFileSync(path, "utf8")).global.applied).toBeUndefined();
   });
+
+  test("an Apply stops while the last Apply is pending, before any write, and the undo still works", () => {
+    const { store, file, picks } = setup();
+    const before = snapshot(store, file);
+    applyAudit(store, "global", { picks });
+    const path = store.statePath("audits.json");
+    const all = JSON.parse(readFileSync(path, "utf8"));
+    all.global.applied.pending = true;
+    writeFileSync(path, JSON.stringify(all));
+    proposeAudit(store, { items: [{ id: "e", action: "rewrite", why: "x", body: "the new body of e" }] }, GLOBAL);
+    const applied = snapshot(store, file);
+
+    expect(() => applyAudit(store, "global", { picks: [{ id: "e", action: "rewrite" }] })).toThrow("stopped half way. Run kb audit undo first");
+    expect(snapshot(store, file)).toBe(applied);
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(snapshot(store, file)).toBe(before);
+  });
 });
 
 /** A store with a local bare remote and `count` notes, and a proposal that rewrites half of them and trashes the other half. */
