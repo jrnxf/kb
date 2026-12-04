@@ -42,8 +42,6 @@ export class StaleApplyError extends KbError {}
 /** The lines that a later kb write sets next to the marks of the Apply: the last check of the note, and the time a trash moved it. */
 const LATER = ["last_verified", "verified_at_commit", "anchor_hashes", "trashed_at"] as const;
 
-/** The state of git that stops an undo: a merge, a rebase or a revert that waits for the user. */
-
 /** A merge of three texts with `git merge-file`. Returns the merged text, or undefined when the changes overlap. */
 function merge3(store: Store, current: string, base: string, other: string): string | undefined {
   const dir = mkdtempSync(join(tmpdir(), "kb-undo-"));
@@ -110,7 +108,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (applied.undone) return nothing(`nothing to undo for ${scope}: the last Apply was taken back at ${applied.undone.at}`);
   if (!canUndo(applied)) return nothing(`nothing to undo for ${scope}: the last Apply, at ${applied.at}, changed no note`);
 
-  // A merge, a rebase or a revert that waits for the user holds files that an undo must not touch.
+  // A merge, a rebase, a revert or a cherry-pick that waits for the user holds files that an undo must not touch.
   const busy = gitBusy(store);
   if (busy) throw new KbError(`cannot undo the Apply of ${scope}: git has an operation in progress in the store (${busy}). Finish or abort it, then undo again.`);
 
