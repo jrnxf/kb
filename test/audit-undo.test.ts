@@ -634,6 +634,15 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(file, "utf8")).toBe(`${RULES}\n\n## Writing\n\n- Prefer plain words.\n`);
   });
 
+  test("a new section loses its heading when the held rule below it has a section of its own", () => {
+    const { store, file } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Writing"], ["d", "- Prefer plain words.", "Testing"]]);
+    edit(store, "d");
+
+    undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n\n## Testing\n\n- Prefer plain words.\n`);
+  });
+
   test("an instruction path that became a link after the Apply is not written, and the rules wait", () => {
     const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });

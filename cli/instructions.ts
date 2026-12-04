@@ -337,8 +337,11 @@ export function unsplice(content: string, splices: Splice[], staying: Splice[] =
       kept.push(splice);
       continue;
     }
-    // A staying rule right under this one sits in the section that this splice may have added: only the rule's own lines go.
-    const head = under > 0 && rule && rule.length > 0 && rule.length < inserted.length && rule.every((line, j) => inserted[inserted.length - rule.length + j]!.trim() === line.trim()) ? inserted.length - rule.length : 0;
+    // A staying rule-only block right under this one sits in the section that this splice added: only the rule's own lines go.
+    const next = under[0];
+    const sole = next !== undefined && next.rule !== undefined && next.rule.length > 0 && next.inserted.length === next.rule.length;
+    const ends = rule && rule.length > 0 && rule.length < inserted.length && rule.every((line, j) => inserted[inserted.length - rule.length + j]!.trim() === line.trim());
+    const head = sole && ends && inserted.slice(0, inserted.length - rule!.length).some((line) => /^#{1,6}\s/.test(line)) ? inserted.length - rule!.length : 0;
     const left = [...lines.slice(0, i + head), ...lines.slice(end)];
     if (eofAdded && end === lines.length) left[i - 1] = left[i - 1]!.replace(/\r?\n$/, "");
     content = left.join("");
@@ -349,16 +352,17 @@ export function unsplice(content: string, splices: Splice[], staying: Splice[] =
 
 /**
  * The line at `at` is `want`, or it is once the staying splices that start there, going in `step`,
- * are passed. Returns how many were passed, or false. A staying block is passed only when the line
+ * are passed. Returns the splices passed, in order, or false. A staying block is passed only when the line
  * on its near side is the neighbour that the block recorded, so it is where the Apply put it.
  */
-function nextTo(lines: string[], at: number, step: 1 | -1, want: string | undefined, staying: Splice[]): number | false {
-  for (let passed = 0; ; passed++) {
+function nextTo(lines: string[], at: number, step: 1 | -1, want: string | undefined, staying: Splice[]): Splice[] | false {
+  for (const passed: Splice[] = []; ; ) {
     if (lines[at] === want) return passed;
     const near = lines[at - step];
     const block = staying.find(({ inserted, above, below }) =>
       inserted.length > 0 && (step === 1 ? above : below) === near && inserted.every((line, j) => lines[step === 1 ? at + j : at - inserted.length + 1 + j] === line));
     if (!block) return false;
+    passed.push(block);
     at += step * block.inserted.length;
   }
 }
