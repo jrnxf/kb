@@ -148,10 +148,15 @@ export interface AuditUndone {
   at: string;
   /** The notes of the Apply that are as they were before it now. */
   notes: string[];
-  /** The notes that changed since the Apply. The undo left them as they are, and says why. */
-  kept: { id: string; why: string }[];
-  /** The rules that the Apply added to an instruction file: `removed` came out now, `gone` were out already (removed or edited), `kept` are in the file in another place, so kb left them. */
-  instructions?: { file: string; removed: number; gone: number; kept: number };
+  /** The notes that changed since the Apply. The undo left them as they are, and says why. `open` is a note that the next undo comes back to. */
+  kept: { id: string; why: string; open?: true }[];
+  /**
+   * The rules that the Apply added to an instruction file: `removed` came out now, `gone` were out already (removed or edited), `kept` are in the file in another place, so kb left them.
+   * `held` stayed, since notes are still marked as moved to them. `unmarked` stayed, since the Apply stopped before it marked them as its own. `error` says why the undo could not change the file.
+   */
+  instructions?: { file: string; removed: number; gone: number; kept: number; held?: { rule: string; notes: string[] }[]; unmarked?: number; error?: string };
+  /** Set when the undo did not finish: what the user must do before the next undo can. The receipt stays. */
+  left?: string;
 }
 
 /** The answer of an undo. `nothing` is no error: no Apply is left to take back. */

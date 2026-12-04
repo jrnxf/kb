@@ -729,7 +729,8 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
     mutationFn: () => api.undoAudit(scope, result.applyId!),
     onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: auditQuery(scope).queryKey }), reloadPage()]),
   });
-  const said = undo.data?.status === "nothing" ? undo.data.text : "";
+  // An undo that did nothing, or did not finish, says why. The Undo button stays for the next try.
+  const said = undo.data && (undo.data.status === "nothing" || undo.data.undone.left) ? undo.data.text : "";
   return (
     <main className="mx-auto w-[min(660px,100%)] px-4 py-10">
       <section className="rounded-xl border bg-card px-6 py-5 max-wide:px-4">
@@ -754,6 +755,12 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
                 {result.undone.instructions.file}: took out {result.undone.instructions.removed} {result.undone.instructions.removed === 1 ? "rule" : "rules"} the Apply added
                 {result.undone.instructions.gone > 0 && `, ${result.undone.instructions.gone} ${result.undone.instructions.gone === 1 ? "was" : "were"} not in the file any more`}
                 {result.undone.instructions.kept > 0 && `, and left ${result.undone.instructions.kept} that moved or that the file has twice. Check the file.`}
+                {!!result.undone.instructions.unmarked && ` Left ${result.undone.instructions.unmarked} ${result.undone.instructions.unmarked === 1 ? "rule" : "rules"}, since the Apply stopped before it marked them as written. Check them by hand.`}
+                {result.undone.instructions.held?.map(({ rule, notes }) => (
+                  <span key={rule} className="block break-words">
+                    Left the rule “{rule}”, since {notes.join(", ")} {notes.length === 1 ? "is" : "are"} still marked as moved to it.
+                  </span>
+                ))}
               </p>
             )}
           </div>
@@ -788,7 +795,7 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
               {undo.isPending ? "undoing…" : "Undo this apply"}
             </Button>
             {(undo.error || said) && (
-              <p role="alert" className="mt-2 text-[12.5px] break-words text-destructive">
+              <p role="alert" className="mt-2 text-[12.5px] break-words whitespace-pre-line text-destructive">
                 {undo.error ? `kb: ${undo.error.message}` : said}
               </p>
             )}

@@ -7,7 +7,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { budgetOf } from "./context.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
@@ -85,10 +85,15 @@ export interface Applied {
   /** Set before the Apply writes its first file, and cleared after its commit. An undo treats a pending receipt as any other. */
   pending?: true;
   notes: AppliedNote[];
-  /** The rules that the Apply added to an instruction file, which the store's git does not hold. Each has only its lines and their neighbours. */
-  instructions?: { name: string; path: string; created?: true; splices: Splice[] };
+  /**
+   * The rules that the Apply added to an instruction file, which the store's git does not hold. Each has only its lines,
+   * their neighbours and the notes it holds. `written` is set once the file is written: before that, a rule in the file may be the user's.
+   */
+  instructions?: { name: string; path: string; created?: true; written?: true; splices: Splice[] };
   /** Set by `kb audit undo` when it is done. A second undo then has nothing to take back. */
   undone?: AuditUndone;
+  /** Set by an undo that could not finish: what the user must do before the next undo finishes it. A new Apply waits for it. */
+  left?: string;
 }
 
 const FILE = "audits.json";
@@ -129,7 +134,8 @@ const OPERATIONS = ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-mer
 /** Stop when git has a merge, a rebase, a revert or a cherry-pick in progress in the store: it holds files that kb must not touch. */
 export function refuseGitBusy(store: Store, what: string): void {
   if (!store.isGitRepo()) return;
-  const busy = OPERATIONS.find((name) => existsSync(join(store.home, git(store.home, "rev-parse", "--git-path", name).out)));
+  // git gives the path from the store, or a full path in a linked worktree.
+  const busy = OPERATIONS.find((name) => existsSync(resolve(store.home, git(store.home, "rev-parse", "--git-path", name).out)));
   if (busy) throw new KbError(`cannot ${what}: git has an operation in progress in the store (${busy}). Finish or abort it, then try again.`);
 }
 
@@ -321,11 +327,15 @@ export function auditData(store: Store, scope: string): AuditData {
   };
 }
 
-/** An Apply can be taken back while it changed notes and nobody took it back yet. */
+/** An Apply can be taken back while nobody took it back yet. */
 export const canUndo = (applied: Applied | undefined) => applied !== undefined && !applied.undone;
 
-/** The result as the page gets it: with whether its Undo button shows, and what an undo did. */
-const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult => (applied?.at === result.at ? { ...result, applyId: applied.id, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : result);
+/**
+ * The result as the page gets it: with whether its Undo button shows, and what an undo did. A result
+ * names the receipt of the Apply that made it, so an Apply that changed nothing shows no Undo for an earlier one.
+ */
+const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult =>
+  result.applyId !== undefined && applied?.id === result.applyId ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : { ...result, undoable: false };
 
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.
@@ -342,6 +352,7 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
   const all = readAll(store);
   const audit = all[scope];
   if (!audit) throw new KbError(`no audit for ${scope}`);
+  if (audit.applied?.left) throw new KbError(`the undo of the last Apply of ${scope} is not finished: ${audit.applied.left}`);
   if (audit.applied?.pending) throw new KbError(`the last Apply of ${scope} stopped half way. Run kb audit undo first, then Apply again.`);
   if (audit.result) throw new KbError("this audit is applied already. Run /kb:audit again for a new one.");
   const picks = (input as { picks?: unknown } | null)?.picks;
@@ -439,10 +450,10 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
     const splices: Splice[] = [];
     // A rule the file holds already is not added again: an Apply that failed after this write and
     // runs again must not add the same lines twice.
-    for (const { rule, item } of promotes) {
+    for (const { rule, item, written } of promotes) {
       if (hasRule(content, rule!)) continue;
       const after = insertRule(content, rule!, item.section).content;
-      splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/) });
+      splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/), notes: written.map((note) => note.id) });
       content = after;
     }
     if (splices.length > 0) {
@@ -475,12 +486,18 @@ function applyLocked(store: Store, scope: string, input: unknown): AuditResult {
 
   // An Apply that changes no byte keeps the receipt of the last Apply that did.
   if (notes.length > 0 || rules) {
-    const applied: Applied = { id: randomBytes(6).toString("hex"), at: result.at, notes, ...(instructions ? { instructions } : {}) };
+    const applied: Applied = { id: randomBytes(6).toString("hex"), at: result.at, notes, ...(instructions ? { instructions: { ...instructions, written: true } } : {}) };
+    result.applyId = applied.id;
     // The receipt goes first, marked pending. A crash at any later point leaves each file as it was
     // or as the Apply leaves it, and `kb audit undo` puts it back from the receipt.
-    audit.applied = { ...applied, pending: true };
+    audit.applied = { ...applied, pending: true, ...(instructions ? { instructions } : {}) };
     writeAll(store, all);
-    if (rules) writeInstructions(rules.file, rules.content);
+    if (rules) {
+      writeInstructions(rules.file, rules.content);
+      // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
+      audit.applied = { ...applied, pending: true };
+      writeAll(store, all);
+    }
     for (const { before, after } of notes) {
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
       writeAtomic(join(store.home, after.path), after.text);

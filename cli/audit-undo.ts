@@ -2,16 +2,19 @@
 // changed, the file before and after, with its place (notes/ or trash/). The undo does not look in
 // the store's history for the Apply, because a sync can squash or rewrite that commit.
 //
-// The undo converges, one note at a time. A note that is as the Apply left it goes back. A note
-// that is as it was before the Apply is done. A note in any other state changed since the Apply:
-// the undo leaves it and names it. So a crash at any point leaves each file before or after, and
-// the next undo finishes the job. A sync may commit half an undo in between. That is fine too.
-// The undo finds each note by its id, in every scope and in the trash, so a renamed file is found.
+// The undo converges, one note at a time. It reads each file of a note once and sorts it: as the
+// Apply found it, as the Apply left it, or other. A note as the Apply left it goes back. A note as
+// it was before the Apply is done. A note in any other state changed since the Apply: the undo
+// leaves it and names it. Before a write or a delete, the undo reads the file again, and leaves a
+// file whose bytes are not the bytes it sorted. So a crash at any point leaves each file before or
+// after, and the next undo finishes the job. A sync may commit half an undo in between. That is
+// fine too. The undo finds each note by its id, in every scope and in the trash, so a renamed file
+// is found.
 
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, sep } from "node:path";
 import { type Applied, type AppliedNote, type NoteFile, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
-import { unsplice } from "./instructions.ts";
+import { type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type Store, type StoredNote, writeAtomic } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
@@ -25,8 +28,15 @@ const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.
 
 const inTrash = (state: NoteFile) => state.path.startsWith(`trash${sep}`);
 
-/** True when the file is at that state: the same place and the same bytes. */
-const isAt = (file: StoredNote, state: NoteFile) => file.trashed === inTrash(state) && readFileSync(file.path, "utf8") === state.text;
+/** A file of a note, read once, and what it is: as before the Apply (B), as after it (A), or other (O). */
+interface Seen {
+  file: StoredNote;
+  text: string;
+  is: "B" | "A" | "O";
+}
+
+/** What the undo did to one note. `open` is a state the undo cannot settle: the receipt stays for the next undo. */
+type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string };
 
 export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
   return underLock(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
@@ -53,34 +63,51 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     store.track(path);
     wrote = true;
   };
-  const remove = (file: StoredNote) => {
-    rmSync(file.path, { force: true });
-    store.track(file.path);
+  const remove = (path: string) => {
+    rmSync(path, { force: true });
+    store.track(path);
     wrote = true;
   };
 
+  const open: AppliedNote[] = [];
   for (const note of applied.notes) {
-    const why = undoNote(store, note, byId.get(note.id) ?? [], write, remove);
-    if (why === "done" || why === "back") {
+    const outcome = undoNote(store, note, byId.get(note.id) ?? [], write, remove);
+    if ("done" in outcome) {
       undone.notes.push(note.id);
-      if (why === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
-    } else undone.kept.push({ id: note.id, why });
+      if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
+    } else if ("kept" in outcome) undone.kept.push({ id: note.id, why: outcome.kept });
+    else {
+      undone.kept.push({ id: note.id, why: outcome.open, open: true });
+      open.push(note);
+    }
   }
 
   // The rules that the Apply added to an instruction file. The store's git does not hold that file.
   const rules = applied.instructions;
+  let rulesLeft = false;
   if (rules) {
-    const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
-    const { content, removed, gone, kept } = unsplice(text, rules.splices);
-    // A file that the Apply created goes away when nothing else is in it.
-    if (existsSync(rules.path) && rules.created && content === "") rmSync(rules.path, { force: true });
-    else if (removed > 0) writeFileSync(rules.path, content);
-    undone.instructions = { file: rules.name, removed, gone, kept };
+    try {
+      undone.instructions = undoRules(store, applied, rules);
+    } catch (error) {
+      // The notes are done. Only the rules wait, for a file that kb can read and write again.
+      undone.instructions = { file: rules.name, removed: 0, gone: 0, kept: 0, error: `cannot change ${shortPath(rules.path)}: ${(error as Error).message}` };
+      rulesLeft = true;
+    }
   }
 
   if (wrote) afterWrite(store, `kb: undo the apply of the audit of ${scope}\n\nkb-undo: ${applied.id}`);
-  // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
-  audit.applied = used(applied, undone);
+  if (open.length > 0 || rulesLeft) {
+    // The receipt stays, with only what is left, and a new Apply waits for it.
+    const steps = [
+      ...(open.length > 0 ? [`settle the files of ${open.map((note) => note.id).join(", ")} so each id has one file`] : []),
+      ...(rulesLeft ? [`make ${shortPath(rules!.path)} a file that kb can read and write`] : []),
+    ];
+    undone.left = `${steps.join(", and ")}, then run kb audit undo again.`;
+    audit.applied = { ...applied, notes: open, ...(rulesLeft ? {} : { instructions: undefined }), left: undone.left };
+  } else {
+    // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
+    audit.applied = used(applied, undone);
+  }
   writeAll(store, all);
   logWrites(store, "restore", restored);
   logWrites(store, "update", updated);
@@ -88,32 +115,79 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
 }
 
 /**
- * Put one note back. `files` are the files that have the note's id now. Returns "back" when it
- * wrote, "done" when the note was as before already, or why it left the note as it is.
+ * Put one note back. `files` are the files that have the note's id now. Each is read once and sorted
+ * from that one read, and a write or a delete goes only to a file that still has the bytes it was sorted by.
  */
-function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (path: string, text: string) => void, remove: (file: StoredNote) => void): string {
-  if (files.length === 0) return "no file has this id now";
-  const before = files.filter((file) => isAt(file, note.before));
-  const after = files.filter((file) => isAt(file, note.after));
-  if (before.length + after.length < files.length) return "changed since the Apply";
-  if (before.length > 1 || after.length > 1) return `${files.length} files have this id`;
-  if (after.length === 0) return "done";
-  // A move that stopped half way left the file before and the file after. The file after goes.
-  if (before.length === 1) {
-    remove(after[0]!);
-    return "back";
+function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (path: string, text: string) => void, remove: (path: string) => void): NoteOutcome {
+  if (files.length === 0) return { kept: "no file has this id now" };
+  const seen: Seen[] = files.map((file) => {
+    const text = readFileSync(file.path, "utf8");
+    const at = (state: NoteFile) => file.trashed === inTrash(state) && text === state.text;
+    return { file, text, is: at(note.before) ? "B" : at(note.after) ? "A" : "O" };
+  });
+  /** The file has the bytes the undo sorted it by. A writer outside the lock may have changed it since. */
+  const still = (one: Seen) => existsSync(one.file.path) && readFileSync(one.file.path, "utf8") === one.text;
+  const moved = "changed while the undo ran";
+  const where = (one: Seen) => one.file.path.slice(store.home.length + 1);
+  const of = (is: Seen["is"]) => seen.filter((one) => one.is === is);
+  const B = of("B"), A = of("A"), O = of("O");
+
+  if (seen.length === 1) {
+    const [one] = seen as [Seen];
+    if (one.is === "B") return { done: "done" };
+    if (one.is === "O") return { kept: "changed since the Apply" };
+    // The note is as the Apply left it. In the same place, it is written where it is now, also when a rename gave it another name.
+    if (inTrash(note.before) === inTrash(note.after)) {
+      if (!still(one)) return { kept: moved };
+      write(one.file.path, note.before.text);
+      return { done: "back" };
+    }
+    // The Apply moved it. The file before goes back first, then the file after goes: a crash between the two leaves both, never neither.
+    const to = join(store.home, note.before.path);
+    if (existsSync(to)) return { kept: `${note.before.path} is taken` };
+    if (!still(one)) return { kept: moved };
+    write(to, note.before.text);
+    remove(one.file.path);
+    return { done: "back" };
   }
-  // The note is as the Apply left it. In the same place, it is written where it is now, also when a rename gave it another name.
-  if (inTrash(note.before) === inTrash(note.after)) {
-    write(after[0]!.path, note.before.text);
-    return "back";
+
+  if (seen.length === 2) {
+    // A move that stopped half way left the file before and the file after. The file after goes.
+    if (B.length === 1 && A.length === 1) {
+      if (!still(A[0]!)) return { kept: moved };
+      remove(A[0]!.file.path);
+      return { done: "back" };
+    }
+    // A move that stopped half way, and a clone edited one copy before a sync merged both. The edited
+    // copy is the note: the copy in the other place, which is a state of the receipt, goes.
+    const extra = [...B, ...A][0];
+    if (O.length === 1 && extra && extra.file.trashed !== O[0]!.file.trashed) {
+      if (!still(extra)) return { kept: moved };
+      remove(extra.file.path);
+      return { kept: `changed since the Apply. Took out the other copy, ${where(extra)}` };
+    }
   }
-  // The Apply moved it. The file before goes back first, then the file after goes: a crash between the two leaves both, never neither.
-  const to = join(store.home, note.before.path);
-  if (existsSync(to)) return `${note.before.path} is taken`;
-  write(to, note.before.text);
-  remove(after[0]!);
-  return "back";
+  return { open: `${seen.length} files have this id: ${seen.map(where).join(", ")}` };
+}
+
+/** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
+function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>): NonNullable<AuditUndone["instructions"]> {
+  const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
+  // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
+  if (applied.pending && !rules.written) {
+    const there = rules.splices.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
+    return { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) };
+  }
+  // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
+  const promoted = new Set(store.notes().filter((note) => note.promoted_to).map((note) => note.id));
+  const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
+  const held = rules.splices.filter((splice) => holds(splice).length > 0);
+  const { content, removed, gone, kept } = unsplice(text, rules.splices.filter((splice) => holds(splice).length === 0));
+  // A file that the Apply created goes away when nothing else is in it.
+  if (existsSync(rules.path) && rules.created && content === "") rmSync(rules.path, { force: true });
+  else if (removed > 0) replaceFile(rules.path, content);
+  const ruleOf = (splice: Splice) => (splice.rule ?? splice.inserted).map((line) => line.trim()).find(Boolean) ?? "";
+  return { file: rules.name, removed, gone, kept, ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) };
 }
 
 /** The lines `kb audit undo` prints, and the page's message after an undo. */
@@ -121,17 +195,25 @@ export function undoText(outcome: UndoOutcome): string {
   if (outcome.status === "nothing") return outcome.reason;
   const { undone, scope } = outcome;
   const back = undone.notes.length;
-  const lines = [`undid the Apply of the audit of ${scope} from ${outcome.applied}: ${back === 1 ? "1 note is as it was" : `${back} notes are as they were`}`];
+  const lines = [`${undone.left ? "undid part of" : "undid"} the Apply of the audit of ${scope} from ${outcome.applied}: ${back === 1 ? "1 note is as it was" : `${back} notes are as they were`}`];
   if (undone.kept.length > 0) {
     lines.push(`kept ${undone.kept.length === 1 ? "1 note" : `${undone.kept.length} notes`} as ${undone.kept.length === 1 ? "it is" : "they are"}, since ${undone.kept.length === 1 ? "it" : "they"} changed after the Apply:`);
     for (const { id, why } of undone.kept) lines.push(`  ${id}: ${why}`);
   }
-  if (undone.instructions) {
-    const { file, removed, gone, kept } = undone.instructions;
-    const parts = [`took out ${removed} ${removed === 1 ? "rule" : "rules"} that the Apply added`];
-    if (gone > 0) parts.push(`${gone} ${gone === 1 ? "was" : "were"} not in the file any more`);
-    if (kept > 0) parts.push(`left ${kept} that moved or that the file has twice. Check the file.`);
-    lines.push(`${file}: ${parts.join(", ")}`);
-  }
+  if (undone.instructions) lines.push(...rulesText(undone.instructions));
+  if (undone.left) lines.push(`not finished: ${undone.left}`);
   return lines.join("\n");
+}
+
+/** What the undo did to the rules, for the terminal and the page. */
+export function rulesText(rules: NonNullable<AuditUndone["instructions"]>): string[] {
+  const { file, removed, gone, kept, held, unmarked, error } = rules;
+  if (error) return [`${file}: ${error}. Its rules wait for the next undo.`];
+  const parts = [`took out ${removed} ${removed === 1 ? "rule" : "rules"} that the Apply added`];
+  if (gone > 0) parts.push(`${gone} ${gone === 1 ? "was" : "were"} not in the file any more`);
+  if (kept > 0) parts.push(`left ${kept} that moved or that the file has twice. Check the file.`);
+  const lines = [`${file}: ${parts.join(", ")}`];
+  if (unmarked) lines.push(`${file}: left ${unmarked} ${unmarked === 1 ? "rule" : "rules"}, since the Apply stopped before it marked them as written. Check them by hand.`);
+  for (const { rule, notes } of held ?? []) lines.push(`${file}: left the rule "${rule}", since ${notes.join(", ")} ${notes.length === 1 ? "is" : "are"} still marked as moved to it`);
+  return lines;
 }

@@ -87,8 +87,10 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          note still as the Apply left it goes back. A note that changed
                                          since stays, and the undo names it. The rules the Apply added
                                          to an instruction file come out, each only when its lines and
-                                         the two lines around them are as the Apply left them. A stopped
-                                         undo finishes when it runs again
+                                         the two lines around them are as the Apply left them, and no
+                                         note is still marked as moved to it. A stopped undo finishes
+                                         when it runs again. An undo that cannot settle a note or the
+                                         file keeps the receipt and says what to fix first
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds

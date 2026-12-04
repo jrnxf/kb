@@ -263,6 +263,8 @@ export interface Splice {
   eofAdded?: true;
   /** The lines of the rule itself, without the heading that the Apply may have added. The rule must be in the file once, or the undo leaves it. */
   rule?: string[];
+  /** The notes that the rule holds: they are marked as moved to the file. The rule stays while one of them does. */
+  notes?: string[];
 }
 
 /** The lines of a text, each with its line end, so the lines joined again are the text. */
