@@ -308,14 +308,15 @@ function countLines(lines: string[], want: string[]): number {
  * other line, so an edit of it keeps the rule next to it. A receipt with the rule's own lines also
  * needs those lines in the file once, so a copy of the rule outside the generated heading is a
  * duplicate. `gone` counts the rules whose lines the file has nowhere: an earlier undo or the user
- * took them out, or the user edited them. `kept` counts the rules that the file still has, in a
+ * took them out, or the user edited them. `kept` holds the splices of the rules that the file still has, in a
  * place that does not match: lines that the file has twice, or a rule that the user moved.
  */
-export function unsplice(content: string, splices: Splice[]): { content: string; removed: number; gone: number; kept: number } {
+export function unsplice(content: string, splices: Splice[]): { content: string; removed: number; gone: number; kept: Splice[] } {
   let removed = 0;
   let gone = 0;
-  let kept = 0;
-  for (const { inserted, above, below, eofAdded, rule } of [...splices].reverse()) {
+  const kept: Splice[] = [];
+  for (const splice of [...splices].reverse()) {
+    const { inserted, above, below, eofAdded, rule } = splice;
     const lines = linesOf(content);
     const own = rule && rule.length > 0 ? rule : inserted;
     if (own.length === 0 || countLines(lines, own) === 0) {
@@ -326,7 +327,7 @@ export function unsplice(content: string, splices: Splice[]): { content: string;
     for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
     const i = at[0]!;
     if (at.length !== 1 || (i > 0 ? lines[i - 1] : undefined) !== above || lines[i + inserted.length] !== below || countLines(lines, own) !== 1) {
-      kept++;
+      kept.push(splice);
       continue;
     }
     const left = [...lines.slice(0, i), ...lines.slice(i + inserted.length)];

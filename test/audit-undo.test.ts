@@ -456,20 +456,21 @@ describe("kb audit undo leaves what it cannot prove", () => {
     expect(readFileSync(file, "utf8")).not.toContain("- Prefer plain words.");
   });
 
-  test("a rule held by a note with two files waits in the receipt, and goes once the note is settled and put back", () => {
+  test("a rule held by a note with two files waits in the receipt with the rule next to it, and both go once the note is settled", () => {
     const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });
-    const c = join(store.home, "notes/global/c.md");
-    const copy = join(store.home, "notes/global/c-copy.md");
-    writeFileSync(copy, readFileSync(c, "utf8"));
+    // The rule of d comes right after the rule of c, so the rule of c cannot go while the rule of d stays.
+    const d = join(store.home, "notes/global/d.md");
+    const copy = join(store.home, "notes/global/d-copy.md");
+    writeFileSync(copy, readFileSync(d, "utf8"));
 
     const first = undoAudit(store, "global");
-    expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "c", open: true }], instructions: { held: [{ notes: ["c"] }] } } });
-    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "d", open: true }], instructions: { removed: 0, kept: 1, held: [{ notes: ["d"] }] } } });
+    expect(store.find("c")!.promoted_to).toBeUndefined();
 
     rmSync(copy);
     undoAudit(store, "global");
-    expect(store.find("c")!.promoted_to).toBeUndefined();
+    expect(store.find("d")!.promoted_to).toBeUndefined();
     expect(readFileSync(file, "utf8")).toBe(RULES);
   });
 
