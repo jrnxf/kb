@@ -11,7 +11,8 @@ import { type Reader, type Seen, covers, fileInRepo, isFolder, pathInRepo, realF
 import { isNeighborsAnswer } from "./neighbors.ts";
 import { BODY_CHARS, KINDS, type Note, parseNote } from "./note.ts";
 import { resolveRepo } from "./scope.ts";
-import { CHANGED_ASK, CHANGED_MARK, changedAtLoad } from "./stale.ts";
+import { anchorReader, changedLines } from "./anchors.ts";
+import { CHANGED_ASK, CHANGED_LINES, CHANGED_MARK, changedAtLoad } from "./stale.ts";
 import { type Store, tilde } from "./store.ts";
 import { type TableNote, triggerTable } from "./table.ts";
 import { commandAt, errorText, matchesCommand, mayMatchCommand, pathWords, simpleCommands } from "./trigger.ts";
@@ -32,6 +33,28 @@ export const STOP_WINDOW_MS = 3000;
 const CHANGED_PATHS = 3;
 /** Under the notes of a call, when one has the mark. It comes with the note, so the session that uses the note checks it. */
 const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
+/** A refusal reads no file at a commit, so it must not wait on git: it points at the lines instead. */
+const CHANGED_STOP_NOTE = `${CHANGED_NOTE} \`kb show <id>\` prints the lines that changed.`;
+/**
+ * The changed lines under a note with the mark, with their heading, are cut at this length, and
+ * at most DIFFS_PER_CALL notes get them, from at most DIFF_ANCHORS anchors each: each anchor costs
+ * a git call. They come last, and only while the whole text stays under OUTPUT_CHARS. A refusal
+ * gets none.
+ */
+export const DIFF_CHARS = 300;
+const DIFFS_PER_CALL = 2;
+const DIFF_ANCHORS = 3;
+/**
+ * All the reads of git for the changed lines of one hook stop after this many milliseconds, and a
+ * git that runs on is killed. The hook must answer within its timeout of 2 s, or Claude Code drops
+ * the note text too. The changed lines of a marked note took 17 ms at the median and 76 ms at most
+ * in a sample of 89 notes, so this leaves room for a slow disk and still for the note text.
+ */
+export const DIFF_MS = 300;
+/** Changed lines shorter than this say too little to be worth their place. */
+const MIN_DIFF_CHARS = 60;
+/** No text is longer than this: title lines are left out to fit. Claude Code caps a hook text at 10,000 characters. */
+export const OUTPUT_CHARS = 9_800;
 
 /** A title longer than this is cut. With the caps above, the text stays far under the 10,000 character limit of a hook. */
 const TITLE_CHARS = 200;
@@ -183,6 +206,8 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
   const taken = new Set<string>();
   let given = 0;
   let rest = 0;
+  /** The blocks with the mark, in order: the changed lines may go under them at the end. */
+  const marked: { block: number; note: Note; changed: string[]; root: string }[] = [];
   // The anchors of a note that changed after its last check. Only a note that is given costs a read of its files.
   const checks = new Map<string, ReturnType<typeof changedAtLoad>>();
   const changedOf = (note: Note): string[] => {
@@ -224,20 +249,85 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
     const more = changed.length > CHANGED_PATHS ? `, and ${changed.length - CHANGED_PATHS} more` : "";
     const mark = changed.length > 0 ? `${CHANGED_MARK}: ${oneLine(changed.slice(0, CHANGED_PATHS).join(", "), PATH_CHARS)}${more}` : "";
     if (form === "title") (stops ? stopLines : lines).push(`- ${head}${mark ? ` (${mark})` : ""}`);
-    else blocks.push(`### ${head}\n${kind === "path" ? `anchor on ${oneLine(hit.match, PATH_CHARS)}` : `trigger ${kind}: ${hit.match}`}\n${mark ? `${mark}\n` : ""}${cutBody(note)}`);
+    else {
+      const root = roots.get(note.scope);
+      if (mark && root) marked.push({ block: blocks.length, note, changed, root });
+      blocks.push(`### ${head}\n${kind === "path" ? `anchor on ${oneLine(hit.match, PATH_CHARS)}` : `trigger ${kind}: ${hit.match}`}\n${mark ? `${mark}\n` : ""}${cutBody(note)}`);
+    }
     fires.push({ note: id, kind, form, match: hit.match, ...(mark ? { changed: true as const } : {}) });
   }
   if (fires.length === 0 && again.length === 0) return null;
   const first = fires.some((fire) => fire.kind === "stop");
-  const parts = again.length > 0 ? [stopAgain(again)] : [];
-  if (blocks.length > 0) parts.push(first ? STOP_LEAD : shape.lead(fires.length), ...blocks);
-  if (stopLines.length > 0) parts.push(`${STOP_TITLES}\n${stopLines.join("\n")}`);
-  if (lines.length > 0) parts.push(`${blocks.length === 0 ? shape.onlyTitles : shape.titles}\n${lines.join("\n")}`);
-  let text = parts.join("\n\n");
-  if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
-  if (fires.some((fire) => fire.changed)) text += `\n\n${CHANGED_NOTE}`;
-  return { text, stop: first || again.length > 0, scope, fires };
+  const stop = first || again.length > 0;
+  // The title lines that did not fit in OUTPUT_CHARS. The log of the session still names them.
+  let cutStops = 0;
+  let cutLines = 0;
+  const log = typeof reader.session_id === "string" && reader.session_id ? `kb log --session ${reader.session_id}` : "kb log";
+  const compose = () => {
+    const parts = again.length > 0 ? [stopAgain(again)] : [];
+    if (blocks.length > 0) parts.push(first ? STOP_LEAD : shape.lead(fires.length), ...blocks);
+    if (stopLines.length > 0) parts.push(`${STOP_TITLES}\n${stopLines.join("\n")}`);
+    if (cutStops > 0) parts.push(`${cutStops} more ${cutStops === 1 ? "note stops" : "notes stop"} this command too, and did not fit here. \`${log}\` lists them.`);
+    if (lines.length > 0) parts.push(`${blocks.length === 0 ? shape.onlyTitles : shape.titles}\n${lines.join("\n")}`);
+    if (cutLines > 0) parts.push(`${cutLines} more ${cutLines === 1 ? "note" : "notes"} did not fit here. \`${log}\` lists them.`);
+    let text = parts.join("\n\n");
+    if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
+    if (fires.some((fire) => fire.changed)) text += `\n\n${stop ? CHANGED_STOP_NOTE : CHANGED_NOTE}`;
+    return text;
+  };
+  while (compose().length > OUTPUT_CHARS && lines.length + stopLines.length > 0) {
+    if (lines.length > 0) {
+      lines.pop();
+      cutLines++;
+    } else {
+      stopLines.pop();
+      cutStops++;
+    }
+  }
+  // A refusal waits on no git read: the changed lines come with a note that loads, never with a refusal.
+  if (marked.length > 0 && !stop) addChangedLines(blocks, marked, OUTPUT_CHARS - compose().length);
+  return { text: compose(), stop, scope, fires };
 }
+
+/**
+ * Put the lines that changed under the first DIFFS_PER_CALL marked blocks, so the session can
+ * judge a note here and need not open the file. Each goes in only when it fits in `room`, with its
+ * heading. The changed lines are a help only: when they fail, the text goes without them, and a
+ * refusal is still a refusal.
+ */
+function addChangedLines(blocks: string[], marked: { block: number; note: Note; changed: string[]; root: string }[], room: number): void {
+  const read = anchorReader();
+  const deadline = performance.now() + DIFF_MS;
+  let late = false;
+  for (const { block, note, changed, root } of marked.slice(0, DIFFS_PER_CALL)) {
+    // Past the deadline, a note says where its lines are, and reads no git.
+    const pointer = `\n${lateNote(note.id)}`;
+    if (late) {
+      if (pointer.length > room) return;
+      blocks[block] += pointer;
+      room -= pointer.length;
+      continue;
+    }
+    const heading = `\n${CHANGED_LINES}\n`;
+    const max = Math.min(DIFF_CHARS, room) - heading.length;
+    if (max < MIN_DIFF_CHARS) return;
+    let text = "";
+    try {
+      const lines = changedLines(note, changed, root, max, read, DIFF_ANCHORS, deadline);
+      text = lines.text;
+      late = lines.late;
+    } catch {
+      // no lines
+    }
+    const add = text ? heading + text + (late ? pointer : "") : late ? pointer : "";
+    if (!add || add.length > room) continue;
+    blocks[block] += add;
+    room -= add.length;
+  }
+}
+
+/** The line under a note whose changed lines took too long to read. */
+const lateNote = (id: string) => `kb could not read the changed lines in time. \`kb show ${id}\` prints them.`;
 
 /** The repo of a folder, or nulls. It runs git, so it is called only when a note of a repo may apply. */
 const repoOf = (store: Store, dir: string) => resolveRepo(dir, store, { record: false });
