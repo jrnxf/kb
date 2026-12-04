@@ -456,6 +456,23 @@ describe("kb audit undo leaves what it cannot prove", () => {
     expect(readFileSync(file, "utf8")).not.toContain("- Prefer plain words.");
   });
 
+  test("a rule held by a note with two files waits in the receipt, and goes once the note is settled and put back", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const c = join(store.home, "notes/global/c.md");
+    const copy = join(store.home, "notes/global/c-copy.md");
+    writeFileSync(copy, readFileSync(c, "utf8"));
+
+    const first = undoAudit(store, "global");
+    expect(first).toMatchObject({ status: "undone", undone: { kept: [{ id: "c", open: true }], instructions: { held: [{ notes: ["c"] }] } } });
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+
+    rmSync(copy);
+    undoAudit(store, "global");
+    expect(store.find("c")!.promoted_to).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
   test("an instruction path that kb cannot read leaves only the rules pending, and the next Apply names the step", () => {
     const { store, file, picks } = setup();
     applyAudit(store, "global", { picks });

@@ -85,9 +85,10 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   // The rules that the Apply added to an instruction file. The store's git does not hold that file.
   const rules = applied.instructions;
   let rulesLeft = false;
+  let heldRules: Splice[] = [];
   if (rules) {
     try {
-      undone.instructions = undoRules(store, applied, rules);
+      ({ report: undone.instructions, held: heldRules } = undoRules(store, applied, rules));
     } catch (error) {
       // The notes are done. Only the rules wait, for a file that kb can read and write again.
       undone.instructions = { file: rules.name, removed: 0, gone: 0, kept: 0, error: `cannot change ${shortPath(rules.path)}: ${(error as Error).message}` };
@@ -103,7 +104,10 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} a file that kb can read and write`] : []),
     ];
     undone.left = `${steps.join(", and ")}, then run kb audit undo again.`;
-    audit.applied = { ...applied, notes: open, ...(rulesLeft ? {} : { instructions: undefined }), left: undone.left };
+    const openIds = new Set(open.map((note) => note.id));
+    const waiting = heldRules.filter((splice) => (splice.notes ?? []).some((id) => openIds.has(id)));
+    const instructions = rulesLeft ? rules : waiting.length > 0 ? { ...rules!, splices: waiting } : undefined;
+    audit.applied = { ...applied, notes: open, instructions, left: undone.left };
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
     audit.applied = used(applied, undone);
@@ -171,12 +175,12 @@ function undoNote(store: Store, note: AppliedNote, files: StoredNote[], write: (
 }
 
 /** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
-function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>): NonNullable<AuditUndone["instructions"]> {
+function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>): { report: NonNullable<AuditUndone["instructions"]>; held: Splice[] } {
   const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
   // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
   if (applied.pending && !rules.written) {
     const there = rules.splices.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
-    return { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) };
+    return { report: { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) }, held: [] };
   }
   // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
   const promoted = new Set(store.notes().filter((note) => note.promoted_to).map((note) => note.id));
@@ -187,7 +191,7 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   if (existsSync(rules.path) && rules.created && content === "") rmSync(rules.path, { force: true });
   else if (removed > 0) replaceFile(rules.path, content);
   const ruleOf = (splice: Splice) => (splice.rule ?? splice.inserted).map((line) => line.trim()).find(Boolean) ?? "";
-  return { file: rules.name, removed, gone, kept, ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) };
+  return { report: { file: rules.name, removed, gone, kept, ...(held.length > 0 ? { held: held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })) } : {}) }, held };
 }
 
 /** The lines `kb audit undo` prints, and the page's message after an undo. */

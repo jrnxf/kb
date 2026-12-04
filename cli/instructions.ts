@@ -87,7 +87,8 @@ export function readInstructions(file: InstructionsFile): string {
 /** Stop before the first note changes when the write would fail. */
 export function checkWritable(file: InstructionsFile): void {
   try {
-    accessSync(file.create ? dirname(file.path) : file.path, constants.W_OK);
+    accessSync(dirname(file.path), constants.W_OK);
+    if (!file.create) accessSync(file.path, constants.W_OK);
   } catch {
     throw new KbError(`cannot write ${file.name} (${shortPath(file.path)})`);
   }
