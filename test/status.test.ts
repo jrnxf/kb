@@ -1,8 +1,9 @@
-import { mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { logEvent } from "../cli/log.ts";
+import { logEvent, logEnd, readSpanChecked } from "../cli/log.ts";
 import { compactedSessions, forgetUnsaved, markSaved, recordCompacted, recordUnsaved, reopenSession, unsave } from "../cli/session.ts";
+import { openWindow, settle, windowOf } from "../cli/window.ts";
 import { type Item, digestLine, renderStatus } from "../hooks/status.ts";
 import { ROOT, kb, plain, putNote, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -189,6 +190,104 @@ describe("the digest of a session start", () => {
     const out = await start(store, plain(), "b", "startup", {}, vars);
     expect(out).toContain(WAIT);
     expect(kb(none, ["status"], { env: { CLAUDE_CONFIG_DIR: ON } }).stdout).toContain("auto memory is on");
+  }, 30_000);
+
+  test("a lock that another start holds does not cost a slow start its output: it prints its notes, and a later start counts the action", async () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    const vars = { CLAUDE_CONFIG_DIR: ON };
+    // The first start has no waiting item, so it leaves the line of the day for the slow one.
+    await start(store, repo, "first");
+    act(store);
+    // Every git call takes 0.45 s, as on a slow disk. A start that waits for the lock as if it had the whole 5 s would be killed (hooks.json) with nothing printed.
+    const shim = tempDir("kb-shim-");
+    const git = join(shim, "git");
+    writeFileSync(git, `#!/bin/sh\nsleep 0.45\nexec ${Bun.which("git")} "$@"\n`);
+    chmodSync(git, 0o755);
+    const lock = join(store.home, ".state", "digest-lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "owner"), `${process.pid} another-start`);
+    const began = performance.now();
+    const out = await start(store, repo, "slow", "startup", {}, { ...vars, PATH: `${shim}:${process.env.PATH}` });
+    expect(performance.now() - began).toBeLessThan(5000);
+    expect(out).toContain(WAIT);
+    expect(out).not.toContain(DID);
+    rmSync(lock, { recursive: true });
+    // The action was not counted by that start, so the next one does.
+    expect(await start(store, repo, "next")).toContain(DID);
+  }, 30_000);
+
+  test("a window is final once its start has printed it: a start that died before gives it back, and a start that printed does not", async () => {
+    const store = tempStore();
+    const key = "/work/project";
+    const things = (window: ReturnType<typeof openWindow>) => window!.stretches.flatMap(({ from, to }) => readSpanChecked(store, from, to, "did").events.map((event) => (event.ev === "did" ? event.what : "")));
+    const gone = Bun.spawn(["true"]);
+    await gone.exited;
+    openWindow(store, key, "a");
+    act(store, "One.");
+    // This start saved its window and died before its output: nobody saw the action.
+    const lost = openWindow(store, key, "b", { pid: gone.pid });
+    expect(things(lost)).toEqual(["One."]);
+    act(store, "Two.");
+    const next = openWindow(store, key, "c");
+    expect(things(next)).toEqual(["One.", "Two."]);
+    expect(next!.since).toBe(lost!.since);
+    settle(store, key, next!, true);
+    act(store, "Three.");
+    // A start that printed its window keeps it: no later window counts it again.
+    const after = openWindow(store, key, "d");
+    expect(things(after)).toEqual(["Three."]);
+    // A start that could not print what it counted gives it back.
+    settle(store, key, after!, false);
+    act(store, "Four.");
+    expect(things(openWindow(store, key, "e"))).toEqual(["Three.", "Four."]);
+  });
+
+  test("a log that was cut starts the window at the start of the file, and says that older history is not available", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    await start(store, dir, "a");
+    act(store, "One.");
+    act(store, "Two.");
+    await start(store, dir, "b");
+    // The log is cut and written again, so the saved place is past its end.
+    const file = join(store.home, ".state", "log", readdirSync(join(store.home, ".state", "log"))[0]!);
+    writeFileSync(file, "");
+    act(store, "Three.");
+    const out = await start(store, dir, "c");
+    expect(out).toContain(DID);
+    const status = kb(store, ["status", "--session", "c"], { cwd: dir, env });
+    expect(status.stdout).toContain("- Three.");
+    expect(status.stdout).toContain("Older history is not available");
+  }, 30_000);
+
+  test("a window that expired is said to be gone, and keys of old checkouts are removed", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    await start(store, dir, "a");
+    act(store, "First thing.");
+    await start(store, dir, "b");
+    act(store, "Second thing.");
+    await start(store, dir, "c");
+    // The session b is eight days old. The newest window of the checkout is not its window.
+    const path = join(store.home, ".state", "digest-windows.json");
+    const state = JSON.parse(readFileSync(path, "utf8"));
+    state.sessions.b.window.at = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    writeFileSync(path, JSON.stringify(state));
+    const r = kb(store, ["status", "--session", "b"], { cwd: dir, env });
+    expect(r.stdout).toContain("expired");
+    expect(r.stdout).not.toContain("Second thing.");
+    expect(kb(store, ["status", "--session", "c"], { cwd: dir, env }).stdout).toContain("Second thing.");
+
+    // Checkout keys that nobody used for 40 days are removed by the next start of any checkout.
+    const t0 = new Date(Date.now() - 100 * 86_400_000);
+    for (let i = 0; i < 50; i++) openWindow(store, `/old/${i}`, `s${i}`, { now: t0 });
+    expect(Object.keys(JSON.parse(readFileSync(path, "utf8")).checkouts).length).toBeGreaterThan(50);
+    openWindow(store, "/new", "n", { now: new Date(t0.getTime() + 41 * 86_400_000) });
+    const kept = Object.keys(JSON.parse(readFileSync(path, "utf8")).checkouts);
+    expect(kept).toContain("/new");
+    expect(kept.filter((key) => key.startsWith("/old/"))).toEqual([]);
+    expect(windowOf(store, "/old/1", "s1", new Date(t0.getTime() + 41 * 86_400_000))).toEqual({ window: null, expired: false });
   }, 30_000);
 
   test("a long sync error is cut, so the digest fits, and the day is claimed only for a digest that is in the output", async () => {

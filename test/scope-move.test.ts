@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { proposeAudit } from "../cli/audit.ts";
 import { movedHint } from "../cli/context.ts";
 import type { Store } from "../cli/store.ts";
-import { kb, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
+import { MAIN, kb, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const OLD = "app";
 const NEW = "example.com/team/app";
@@ -113,6 +113,38 @@ describe("kb status in a repo with no notes", () => {
     // The pair is the key: the same old scope for another new one is still listed.
     const other = tempRepo({ remote: "https://example.com/fork/app.git" });
     expect(kb(store, ["status"], { cwd: other }).stdout).toContain("No note has the scope example.com/fork/app");
+  });
+
+  test("kb scope dismiss writes, so it has no --dry-run, and it checks both ids before it writes anything", () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const shown = () => kb(store, ["status"], { cwd: dir }).stdout.includes("No note has the scope");
+    // A preview flag that writes would break its word.
+    expect(kb(store, ["scope", "dismiss", OLD, NEW, "--dry-run"]).code).not.toBe(0);
+    expect(shown()).toBe(true);
+    // The same checks as a move: "global" has no repo id, the ids differ, the new one is a repo id, the old one has notes.
+    for (const [from, to, why] of [["global", "global", "has no repo id"], [OLD, "global", "cannot make notes global"], [OLD, OLD, "is the scope already"], [OLD, "Not A Repo", "is not a repo id"], ["nobody/none", NEW, "no notes have the scope"]]) {
+      const r = kb(store, ["scope", "dismiss", from!, to!]);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toContain(why!);
+    }
+    expect(shown()).toBe(true);
+    // No store: the command does not make one.
+    const none = join(tempDir(), "no-store");
+    expect(kb(none, ["scope", "dismiss", OLD, NEW]).code).not.toBe(0);
+    expect(existsSync(none)).toBe(false);
+  });
+
+  test("dismissals that run together are all kept", async () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const olds = [OLD, ...Array.from({ length: 12 }, (_, i) => `example.com/org${i}/app`)];
+    for (const [i, scope] of olds.entries()) if (scope !== OLD) putNote(store, { id: `n${i}`, scope });
+    // The item names one old scope at a time, so it is gone only when every pair is dismissed.
+    const runs = olds.map((from) => Bun.spawn([process.execPath, MAIN, "scope", "dismiss", from, NEW], { env: { ...process.env, KB_HOME: store.home }, stdout: "pipe", stderr: "pipe" }));
+    expect(await Promise.all(runs.map((run) => run.exited))).toEqual(olds.map(() => 0));
+    const status = kb(store, ["status"], { cwd: dir }).stdout;
+    expect(status).not.toContain("No note has the scope");
   });
 
   test("says nothing when the repo has notes, or no scope has its name", () => {

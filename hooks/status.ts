@@ -7,7 +7,7 @@
 // An item is a fact for the user. No item is a sentence that the agent is asked to say.
 
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
-import { readSpan } from "../cli/log.ts";
+import { readSpanChecked } from "../cli/log.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
 import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
@@ -41,8 +41,12 @@ export interface Look {
   projectDir: string;
   /** The context of this scope as a new policy gives it. Lazy: only a kind that needs it pays for it. */
   context: () => ContextResult;
-  /** Notes that may be stale in this scope, or null when not known. */
-  staleNotes: () => number | null;
+  /**
+   * Notes that may be stale in this scope, or null when not known. `counted` says when: "cached" is
+   * the count of today and this commit, which a session start also reads, "now" is a count that
+   * only `kb status` makes, when the cache is old.
+   */
+  staleNotes: () => { notes: number; counted: "cached" | "now" } | null;
   /**
    * The marks of the sessions that ended with no checkpoint, read once. Every kind that sorts
    * sessions uses this one read, so a session that ends while the items are found is in one kind.
@@ -54,6 +58,8 @@ export interface Look {
   budget?: number;
   /** The stretch of the event log that `did` items count, or null for none. See cli/window.ts. */
   window: Window | null;
+  /** Plain sentences about what the items cannot tell, filled in by the kinds while they find items. */
+  notes: string[];
 }
 
 export interface Kind {
@@ -89,13 +95,15 @@ export function lookFor(store: Store, cwd: string, o: { session?: string; env?: 
     staleNotes: () => {
       if (!store.exists()) return null;
       const cached = cachedStaleCount(store, repo.scope, repo.head);
-      if (cached?.fresh) return cached.notes;
-      return o.computeStale ? findStale(store, cwd).notes : null;
+      // One rule of freshness for both: today and this commit. Only `kb status` may count anew.
+      if (cached?.fresh) return { notes: cached.notes, counted: "cached" };
+      return o.computeStale ? { notes: findStale(store, cwd).notes, counted: "now" } : null;
     },
     unsaved: () => (marks ??= allUnsaved(store)),
     elsewhere: o.elsewhere,
     budget: o.budget,
     window: o.window,
+    notes: [],
   };
 }
 
@@ -125,8 +133,11 @@ const stale: Kind = {
   id: "stale",
   part: "wait",
   find({ staleNotes }) {
-    const n = staleNotes();
-    return n !== null && n > STALE_ABOVE ? [{ kind: "stale", part: "wait", what: `${n} notes of this scope may be stale.`, command: "/kb:audit" }] : [];
+    const stale = staleNotes();
+    if (!stale || stale.notes <= STALE_ABOVE) return [];
+    // A count made now is newer than the digest line of the start, so the item says so.
+    const what = stale.counted === "now" ? `${stale.notes} notes of this scope may be stale (counted now, so new since the digest line).` : `${stale.notes} notes of this scope may be stale.`;
+    return [{ kind: "stale", part: "wait", what, command: "/kb:audit" }];
   },
 };
 
@@ -180,10 +191,19 @@ const scopeMove: Kind = {
 const did: Kind = {
   id: "did",
   part: "did",
-  find({ store, window }) {
-    // With no earlier start there is nothing to count from: the window reaches back to the first line of the log.
-    if (!window?.from) return [];
-    return readSpan(store, window.from, window.to, "did").flatMap((event) => (event.ev === "did" && event.what && event.command && !event.command.includes("...") ? [{ kind: event.kind || "did", part: "did" as const, what: event.what, command: event.command }] : []));
+  find({ store, window, notes }) {
+    // With no earlier start there is nothing to count from, so the window has no stretch.
+    const items: Item[] = [];
+    let reset = false;
+    for (const { from, to } of window?.stretches ?? []) {
+      const span = readSpanChecked(store, from, to, "did");
+      reset ||= span.reset;
+      for (const event of span.events) {
+        if (event.ev === "did" && event.what && event.command && !event.command.includes("...")) items.push({ kind: event.kind || "did", part: "did", what: event.what, command: event.command });
+      }
+    }
+    if (reset) notes.push("The event log was cut or written again since the last start. Older history is not available, so this list may leave out or repeat some actions.");
+    return items;
   },
 };
 
@@ -219,12 +239,15 @@ export function digestLine(items: Item[], waiting = true): string | null {
   return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and nothing more.`;
 }
 
-/** The text of `kb status`: what kb did, then what waits, each with its command. */
-export function renderStatus(items: Item[], since: string | null): string {
+/** The text of `kb status`: what kb did, then what waits, each with its command. `expired`: the window of the session is gone. */
+export function renderStatus(items: Item[], since: string | null, { notes = [], expired = false }: { notes?: string[]; expired?: boolean } = {}): string {
   const section = (part: Part, title: string, empty: string) => {
     const list = items.filter((item) => item.part === part);
     if (list.length === 0) return [empty];
     return [`${title} (${list.length})`, ...list.flatMap((item) => [`- ${item.what}`, `  ${part === "wait" ? "do it" : "take it back"}: ${item.command}`])];
   };
-  return [...section("wait", "Waiting for you", "Nothing waits for you."), "", ...section("did", `Done by kb since the session start at ${since ?? "an unknown time"}`, since ? "kb did nothing by itself since the session start." : "kb has no earlier session start to count from.")].join("\n");
+  const done = expired
+    ? ["The window of this session has expired, so kb cannot list what it did since that start."]
+    : section("did", `Done by kb since the session start at ${since ?? "an unknown time"}`, since ? "kb did nothing by itself since the session start." : "kb has no earlier session start to count from.");
+  return [...section("wait", "Waiting for you", "Nothing waits for you."), "", ...done, ...notes.map((note) => `Note: ${note}`)].join("\n");
 }

@@ -174,11 +174,17 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   per day and checkout (a link to a directory is that directory). The part that kb did by itself
   comes at every new session, once: each start takes the log from the end of the last start of
   the same checkout, so two starts never count one action, and a start in another checkout
-  leaves the window alone. A headless run, a subagent, a resume, a compaction and a fork get no
+  leaves the window alone. A start counts an action for good only when its output is written.
+  A start that was killed first, that had no time left to wait for the lock (the hook has 5
+  seconds), or whose line had no room for the action, gives it back, and the next start of the
+  checkout counts it. A headless run, a subagent, a resume, a compaction and a fork get no
   line, use up no day and leave the window alone. `kb status` lists everything: what kb did in
-  the window of the session (with `--session`) or in the newest window of the checkout, and
-  what waits for you, each with the one command that does it or takes it back. The hook and
-  `kb status` find the waiting items with one function, so they always agree. Items that wait:
+  the window of the session (with `--session`, for 7 days, then it says the window expired) or
+  in the newest window of the checkout, and what waits for you, each with the one command that
+  does it or takes it back. A log that was cut starts the window at the start of its file, and
+  `kb status` says that older history is not available. The hook and `kb status` find the
+  waiting items with one function and one rule of freshness. A stale count that only `kb status`
+  could make, because the cache is old, is labeled as new since the digest line. Items that wait:
   sessions that ended with no `/kb:save` (`/kb:recover`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
@@ -464,7 +470,7 @@ kb stale [--repo .]          kb verify <id>...
 kb budget [--repo .]         what a session start gives of each note, and what reaches no session
 kb scope [--repo .]          kb serve     (local page: read, edit and trash notes)
 kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id (--dry-run is a preview)
-kb scope dismiss <old> <new>   stop kb status from listing that move
+kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
 kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time>]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)

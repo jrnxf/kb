@@ -1,6 +1,8 @@
 // `kb context`: the text a session gets at start. The briefs, the index and the budget live here.
 
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { inHoldback, oldStart } from "./holdback.ts"; // HOLDBACK
 import { lastActivity } from "./log.ts";
 import { KINDS, dropsLetters, localDate, normalizeTitle } from "./note.ts";
@@ -337,23 +339,31 @@ export function movedHint(notes: StoredNote[], scope: string, skip: ReadonlySet<
   return { from, notes: count, also: others.slice(1).map(([id]) => id) };
 }
 
-/** The moves that the user left alone: `from>to` pairs, on this machine. Two repos can have one name, so the pair is the key. */
-const dismissedPath = (store: Store) => store.statePath("moves-dismissed.json");
+/**
+ * The moves that the user left alone, on this machine. Two repos can have one name, so the pair is
+ * the key. Each pair is a file of its own, so moves that are dismissed at one time are all kept.
+ */
+const dismissedDir = (store: Store) => store.statePath("moves-dismissed");
 const pair = (from: string, to: string) => `${from}>${to}`;
+const pairFile = (store: Store, from: string, to: string) => join(dismissedDir(store), createHash("sha256").update(pair(from, to)).digest("hex"));
 
 function dismissed(store: Store): string[] {
   try {
-    const list = JSON.parse(readFileSync(dismissedPath(store), "utf8"));
-    return Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === "string") : [];
+    return readdirSync(dismissedDir(store)).flatMap((name) => {
+      try {
+        return [readFileSync(join(dismissedDir(store), name), "utf8")];
+      } catch {
+        return [];
+      }
+    });
   } catch {
     return [];
   }
 }
 
-/** Stop `kb status` from listing the move of one scope to another. Nothing else changes. */
+/** Stop `kb status` from listing the move of one scope to another. Nothing else changes. The store must exist. */
 export function dismissMove(store: Store, from: string, to: string): void {
-  store.ensure();
-  writeAtomic(dismissedPath(store), JSON.stringify([...new Set([...dismissed(store), pair(from, to)])]));
+  writeAtomic(pairFile(store, from, to), pair(from, to));
 }
 
 /** `movedHint` for a repo, with the scopes that other checkouts of this machine use, and the moves the user dismissed, left out. */

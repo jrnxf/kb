@@ -12,7 +12,7 @@ import { checkoutKey, claimedToday, firstToday, recordCompacted, reopenSession, 
 import { cachedStaleCount } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { detached, kickSync } from "../cli/sync.ts";
-import { openWindow } from "../cli/window.ts";
+import { type Window, openWindow, settle } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE } from "./checkpoint-rule.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
@@ -20,6 +20,12 @@ import { promptAfter } from "./transcript.ts";
 
 /** Claude Code shows SessionStart output above 10,000 characters as a file preview. */
 const OUTPUT_LIMIT = 9900;
+/** The time that Claude Code gives this hook (hooks/hooks.json), in ms. At the end of it the hook is killed and its output is lost. */
+const HOOK_MS = 5000;
+/** What the hook still needs after it has the window: the items, the output and the log. A window is opened only with more time than this left. */
+const AFTER_WINDOW_MS = 1500;
+/** The longest that the hook waits for the lock of another start. */
+const LOCK_WAIT_MS = 2000;
 /**
  * The rules for saving. The auto memory rule is there only while auto memory is on: with it off,
  * no system prompt tells the agent to save there. Until the settings are read the rule stays in,
@@ -93,13 +99,20 @@ try {
   // The claim is a file made with "wx", so of two sessions that start together only one gets it.
   const head = text ? text.replace(SAVE_RULE, rules) : rulesOnly();
   let output = head;
+  let window: Window | null = null;
+  let key = "";
+  let didItems = 0;
   if (fresh) {
     // The window is reserved before the items are read, in one locked step, so no action is counted by two starts.
-    const key = checkoutKey(repo.root, cwd);
-    const window = openWindow(store, key, session);
+    // It waits for the lock only as long as the hook can spare. With less time left the start prints
+    // its notes with no part for what kb did, and a later start counts those actions.
+    key = checkoutKey(repo.root, cwd);
+    const spare = HOOK_MS - performance.now() - AFTER_WINDOW_MS;
+    if (spare > 0) window = openWindow(store, key, session, { waitMs: Math.min(LOCK_WAIT_MS, spare) });
     const dayKey = `kb: digest ${key}`;
     const due = !claimedToday(store, dayKey);
     const items = findItems(lookFor(store, cwd, { session, repo, window, computeStale: false, context: counted, elsewhere: due }), due ? ["wait", "did"] : ["did"]);
+    didItems = items.filter((item) => item.part === "did").length;
     // Output over the limit becomes a file preview. The line is short and left out when it does not fit.
     const fits = (line: string | null) => (line && head.length + line.length + 2 <= OUTPUT_LIMIT ? `${head}\n${line}\n` : null);
     const whole = fits(digestLine(items, due));
@@ -112,7 +125,10 @@ try {
     }
   }
   if (store.exists() && text && !stale?.fresh) detached(store, ["stale", "--repo", cwd, "--quiet"]);
-  process.stdout.write(output);
+  // The reservation is final only when the output is written. A start that dies first gives it back.
+  // So does a start whose line has no room for what it counted: the next start counts it.
+  await new Promise<void>((done) => process.stdout.write(output, () => done()));
+  if (window) settle(store, key, window, didItems === 0 || output !== head);
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;
   logEvent(store, {

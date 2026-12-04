@@ -27,7 +27,7 @@ import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -210,6 +210,10 @@ function cmdScope(store: Store, args: Args): Output {
   if (args.positional[0] === "dismiss") {
     const [, from, to, ...extra] = args.positional;
     if (!from || !to || extra.length > 0) throw new UsageError("usage: kb scope dismiss <old repo id> <new repo id>");
+    // The command writes. A preview flag would promise that it does not.
+    if (args.flags.has("dry-run")) throw new UsageError("kb scope dismiss writes a small file and has no --dry-run. `kb scope move <old> <new> --dry-run` is the preview of the move.");
+    // Both ids are checked as a move checks them, before any write.
+    checkMove(store, from, to);
     dismissMove(store, from, to);
     return { json: { from, to, dismissed: true }, text: `kb status no longer lists the move of ${from} to ${to}. The notes did not change.` };
   }
@@ -852,11 +856,12 @@ function cmdStatus(store: Store, args: Args): Output {
   const repo = resolveRepo(dir, store, { record: false });
   const session = sessionOf(args.flags.get("session"));
   // The window of the session that asks, else the newest of this checkout: what its start counted, whatever ran since.
-  const window = store.exists() ? windowOf(store, checkoutKey(repo.root, dir), session) : null;
+  const { window, expired } = store.exists() ? windowOf(store, checkoutKey(repo.root, dir), session) : { window: null, expired: false };
   // The session start and this command find the waiting items with one function and the same facts.
-  const items = findItems(lookFor(store, dir, { session, repo, window, computeStale: true, elsewhere: true, budget: STATUS_BUDGET_MS }));
+  const look = lookFor(store, dir, { session, repo, window, computeStale: true, elsewhere: true, budget: STATUS_BUDGET_MS });
+  const items = findItems(look, expired ? ["wait"] : ["wait", "did"]);
   const since = window?.since ?? null;
-  return { json: { since, items }, text: renderStatus(items, since) };
+  return { json: { since, expired, notes: look.notes, items }, text: renderStatus(items, since, { notes: look.notes, expired }) };
 }
 
 /**

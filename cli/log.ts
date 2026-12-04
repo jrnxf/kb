@@ -245,11 +245,17 @@ function scanLog(store: Store, from: string, has?: string): Logged[] {
 /**
  * A place in the log: a monthly file and a byte in it. Places are ordered, so two events are never
  * the same place, whatever their times say. A place is the end of a whole line, never the middle.
+ * `sig` is the last bytes before the place, in hex. A log that was cut, or written again, no
+ * longer has them there, so a place that does not fit its file is found and not trusted.
  */
 export interface LogMark {
   file: string;
   at: number;
+  sig?: string;
 }
+
+const SIG_BYTES = 32;
+const sigAt = (bytes: Buffer, at: number) => bytes.subarray(Math.max(0, at - SIG_BYTES), at).toString("hex");
 
 /**
  * The place after the last whole line of the newest log. With no log it is the place before every
@@ -261,19 +267,38 @@ export function logEnd(store: Store): LogMark {
   try {
     const bytes = readFileSync(join(logDir(store), file));
     // An append that is in flight has no newline yet. It belongs to the next window.
-    return { file, at: bytes.lastIndexOf(10) + 1 };
+    const at = bytes.lastIndexOf(10) + 1;
+    return { file, at, sig: sigAt(bytes, at) };
   } catch {
     return { file, at: 0 };
   }
 }
 
+/** True when the place is where the file says it is: the file still has the bytes that the place saw. */
+function holds(bytes: Buffer | null, mark: LogMark): boolean {
+  if (mark.at === 0) return true;
+  if (!bytes || mark.at > bytes.length) return false;
+  return mark.sig === undefined || sigAt(bytes, mark.at) === mark.sig;
+}
+
+export interface Span {
+  events: Logged[];
+  /** True when the start of the span did not fit the log (it was cut or written again), so the span began at the start of its file. */
+  reset: boolean;
+}
+
 /**
  * The events between two places, in the order of the log, of one kind if asked. `from` null starts
- * at the first line. A file that was removed counts as empty. A line that does not parse is skipped.
+ * at the first line. A line that does not parse is skipped. When `from` is not a place of its file
+ * any more (the file is shorter, other bytes are there, or it is gone), the span starts at the
+ * first line of that file, and `reset` says that the older history is not available.
  */
-export function readSpan(store: Store, from: LogMark | null, to: LogMark, ev?: Logged["ev"]): Logged[] {
+export function readSpanChecked(store: Store, from: LogMark | null, to: LogMark, ev?: Logged["ev"]): Span {
   const events: Logged[] = [];
-  for (const name of logFiles(store)) {
+  let reset = false;
+  const files = logFiles(store);
+  if (from && from.file !== "" && !files.includes(from.file) && from.at > 0) reset = true;
+  for (const name of files) {
     if ((from && name < from.file) || name > to.file || to.file === "") continue;
     let bytes: Buffer;
     try {
@@ -281,15 +306,19 @@ export function readSpan(store: Store, from: LogMark | null, to: LogMark, ev?: L
     } catch {
       continue;
     }
-    const start = from && name === from.file ? from.at : 0;
-    const end = name === to.file ? to.at : bytes.length;
-    for (const line of bytes.subarray(start, end).toString("utf8").split("\n")) {
+    let start = 0;
+    if (from && name === from.file) {
+      if (holds(bytes, from)) start = from.at;
+      else reset = true;
+    }
+    const end = name === to.file ? Math.min(to.at, bytes.length) : bytes.length;
+    for (const line of bytes.subarray(start, Math.max(start, end)).toString("utf8").split("\n")) {
       if (ev !== undefined && !line.includes(`"ev":"${ev}"`)) continue;
       const event = parseLine(line);
       if (event && (ev === undefined || event.ev === ev)) events.push(event);
     }
   }
-  return events;
+  return { events, reset };
 }
 
 /** The events in time order, of one session or from a start time on. A line that does not parse is skipped. */

@@ -1881,6 +1881,19 @@ describe("session notices", () => {
     expect(status(store, repo)).not.toContain("may be stale");
   });
 
+  test("kb status labels a stale count that it made anew, because the session start counts only a fresh cache", async () => {
+    const store = tempStore();
+    const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
+    for (let i = 0; i < 6; i++) putNote(store, { id: `old-${i}`, scope: "github.com/acme/billing", last_verified: "2020-01-01T00:00:00Z" });
+    kb(store, ["stale"], { cwd: repo });
+    const cache = join(store.home, ".state", "stale.json");
+    // The cache is from yesterday, so the start does not count it and `kb status` counts anew, and says that the count is newer.
+    const old = JSON.parse(readFileSync(cache, "utf8"));
+    for (const entry of Object.values(old) as { day: string }[]) entry.day = "2020-01-01";
+    writeFileSync(cache, JSON.stringify(old));
+    expect(status(store, repo)).toContain("- 6 notes of this scope may be stale (counted now, so new since the digest line).");
+  });
+
   test("auto memory that is on is an item, and the env variable or a settings file turns it off", () => {
     const store = tempStore();
     const repo = tempRepo();
