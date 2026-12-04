@@ -329,7 +329,7 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   return { state: { scope, started, log, status: "running", notice, ...(auto ? { auto: true as const } : {}) }, child, dir };
 }
 
-/** Wait until the run is no longer running. */
+/** Wait until the run is no longer running. Reading the run state is cheap, so a run that ends is noticed within a quarter of a second. */
 export async function waitRun(store: Store, scope: string, every = 250): Promise<AuditRunState> {
   for (;;) {
     const state = runState(store, scope);
