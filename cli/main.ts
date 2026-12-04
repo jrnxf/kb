@@ -7,6 +7,7 @@ import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
 import { openAudits, proposeAudit, readAudit } from "./audit.ts";
+import { undoAudit, undoText } from "./audit-undo.ts";
 import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
 import { rememberRepo, repoRoot } from "./repos.ts";
 import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
@@ -82,6 +83,9 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          file. Without --file, the JSON comes from stdin
   kb audit status [--repo .]             where the audit of this scope stands, and the notes the user
                                          sent back for a rewrite
+  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it: one
+                                         new commit in the store, and the rules the Apply added to an
+                                         instruction file taken out. A second undo says there is none
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
@@ -937,7 +941,11 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   const scope = repo.scope ?? "global";
   // The audit agent itself only asks where the audit stands: it never starts another one.
   const sub = args.positional[0] ?? (process.env[RUN_ENV] ? "status" : undefined);
-  if (sub !== undefined && sub !== "propose" && sub !== "status") throw new KbError("usage: kb audit [propose | status] [--repo .] [--no-wait]");
+  if (sub !== undefined && sub !== "propose" && sub !== "status" && sub !== "undo") throw new KbError("usage: kb audit [propose | status | undo] [--repo .] [--no-wait]");
+  if (sub === "undo") {
+    const outcome = undoAudit(store, scope);
+    return { json: outcome, text: undoText(outcome) };
+  }
   // The link goes to the server that is running: the port kb serve recorded, or the default.
   const port = (await runningPort(store)) ?? DEFAULT_PORT;
   // The link carries the key, as the serve link does, so the page can apply the picks.

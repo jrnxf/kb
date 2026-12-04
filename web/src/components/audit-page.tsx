@@ -68,7 +68,7 @@ export function AuditPage({ scope }: { scope: string }) {
         <p className="min-h-0 flex-1 overflow-y-auto p-8 text-sm text-muted-foreground">kb: {failed}</p>
       ) : !data ? null : data.result ? (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <Result result={data.result} />
+          <Result result={data.result} scope={data.scope} />
         </div>
       ) : data.cards.length === 0 ? (
         <p className="min-h-0 flex-1 overflow-y-auto p-8 text-sm text-muted-foreground">Every note in this audit changed since the agent proposed it. Run /kb:audit again.</p>
@@ -722,12 +722,29 @@ function End({ data, picks, left, applying, error, onApply }: { data: AuditData;
   );
 }
 
-function Result({ result }: { result: AuditResult }) {
+function Result({ result, scope }: { result: AuditResult; scope: string }) {
   const rows = resultGroups(result, "←");
+  // Undo takes back the last Apply of the scope, also one that an automatic run made. The audit and the notes reload after it.
+  const undo = useMutation({
+    mutationFn: () => api.undoAudit(scope),
+    onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: auditQuery(scope).queryKey }), reloadPage()]),
+  });
+  const said = undo.data?.status === "nothing" ? undo.data.text : "";
   return (
     <main className="mx-auto w-[min(660px,100%)] px-4 py-10">
       <section className="rounded-xl border bg-card px-6 py-5 max-wide:px-4">
-        <h2 className="text-[19px] font-semibold">Applied</h2>
+        <h2 className="text-[19px] font-semibold">{result.undone ? "Applied, then undone" : "Applied"}</h2>
+        {result.undone && (
+          <div className="mt-3 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
+            <b className="font-semibold">Undone.</b> {result.undone.notes.length} {result.undone.notes.length === 1 ? "note is" : "notes are"} as before the Apply.
+            {result.undone.instructions && (
+              <p className="mt-1.5 text-[12.5px] text-muted-foreground">
+                {result.undone.instructions.file}: took out {result.undone.instructions.removed} {result.undone.instructions.removed === 1 ? "rule" : "rules"} the Apply added
+                {result.undone.instructions.left > 0 && `, and left ${result.undone.instructions.left} that changed or went since. Check the file.`}
+              </p>
+            )}
+          </div>
+        )}
         <dl className="mt-3 grid gap-2 text-[13.5px]">
           {rows
             .filter(([, ids]) => ids.length)
@@ -750,6 +767,18 @@ function Result({ result }: { result: AuditResult }) {
                 </li>
               ))}
             </ul>
+          </div>
+        )}
+        {result.undoable && !result.undone && (
+          <div className="mt-5">
+            <Button variant="outline" className="h-9 px-4" disabled={undo.isPending} onClick={() => undo.mutate()} title="Put every note, and the rules in an instruction file, back as they were before this Apply. One new commit in the store.">
+              {undo.isPending ? "undoing…" : "Undo this apply"}
+            </Button>
+            {(undo.error || said) && (
+              <p role="alert" className="mt-2 text-[12.5px] break-words text-destructive">
+                {undo.error ? `kb: ${undo.error.message}` : said}
+              </p>
+            )}
           </div>
         )}
         <a href="#" className="mt-5 inline-block text-[13.5px] text-link hover:underline">

@@ -1,4 +1,4 @@
-import type { AuditData, AuditPick, AuditResult, AuditRunState, NoteEdit, PageData } from "../../../cli/wire.ts";
+import type { AuditData, AuditPick, AuditResult, AuditRunState, NoteEdit, PageData, UndoOutcome } from "../../../cli/wire.ts";
 
 // The key that lets the page change notes. `kb serve` prints the page's link with the key in the
 // fragment (#token=...), as Jupyter does. The page keeps it in this browser and takes it out of the
@@ -90,4 +90,6 @@ export const restoreNote = (id: string) => call("POST", `/api/notes/${id}/restor
 export const loadAudit = (scope: string) => call<AuditData>("GET", `/api/audit?scope=${encodeURIComponent(scope)}`);
 /** One agent audits the repo in its checkout. The page data says when its cards are ready. */
 export const startAudit = (scope: string) => call<AuditRunState>("POST", "/api/audit/start", { scope });
+/** Take back the last Apply of the scope. `text` is the message to show. */
+export const undoAudit = (scope: string) => call<UndoOutcome & { text: string }>("POST", "/api/audit/undo", { scope });
 export const applyAudit = (scope: string, picks: AuditPick[]) => call<AuditResult>("POST", "/api/audit/apply", { scope, picks });

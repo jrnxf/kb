@@ -9,6 +9,7 @@ import { dirname } from "node:path";
 import { join, normalize, sep } from "node:path";
 import { applyAudit, auditData } from "./audit.ts";
 import { startRun } from "./audit-run.ts";
+import { undoAudit, undoText } from "./audit-undo.ts";
 import { KbError } from "./note.ts";
 import { pageData, storeVersion } from "./page.ts";
 import { repoRoot } from "./repos.ts";
@@ -101,6 +102,15 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     const input = await body(request);
     if (typeof input?.scope !== "string") throw new KbError("scope: must be a repo id or global");
     return json(applyAudit(store, input.scope, input));
+  }
+  // Undo takes back the last Apply of the scope, also one that the page did not make.
+  if (url.pathname === "/api/audit/undo") {
+    if (request.headers.get("x-kb-token") !== key.token) return json({ error: NO_KEY }, 403);
+    if (request.method !== "POST") return json({ error: "not found" }, 404);
+    const scope = (await body(request))?.scope;
+    if (typeof scope !== "string") throw new KbError("scope: must be a repo id or global");
+    const outcome = undoAudit(store, scope);
+    return json({ ...outcome, text: undoText(outcome) });
   }
 
   if (url.pathname === "/api/trash/empty") {

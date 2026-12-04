@@ -1,0 +1,141 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { applyAudit, auditData, proposeAudit, readAudit } from "../cli/audit.ts";
+import { undoAudit } from "../cli/audit-undo.ts";
+import type { RepoInfo } from "../cli/scope.ts";
+import type { Store } from "../cli/store.ts";
+import { kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+
+const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
+// No newline at the end: Apply adds one, and the undo must give the file its bytes back.
+const RULES = "# Rules\n\n## Style\n\n- Never use the em dash.";
+
+function setup() {
+  const store = tempStore();
+  sh(store.home, "git", "init", "-q", "-b", "main");
+  for (const id of ["a", "b", "c", "d", "e"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
+  const file = join(tempDir(), "CLAUDE.md");
+  writeFileSync(file, RULES);
+  machineConfig(store, { globalInstructions: file, sync: false });
+  sh(store.home, "git", "add", "-A");
+  sh(store.home, "git", "commit", "-q", "-m", "init");
+  const items = [
+    { id: "a", action: "rewrite", why: "x", body: "the new body of a" },
+    { id: "b", action: "trash", why: "x" },
+    { id: "c", action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" },
+    { id: "d", action: "promote", why: "x", rule: "- Prefer plain words.", section: "Writing" },
+    { id: "e", action: "keep", why: "x", checked: true },
+  ];
+  proposeAudit(store, { items }, GLOBAL);
+  const picks = items.map(({ id, action }) => ({ id, action }));
+  return { store, file, picks };
+}
+
+/** Every file of the notes and the trash, with its bytes, and the instruction file. */
+function snapshot(store: Store, file: string): string {
+  const hash = createHash("sha256");
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else hash.update(path).update(readFileSync(path));
+    }
+  };
+  for (const dir of ["notes", "trash"]) if (existsSync(join(store.home, dir))) walk(join(store.home, dir));
+  return hash.update(existsSync(file) ? readFileSync(file) : "<none>").digest("hex");
+}
+
+describe("kb audit undo", () => {
+  test("puts the notes, the trash and the instruction file back byte for byte, and a second undo has nothing to take back", () => {
+    const { store, file, picks } = setup();
+    const before = snapshot(store, file);
+    const result = applyAudit(store, "global", { picks });
+    expect(result.undoable).toBe(true);
+    expect(snapshot(store, file)).not.toBe(before);
+
+    const outcome = undoAudit(store, "global");
+    expect(outcome.status).toBe("undone");
+    expect(snapshot(store, file)).toBe(before);
+    // The undo is a commit of its own, so it can be undone too.
+    expect(sh(store.home, "git", "log", "-1", "--format=%s")).toBe("kb: undo the apply of the audit of global");
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(auditData(store, "global").result).toMatchObject({ undoable: false, undone: { notes: expect.arrayContaining(["a", "b", "c", "d", "e"]) } });
+
+    const again = undoAudit(store, "global");
+    expect(again).toMatchObject({ status: "nothing", reason: expect.stringContaining("taken back") });
+    expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
+  });
+
+  test("an Apply that changed no note has nothing to undo", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "keep", why: "x" }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "a", action: "keep" }] });
+    expect(undoAudit(store, "global")).toMatchObject({ status: "nothing", reason: expect.stringContaining("changed no note") });
+  });
+
+  test("a sync that rewrote the Apply commit, a later commit and a new proposal do not stop the undo", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    // A rebase keeps the message and gives the commit a new id.
+    sh(store.home, "git", "commit", "-q", "--amend", "--no-edit", "--reset-author", "--date=2027-01-01T00:00:00Z");
+    putNote(store, { id: "later", kind: "convention", body: "added after the Apply" });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "later");
+    putNote(store, { id: "x1", kind: "convention", body: "x1" });
+    proposeAudit(store, { items: [{ id: "x1", action: "keep", why: "x" }] }, GLOBAL);
+    expect(readAudit(store, "global")!.result).toBeUndefined();
+
+    expect(undoAudit(store, "global").status).toBe("undone");
+    expect(store.find("later")).toBeDefined();
+    expect(store.find("b")).toBeDefined();
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
+  test("a later edit of a note the Apply changed stops the undo, and nothing changes", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    putNote(store, { id: "a", kind: "convention", body: "someone else wrote this later" });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "edit a");
+    const mid = snapshot(store, file);
+    const head = sh(store.home, "git", "rev-parse", "HEAD");
+
+    expect(() => undoAudit(store, "global")).toThrow(/notes\/global\/a\.md changed after the Apply.*Nothing changed/);
+    expect(snapshot(store, file)).toBe(mid);
+    expect(sh(store.home, "git", "rev-parse", "HEAD")).toBe(head);
+    expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
+    expect(readFileSync(file, "utf8")).toContain("Keep sentences short.");
+    expect(readAudit(store, "global")!.applied!.undone).toBeUndefined();
+  });
+
+  test("a rule line that the user edited since the Apply stays in the file", () => {
+    const { store, file, picks } = setup();
+    applyAudit(store, "global", { picks });
+    writeFileSync(file, readFileSync(file, "utf8").replace("Keep sentences short.", "Keep sentences very short."));
+    const outcome = undoAudit(store, "global");
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 1, left: 1 } } });
+    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n- Keep sentences very short.\n`);
+  });
+
+  test("a file the Apply created goes away with its rules, and the CLI prints what it did", () => {
+    const { store } = setup();
+    const scope = "example.com/team/app";
+    const root = tempRepo({ remote: `https://${scope}.git` });
+    putNote(store, { id: "r1", scope, kind: "convention", body: "a repo rule" });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "repo note");
+    proposeAudit(store, { items: [{ id: "r1", action: "promote", why: "x", rule: "- Name the module in each commit." }] }, { scope, root, head: null });
+    applyAudit(store, scope, { picks: [{ id: "r1", action: "promote" }] });
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toBe("- Name the module in each commit.\n");
+
+    const result = kb(store, ["audit", "undo"], { cwd: root });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("1 note is as they were");
+    expect(result.stdout).toContain("CLAUDE.md: took out 1 rule");
+    expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+    expect(store.find("r1")!.promoted_to).toBeUndefined();
+    expect(kb(store, ["audit", "undo"], { cwd: root }).stdout).toContain("nothing to undo");
+  });
+});

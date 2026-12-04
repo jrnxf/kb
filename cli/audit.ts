@@ -8,12 +8,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { budgetOf } from "./context.ts";
-import { type InstructionsFile, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, writeInstructions } from "./instructions.ts";
+import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
 import { KbError, type Note, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
-import { type Store, type StoredNote, writeAtomic } from "./store.ts";
-import type { AuditAction, AuditCard, AuditData, AuditNote, AuditPick, AuditPromote, AuditResult } from "./wire.ts";
+import { type Store, type StoredNote, git, writeAtomic } from "./store.ts";
+import type { AuditAction, AuditCard, AuditData, AuditNote, AuditPick, AuditPromote, AuditResult, AuditUndone } from "./wire.ts";
 import { afterWrite, checkedHashes, logWrites, nowIso } from "./write.ts";
 
 /** The card shows `why` as one short line, so it stays brief. */
@@ -55,11 +55,35 @@ export interface Audit {
   items: AuditItem[];
   /** Set by Apply. The page then shows the result, and the agent reads the requests. */
   result?: AuditResult;
+  /** What `kb audit undo` needs to take the last Apply of this scope back. A new proposal keeps it. */
+  applied?: Applied;
+}
+
+/** The last Apply of a scope, as far as an undo needs it. */
+export interface Applied {
+  /** The time of the Apply, as in its result. With the scope, it names the commit. */
+  at: string;
+  /** False when the Apply changed no note, so no commit holds it. */
+  wrote: boolean;
+  /** The commit of the Apply, as it was found right after it. A sync can rewrite it, so an undo looks it up again by the line in its message. */
+  commit?: string;
+  /** The lines that the Apply added to an instruction file, which the store's git does not hold. */
+  instructions?: { name: string; path: string; created?: true; splices: Splice[] };
+  /** Set by `kb audit undo`. A second undo then has nothing to take back. */
+  undone?: AuditUndone;
+}
+
+/** The line in the commit message of an Apply, so the commit is found again also after a sync rewrote its id. */
+export const applyLine = (scope: string, at: string) => `kb-apply: ${scope} ${at}`;
+
+/** The commit of an Apply: the newest one in the history whose message has its line. */
+export function findApplyCommit(store: Store, scope: string, at: string): string | undefined {
+  return git(store.home, "log", "-n", "1", "--format=%H", "--fixed-strings", `--grep=${applyLine(scope, at)}`).out || undefined;
 }
 
 const FILE = "audits.json";
 
-function readAll(store: Store): Record<string, Audit> {
+export function readAll(store: Store): Record<string, Audit> {
   try {
     return JSON.parse(readFileSync(store.statePath(FILE), "utf8")) as Record<string, Audit>;
   } catch {
@@ -67,7 +91,7 @@ function readAll(store: Store): Record<string, Audit> {
   }
 }
 
-function writeAll(store: Store, audits: Record<string, Audit>): void {
+export function writeAll(store: Store, audits: Record<string, Audit>): void {
   writeAtomic(store.statePath(FILE), `${JSON.stringify(audits, null, 2)}\n`);
 }
 
@@ -172,8 +196,10 @@ export function proposeAudit(store: Store, input: unknown, repo: RepoInfo): Audi
     };
   });
   if (items.length === 0) throw new KbError("the audit has no items. Say there is nothing to change instead.");
-  const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items };
   const all = readAll(store);
+  // The new audit replaces the old one, but the last Apply can still be taken back.
+  const applied = all[scope]?.applied;
+  const audit: Audit = { scope, root: repo.root, head: repo.head, created: nowIso(), items, ...(applied && !applied.undone ? { applied } : {}) };
   all[scope] = audit;
   writeAll(store, all);
   return audit;
@@ -243,9 +269,15 @@ export function auditData(store: Store, scope: string): AuditData {
     // The page counts the hidden notes that this audit can give a line. The limit is characters, so it gets sizes, not places.
     index: { lines: budget.index.lines, hidden: budget.makeRoomFor.length, room: budget.room, others: budget.globalAudit ? 0 : budget.index.hidden - budget.makeRoomFor.length },
     hidden: budget.makeRoomFor.map((id) => ({ id, chars: rows.get(id)!.chars })),
-    result: audit.result,
+    result: audit.result && withUndo(audit.result, audit.applied),
   };
 }
+
+/** An Apply can be taken back while it changed notes and nobody took it back yet. */
+export const canUndo = (applied: Applied | undefined) => applied !== undefined && applied.wrote && !applied.undone;
+
+/** The result as the page gets it: with whether its Undo button shows, and what an undo did. */
+const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult => (applied?.at === result.at ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : result);
 
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.
@@ -325,14 +357,22 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
   // Every rule goes into the instructions file before the first note changes. A note marked as moved
   // whose rule is not in the file would reach no session at all.
   const promotes = plan.filter((p) => p.pick.action === "promote");
+  const splices: Splice[] = [];
+  let instructions: Applied["instructions"];
   if (promotes.length > 0) {
     const file = target!;
     checkWritable(file);
     let content = readInstructions(file);
     // A rule the file holds already is not added again: an Apply that failed after this write and
     // runs again must not add the same lines twice.
-    for (const { rule, item } of promotes) if (!hasRule(content, rule!)) content = insertRule(content, rule!, item.section).content;
+    for (const { rule, item } of promotes) {
+      if (hasRule(content, rule!)) continue;
+      const after = insertRule(content, rule!, item.section).content;
+      splices.push(spliceOf(content, after));
+      content = after;
+    }
     writeInstructions(file, content);
+    if (splices.length > 0) instructions = { name: file.name, path: file.path, ...(file.create ? { created: true as const } : {}), splices };
   }
 
   const trash = (note: StoredNote) => store.move(note, true, now);
@@ -361,10 +401,19 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
     }
   }
   audit.result = result;
+  const wrote = plan.some(({ pick, written }) => written.length > 0 || pick.action === "trash");
+  audit.applied = { at: result.at, wrote, ...(instructions ? { instructions } : {}) };
   writeAll(store, all);
-  if (plan.some(({ pick, written }) => written.length > 0 || pick.action === "trash")) afterWrite(store, `kb: apply the audit of ${scope}`);
+  if (wrote) {
+    afterWrite(store, `kb: apply the audit of ${scope}\n\n${applyLine(scope, result.at)}`);
+    const commit = findApplyCommit(store, scope, result.at);
+    if (commit) {
+      audit.applied.commit = commit;
+      writeAll(store, all);
+    }
+  }
   logWrites(store, "update", [...result.rewritten, ...result.merged.map((m) => m.kept), ...result.promoted!]);
   logWrites(store, "trash", [...result.merged.flatMap((m) => m.trashed), ...result.trashed]);
   logWrites(store, "verify", result.checked);
-  return result;
+  return withUndo(result, audit.applied);
 }
