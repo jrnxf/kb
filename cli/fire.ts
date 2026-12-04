@@ -32,6 +32,8 @@ export const STOP_WINDOW_MS = 3000;
 /** At most this many changed paths are named for one note. */
 const CHANGED_PATHS = 3;
 /** Under the notes of a call, when one has the mark. It comes with the note, so the session that uses the note checks it. */
+/** Under the notes of a load that has a note kb wrote by itself (Note.unconfirmed). */
+const UNCONFIRMED_NOTE = 'A note marked "unconfirmed" was saved by kb, and no person read it. It loads only at its trigger or file. If it changed what you did, `kb verdict helped <id>` confirms it, and it loads in the index from then on. If it is false, `kb verdict wrong <id>`.';
 const CHANGED_NOTE = `A note with "${CHANGED_MARK}" is on a file that changed after the note was last checked. ${CHANGED_ASK}`;
 /** A refusal reads no file at a commit, so it must not wait on git: it points at the lines instead. */
 const CHANGED_STOP_NOTE = `${CHANGED_NOTE} \`kb show <id>\` prints the lines that changed.`;
@@ -215,6 +217,8 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
     if (!checks.has(note.scope)) checks.set(note.scope, changedAtLoad(store, note.scope, roots.get(note.scope) ?? null));
     return checks.get(note.scope)!(note);
   };
+  // A note that loads here was saved by kb with no person reading it: the text says how to confirm it.
+  let unread = false;
   for (const hit of [...hits].sort(byOrder)) {
     const { id } = hit.note;
     if (taken.has(id)) continue;
@@ -244,7 +248,7 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
       if (seen.claim(form === "body" ? id : titleRecord(id)) === "seen") continue;
       given++;
     }
-    const head = `${note.id} [${note.kind}] ${oneLine(note.title, TITLE_CHARS)}`;
+    const head = `${note.id} [${note.kind}${note.unconfirmed ? ", unconfirmed" : ""}] ${oneLine(note.title, TITLE_CHARS)}`;
     const changed = changedOf(note);
     const more = changed.length > CHANGED_PATHS ? `, and ${changed.length - CHANGED_PATHS} more` : "";
     const mark = changed.length > 0 ? `${CHANGED_MARK}: ${oneLine(changed.slice(0, CHANGED_PATHS).join(", "), PATH_CHARS)}${more}` : "";
@@ -255,6 +259,7 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
       blocks.push(`### ${head}\n${kind === "path" ? `anchor on ${oneLine(hit.match, PATH_CHARS)}` : `trigger ${kind}: ${hit.match}`}\n${mark ? `${mark}\n` : ""}${cutBody(note)}`);
     }
     fires.push({ note: id, kind, form, match: hit.match, ...(mark ? { changed: true as const } : {}) });
+    if (note.unconfirmed) unread = true;
   }
   if (fires.length === 0 && again.length === 0) return null;
   const first = fires.some((fire) => fire.kind === "stop");
@@ -273,6 +278,7 @@ function give(store: Store, hits: Hit[], reader: Reader, scope: string, roots: M
     let text = parts.join("\n\n");
     if (shape.countRest && rest > 0) text += `\n${rest} more. \`kb search\` finds them.`;
     if (fires.some((fire) => fire.changed)) text += `\n\n${stop ? CHANGED_STOP_NOTE : CHANGED_NOTE}`;
+    if (unread) text += `\n\n${UNCONFIRMED_NOTE}`;
     return text;
   };
   while (compose().length > OUTPUT_CHARS && lines.length + stopLines.length > 0) {

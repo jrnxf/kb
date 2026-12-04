@@ -24,6 +24,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
+import { keepVersion, revertVersion } from "./versions.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -38,12 +39,16 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          form, the index, a pointer. No note loads its body there.
                                          1 start in 10 keeps the older form, with whole bodies, so an
                                          audit can compare. --session <id> prints what that session got
-  kb add --file <path> [--repo .] [--as-of <ISO time>] [--recovered-from <session-id>]
+  kb add --file <path> [--repo .] [--as-of <ISO time>] [--recovered-from <session-id>] [--auto]
                                          create or update a note from the JSON in a file. Without
                                          --file, the JSON comes from stdin.
                                          --as-of is for a fact learned at an earlier time: the
                                          note is verified then.
                                          --recovered-from records the note in that unsaved session
+                                         --auto: kb writes it by itself, and no person read it. The
+                                         note is unconfirmed: it is in no index, and loads only at its
+                                         trigger or file, and in a search, until a helped verdict or
+                                         kb verify. kb status lists the write with its undo
   kb show <id> [--check]                 print one note. A part of the id is enough when one note has
                                          it. --check when the read is a check, not a need for the note:
                                          an audit, or a look before an update
@@ -59,7 +64,11 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          session, never for a note from the session start
   kb trash <id>... | kb restore <id>...  trash retires a note: restore brings it back. A note in the
                                          trash for more than trashDays (30) is deleted for good. A part
-                                         of the id is enough when one note has it
+                                         of the id is enough when one note has it. kb trash --auto: kb
+                                         does it by itself, and kb status lists it with its undo
+  kb revert <id> <version>               write back the text a note had before kb add --auto changed
+                                         it. kb status prints the command. Refused when the note
+                                         changed after that
   kb delete <id>...                      remove notes for good, active or in the trash. When the user
                                          wants a note gone now. In a git store, the history keeps the file.
                                          Whole ids only
@@ -295,6 +304,8 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   const recovered = (id: string) => {
     if (typeof from === "string") recordRecovered(store, from, id);
   };
+  // --auto: kb writes this note by itself, and no person read it first (Note.unconfirmed).
+  const auto = args.flags.has("auto");
   const active = store.notes();
   const trashed = store.notes({ trashed: true });
 
@@ -313,8 +324,14 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
         text: `newer ${existing.id}: the note was checked at ${existing.last_verified}, after the time of --as-of. Nothing changed.`,
       };
     }
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, typeof from === "string" ? from : undefined);
+    const before = auto ? readFileSync(existing.path, "utf8") : "";
+    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, typeof from === "string" ? from : undefined, { unconfirmed: auto });
     recovered(updated.id);
+    if (auto) {
+      // The undo writes the old text back. A trash would lose the note that was there before.
+      const version = keepVersion(store, updated.id, before, readFileSync(updated.path, "utf8"));
+      logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${version}`);
+    }
     return added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null);
   }
 
@@ -360,6 +377,9 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   // Only kb writes the hashes: of the files as the writer saw them, or as they were at the time of --as-of.
   raw.anchor_hashes = scope !== "global" && repo.scope === scope && repo.root ? checkedHashes(raw.anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
   if (input.triggers !== undefined) raw.triggers = requireTriggers(input.triggers);
+  // Only kb sets the mark of a note that no person read.
+  delete raw.unconfirmed;
+  if (auto) raw.unconfirmed = true;
   const note: Note = validateNote(raw);
 
   // A known fact in other words has another title, so it passes the check above. The writer
@@ -384,8 +404,18 @@ function cmdAdd(store: Store, args: Args, text: string): Output {
   afterWrite(store, `kb: add ${note.id}`);
   logWrites(store, "add", [note.id], shown, typeof from === "string" ? from : undefined);
   recovered(note.id);
+  // The note is new, so the trash takes it back and loses nothing.
+  if (auto) logDid(store, `Saved the new note "${note.title}" by itself.`, `kb trash ${note.id}`);
   const where = noRepo ? [`${noRepoWhy(looked)}, so the note is global: it loads in every repo. That is right for a fact of every repo. For a fact of one repo, trash this note and run kb add inside the repo, or pass --repo <its directory>. Pass "scope": "global" to save a global note with no warning.`] : [];
   return added("created", { id: note.id, path }, note, repo.scope !== null, neighbors, where);
+}
+
+/**
+ * One `did` line: kb changed a note by itself, and `command` takes it back. `kb status` and the
+ * digest line of the next session start list it.
+ */
+function logDid(store: Store, what: string, command: string): void {
+  logEvent(store, { ev: "did", kind: "auto", what, command });
 }
 
 /** The result of a note that `kb add` saved, with what the writer should look at again. */
@@ -541,10 +571,30 @@ function cmdVerdict(store: Store, verdict: string | undefined, ids: string[], se
   }
   // The log is all a verdict writes, so here a log that fails is an error.
   if (!logEvent(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+  // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
+  if (verdict === "helped") confirmNotes(store, notes);
   // A verdict changes what `kb stale` says, so the count that a session start reads is old now.
   clearStaleCache(store);
   const text = `${verdict}: ${notes.join(", ")}${unknown.length > 0 ? `\nunknown ${unknown.join(", ")}` : ""}`;
   return { json: { verdict, notes, unknown }, text };
+}
+
+/** End the mark of the active notes among `ids` that kb wrote by itself. Nothing else of a note changes. */
+function confirmNotes(store: Store, ids: string[]): void {
+  const marked = store.notes().filter((n) => ids.includes(n.id) && n.unconfirmed);
+  if (marked.length === 0) return;
+  for (const { path: _path, trashed: _trashed, unconfirmed: _mark, ...note } of marked) store.writeNote(note);
+  afterWrite(store, `kb: confirm ${marked.map((n) => n.id).join(" ")}`);
+}
+
+/** `kb revert <id> <version>`: write back the text a note had before kb changed it by itself. */
+function cmdRevert(store: Store, args: Args): Output {
+  const [id, version] = args.positional;
+  if (!id || !version || args.positional.length > 2) throw new KbError("usage: kb revert <id> <version>, as `kb status` prints it");
+  const { path } = revertVersion(store, id, version);
+  afterWrite(store, `kb: revert ${id} to the text before ${version}`);
+  logWrites(store, "update", [id]);
+  return { json: { reverted: id, version, path }, text: `reverted ${id} to its text before ${version}` };
 }
 
 /** The --scope of a project command: the exact repo id, with no note ids next to it. */
@@ -566,7 +616,11 @@ function cmdMove(store: Store, args: Args, toTrash: boolean): Output {
   if (args.positional.length === 0) throw new KbError(`usage: kb ${verb} <id>...`);
   // A part of an id is enough, as in kb show, when only one note it can move has it.
   const given = args.positional.map((word) => ({ word, id: requireIdOrPart(store, word, !toTrash).id }));
+  if (args.flags.has("auto") && !toTrash) throw new KbError("--auto is for kb trash only");
+  const titles = new Map(given.map((g) => [g.id, store.find(g.id)?.title ?? g.id]));
   const moved = moveNotes(store, given.map((g) => g.id), toTrash);
+  // A trash that kb did by itself, such as open work that a session finished. The restore takes it back.
+  if (toTrash && args.flags.has("auto")) for (const id of moved) logDid(store, `Moved the note "${titles.get(id)}" to the trash by itself.`, `kb restore ${id}`);
   // A part of an id moved a note: name the note, so a word that matched more than meant is seen.
   const matched = given.filter((g) => g.word !== g.id);
   const names = given.map((g) => (g.word === g.id ? g.id : `${g.id} (matched ${g.word})`));
@@ -634,6 +688,8 @@ function cmdVerify(store: Store, args: Args): Output {
     if (note.scope !== "global" && repo.head) note.verified_at_commit = repo.head;
     // The check saw the files as they are now, so the note takes their hashes. This ends the mark of a changed file.
     if (note.scope !== "global" && repo.root) note.anchor_hashes = checkedHashes(note.anchors, repo.root);
+    // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
+    delete note.unconfirmed;
     store.writeNote(note);
   }
   const ids = notes.map((n) => n.id);
@@ -1019,6 +1075,7 @@ const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Outp
   "empty-trash": cmdEmptyTrash,
   stale: cmdStale,
   verify: cmdVerify,
+  revert: cmdRevert,
   budget: cmdBudget,
   instructions: cmdInstructions,
   saved: cmdSaved,

@@ -39,6 +39,12 @@ export interface Note {
    * the user deletes or restores it.
    */
   conflict_of?: string;
+  /**
+   * True for a note that no person read first: kb wrote it by itself, in a save that the agent
+   * started or in a recovery. It is in no session-start index. It loads only at its trigger or
+   * anchored file, and in a search. A `helped` verdict or `kb verify` confirms it, and the field goes.
+   */
+  unconfirmed?: true;
   body: string;
 }
 
@@ -151,6 +157,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   need(raw.promoted_to === undefined || isString(raw.promoted_to), "promoted_to: must be a file name");
   need(raw.conflict_of === undefined || isString(raw.conflict_of), "conflict_of: must be an id");
   need(raw.verified_at_commit === undefined || isString(raw.verified_at_commit), "verified_at_commit: must be a commit");
+  need(raw.unconfirmed === undefined || typeof raw.unconfirmed === "boolean", "unconfirmed: must be true or false");
   need(typeof raw.body === "string" && raw.body.trim().length > 0, "body: required");
 
   let created = "";
@@ -189,6 +196,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   if (raw.supersedes !== undefined && (raw.supersedes as string[]).length > 0) note.supersedes = raw.supersedes as string[];
   if (trashedAt) note.trashed_at = trashedAt;
   if (raw.conflict_of !== undefined) note.conflict_of = raw.conflict_of as string;
+  if (raw.unconfirmed === true) note.unconfirmed = true;
   return note;
 }
 
@@ -278,6 +286,7 @@ export function serializeNote(note: Note): string {
   }
   if (note.triggers?.length) lines.push(frontLine("triggers", note.triggers));
   lines.push(frontLine("confidence", note.confidence));
+  if (note.unconfirmed) lines.push("unconfirmed: true");
   if (note.promoted_to) lines.push(frontLine("promoted_to", note.promoted_to));
   if (note.supersedes?.length) lines.push(frontLine("supersedes", note.supersedes));
   if (note.trashed_at) lines.push(frontLine("trashed_at", note.trashed_at, true));

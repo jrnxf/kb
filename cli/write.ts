@@ -9,6 +9,7 @@ import { moveRepo } from "./repos.ts";
 import { type RepoInfo, commitAt } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { pruneMemoryBackups } from "./session.ts";
+import { pruneVersions } from "./versions.ts";
 import { clearStaleCache } from "./stale.ts";
 import { type Store, type StoredNote, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
@@ -103,16 +104,20 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * With `asOf`, the content comes from an earlier time (a session recovered later): the note is
  * verified at that time and at the commit of that time, never now. The caller refuses an `asOf`
  * before the note's last check, so old content never goes under a newer check. `from` is the
- * unsaved session that a recovery read, for the log.
+ * unsaved session that a recovery read, for the log. `unconfirmed`: kb writes the change by
+ * itself, so the note gets the mark of a note that no person read (Note.unconfirmed).
  */
-export function updateNote(store: Store, input: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string): { id: string; path: string } {
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { unconfirmed = false }: { unconfirmed?: boolean } = {}): { id: string; path: string } {
+  // Only kb sets or ends the mark of a note that no person read: `unconfirmed` from a writer is left out.
+  const { unconfirmed: _mark, ...input } = given;
   const existing = store.notes().find((n) => n.id === input.id);
   if (!existing) throw new KbError(`no active note with id "${input.id}"`);
   rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
   const { path: _path, trashed: _trashed, ...stored } = existing;
   // A write that names no triggers keeps them: `stored` has them.
   // Only kb writes the hashes: the ones of the note stay until a check in its repo gives new ones.
-  const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes };
+  // A note that kb changes by itself is unread again. A change by anyone else keeps the mark it has.
+  const merged: Record<string, unknown> = { ...stored, ...input, scope: existing.scope, created: existing.created, anchor_hashes: existing.anchor_hashes, unconfirmed: unconfirmed || existing.unconfirmed };
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
   // Only a change of content says that somebody looked at the fact again. A trigger says when the
   // note loads, not what is true, so new triggers alone verify nothing.
@@ -362,6 +367,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   else if (stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
   try {
     pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
+    pruneVersions(store, days, Date.parse(now)); // so do the old texts that `kb revert` takes
   } catch {
     // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
   }

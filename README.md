@@ -18,7 +18,7 @@ in the picture are invented.
    ```
 
 2. Start a Claude Code session. A session start gives the agent an index of your notes.
-3. Before you `/clear`, run `/kb:save`. The agent saves what it learned as notes.
+3. The agent saves what it learned as notes when a task lands, and says so in one line. Before you `/clear`, run `/kb:clear` to save the rest.
 
 See [Install](#install) for two optional settings and the shell function that runs `kb serve` in your terminal.
 
@@ -195,9 +195,20 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   Then the session clears, but only when the save fully succeeded: the turn finished, `kb saved`
   recorded the save, and the report starts with **Safe to clear**. Otherwise you get a toast with
   the reason, and the session stays. `/kb:save` does the same save and never clears.
-  The session start asks the agent to say "Good time to /kb:clear." in one line: when
-  a task landed or the context is large, and the session learned something. Only you start it. A
-  headless run and a subagent do not get this rule.
+- **The agent saves by itself.** The session start tells the agent to run the save skill with the
+  argument `auto` once per breakpoint: when a task landed or the context is large, and the session
+  learned something. Not while it waits on CI or a review, and not after a save with nothing since.
+  After a compaction with no save since, the session start tells it to save from the summary. It
+  then says one line, such as `kb: saved 2 notes, updated 1`. A headless run and a subagent do not
+  get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
+- **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
+  No person read those notes, so kb marks each one `unconfirmed: true` in its front matter. An
+  unconfirmed note stays out of the session-start index and briefs. It loads at its trigger or
+  anchored file and in a search. `kb verdict helped <id>` or `kb verify <id>` confirms it. Each
+  such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
+  note, `kb restore <id>` for a trashed one, and `kb revert <id> <version>` for an update. A revert
+  writes back the text from before the change, and is refused when the note changed after kb
+  wrote it. The old texts are kept per machine and clear with the trash.
 - **A trash that clears itself.** `kb trash` moves a note to `trash/`, and `kb restore` brings it
   back. A note in the trash for more than `trashDays` (30) is deleted for good, before the next
   command. `kb delete` removes a note now, and `kb empty-trash` removes the whole trash. A new
@@ -461,6 +472,9 @@ kb context [--repo .]        what a session gets at start (--session <id>: what 
 kb add --file <path> [--repo .]     create or update a note from the JSON in a file, or on stdin
 kb add --as-of <ISO time>    the same for a fact from an earlier time: the note is verified then
 kb add --recovered-from <session-id>   also record the note in that unsaved session
+kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
+kb trash <id> --auto         the same for a note the agent moved to the trash by itself
+kb revert <id> <version>     write back the text a note had before kb changed it by itself
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...
 kb trash <id>...             kb restore <id>...
@@ -577,7 +591,8 @@ name such as `API_KEY`. The error names the kind and the place, never the secret
 placeholder instead. The scan knows common shapes only: a secret in another shape gets through, so
 do not count on it as the only guard.
 
-Skills: `/kb:clear`, `/kb:save`, `/kb:recover`, `/kb:audit`. Only you can start them. `/kb:note` writes a rule the
+Skills: `/kb:clear`, `/kb:save`, `/kb:recover`, `/kb:audit`. Only you can start them, except
+`/kb:save`, which the agent also starts by itself with the argument `auto`. `/kb:note` writes a rule the
 user states to an instruction file, and the agent starts it on its own.
 
 `kb log` prints one row per note: how often a session got it as a body, as a brief, as an index line

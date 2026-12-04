@@ -1,0 +1,113 @@
+// A save that the agent starts by itself: `kb add --auto` and `kb trash --auto`. No person read
+// these notes, so each write is listed with one command that takes it back, and the note stays out
+// of the session-start index until a session confirms it.
+import { describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { buildContext } from "../cli/context.ts";
+import { beforeCommand } from "../cli/fire.ts";
+import { kb, logged, putNote, tempRepo, tempStore } from "./helpers.ts";
+
+const add = (store: ReturnType<typeof tempStore>, note: object, flags: string[] = ["--auto"]) => kb(store, ["add", "--json", ...flags], { stdin: JSON.stringify(note) });
+const dids = (store: ReturnType<typeof tempStore>) => logged(store).filter((event) => event.ev === "did") as { what: string; command: string }[];
+/** The one write that kb listed. */
+const onlyDid = (store: ReturnType<typeof tempStore>) => {
+  const all = dids(store);
+  expect(all).toHaveLength(1);
+  return all[0]!;
+};
+const run = (store: ReturnType<typeof tempStore>, command: string) => kb(store, command.split(" ").slice(1));
+const NOTE = { title: "Zorp needs the wipe flag before a reset", scope: "global", kind: "gotcha", body: "Run zorp with --wipe first, or the reset keeps the old cache.", triggers: ["cmd: zorp reset"] };
+
+describe("the undo of a write that kb made by itself", () => {
+  test("a new note is marked unconfirmed, and its undo moves it to the trash", () => {
+    const store = tempStore();
+    const result = add(store, NOTE);
+    expect(result.code).toBe(0);
+    const id = result.json.id as string;
+    expect(readFileSync(result.json.path, "utf8")).toContain("\nunconfirmed: true\n");
+    const did = onlyDid(store);
+    expect(did.command).toBe(`kb trash ${id}`);
+    expect(run(store, did.command).code).toBe(0);
+    expect(store.find(id)!.trashed).toBe(true);
+  });
+
+  // PR #87 gave `kb trash` as the undo of an update: it threw the older text away with the change.
+  test("an update gives back the old text of the note, and never moves the note to the trash", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", title: "Zorp keeps its cache", body: "The old text that a person wrote." });
+    const before = readFileSync(store.find("zorp")!.path, "utf8");
+    expect(add(store, { id: "zorp", body: "A new text that the agent wrote." }).code).toBe(0);
+    expect(store.find("zorp")!.unconfirmed).toBe(true);
+    const did = onlyDid(store);
+    expect(did.command).toStartWith("kb revert zorp ");
+    expect(run(store, did.command).code).toBe(0);
+    expect(readFileSync(store.find("zorp")!.path, "utf8")).toBe(before);
+    // A second run of the same undo has nothing to take back.
+    expect(run(store, did.command).code).not.toBe(0);
+  });
+
+  test("a revert is refused when the note changed after kb wrote it, so the newer text is not lost", () => {
+    const store = tempStore();
+    putNote(store, { id: "zorp", body: "The old text." });
+    add(store, { id: "zorp", body: "The text of the agent." });
+    const did = onlyDid(store);
+    const path = store.find("zorp")!.path;
+    const newer = readFileSync(path, "utf8").replace("The text of the agent.", "A person fixed the text.");
+    writeFileSync(path, newer);
+    const result = run(store, did.command);
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain("changed after kb wrote it");
+    expect(readFileSync(path, "utf8")).toBe(newer);
+  });
+
+  test("finished open work moved to the trash by itself comes back with kb restore", () => {
+    const store = tempStore();
+    putNote(store, { id: "work", kind: "open-work", body: "Next: ship it." });
+    expect(kb(store, ["trash", "work", "--auto"]).code).toBe(0);
+    const did = onlyDid(store);
+    expect(did.command).toBe("kb restore work");
+    expect(run(store, did.command).code).toBe(0);
+    expect(store.find("work")!.trashed).toBeFalsy();
+  });
+
+  test("a write without --auto lists nothing, and its JSON can neither set nor clear the mark", () => {
+    const store = tempStore();
+    const result = add(store, { ...NOTE, unconfirmed: true }, []);
+    expect(store.find(result.json.id)!.unconfirmed).toBeUndefined();
+    putNote(store, { id: "marked", unconfirmed: true });
+    expect(add(store, { id: "marked", body: "A fix by hand.", unconfirmed: false }, []).code).toBe(0);
+    expect(store.find("marked")!.unconfirmed).toBe(true);
+    expect(dids(store)).toEqual([]);
+  });
+});
+
+describe("an unconfirmed note", () => {
+  test("stays out of the index and the briefs, and still loads at its trigger and in a search", () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    putNote(store, { id: "auto-gotcha", unconfirmed: true, triggers: ["cmd: zorp reset"] });
+    putNote(store, { id: "auto-work", kind: "open-work", unconfirmed: true });
+    putNote(store, { id: "read", body: "A note a person read." });
+    const context = buildContext(store, repo);
+    expect(context.index).toContain("read");
+    expect(context.index).not.toContain("auto-gotcha");
+    expect(context.text).not.toContain("auto-work");
+    expect(context.text).toContain("2 notes that kb saved by itself load only at their trigger or file");
+    const fired = beforeCommand(store, "zorp reset", repo, { session_id: "s1" });
+    expect(fired?.text).toContain("[gotcha, unconfirmed]");
+    expect(fired?.text).toContain("kb verdict helped");
+    expect(kb(store, ["search", "Title of auto-gotcha"]).stdout).toContain("auto-gotcha");
+  });
+
+  test("a helped verdict and kb verify confirm it, and a wrong verdict does not", () => {
+    const store = tempStore();
+    for (const id of ["one", "two", "three"]) putNote(store, { id, unconfirmed: true });
+    kb(store, ["verdict", "wrong", "three"]);
+    kb(store, ["verdict", "helped", "one"]);
+    kb(store, ["verify", "two"]);
+    expect(store.find("one")!.unconfirmed).toBeUndefined();
+    expect(store.find("two")!.unconfirmed).toBeUndefined();
+    expect(store.find("three")!.unconfirmed).toBe(true);
+    expect(buildContext(store, tempRepo()).index).toEqual(expect.arrayContaining(["one", "two"]));
+  });
+});

@@ -24,12 +24,12 @@ const GLOBAL: Record<string, Kind> = { json: "switch", help: "switch", quiet: "s
 
 /** The flags of each command, on top of GLOBAL. A command that is not here takes GLOBAL only. */
 export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
-  add: { file: "value", "as-of": "value", "recovered-from": "value" },
+  add: { file: "value", "as-of": "value", "recovered-from": "value", auto: "switch" },
   show: { check: "switch" },
   search: { scope: "value", trash: "switch", check: "switch" },
   list: { scope: "value", trash: "switch" },
   scope: { "dry-run": "switch" },
-  trash: { scope: "value" },
+  trash: { scope: "value", auto: "switch" },
   restore: { scope: "value" },
   delete: { scope: "value" },
   "empty-trash": { scope: "value" },

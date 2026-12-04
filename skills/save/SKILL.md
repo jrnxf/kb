@@ -1,15 +1,25 @@
 ---
 name: save
-description: Save the durable knowledge of this session before /clear - rules to instruction files, facts to the kb store - and empty Claude Code's auto memory into them. Run only when the user types /kb:save, or when /kb:clear sends you here.
-argument-hint: "[auto memory folder]"
-disable-model-invocation: true
+description: Save the durable knowledge of this session - rules to instruction files, facts to the kb store - and empty Claude Code's auto memory into them. Run when the user types /kb:save, when /kb:clear sends you here, or by yourself with the argument "auto" when the kb session-start rule says so.
+argument-hint: "[auto | auto memory folder]"
 allowed-tools: Bash(kb *), Bash(kb-transcript --remove-memory *), Bash(kb-transcript --memory), Read, Glob, Edit, Write
 ---
 
 # kb save
 
-The user is about to run `/clear`. Save what a future session cannot get back from the code.
+Save what a future session cannot get back from the code.
 `kb` is on PATH. Run every `kb` command from the session's project directory, so scope and commit resolve.
+
+## A save you started yourself
+
+The arguments are: $ARGUMENTS
+
+When they are `auto`, you started this save, and the user did not ask for it. No person reads these notes before they are stored. Follow every step below, with these changes:
+
+- Add `--auto` to every `kb add` and every `kb trash`. kb then marks the note unconfirmed, and lists each write with the command that takes it back.
+- Skip "Move Claude Code's auto memory into kb" and "Write a rule". They wait for a save that the user types.
+- Never ask the user a question. Skip a candidate that needs an answer.
+- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>`. Leave out a count that is 0. When nothing was worth a note, write `kb: nothing new to save`. Then go on with the work of the session.
 
 ## 1. Find what is worth a note
 
@@ -48,7 +58,7 @@ Each note is one line, `id | scope | title`, with this repo first. A hit in anot
 
 kb replaces Claude Code's auto memory. Read one memory folder:
 
-- With an argument (`/kb:save <path>/projects/<name>/memory`), read that folder only: $ARGUMENTS
+- With a folder as the argument (`/kb:save <path>/projects/<name>/memory`), read that folder only.
 - Without one, run `kb-transcript --memory` from the session's directory. It prints the folder of this session's project and its files as JSON: `{"folder", "files"}`. `files` has the absolute path of each `*.md` file but `MEMORY.md`. Do not find the folder with another command: in the default permission mode, Claude Code asks before a command with a variable, or a list of a folder outside the project.
 
 Read each `*.md` file in the folder except `MEMORY.md`, with the Read tool. A folder that does not exist or has no files: skip this step.
