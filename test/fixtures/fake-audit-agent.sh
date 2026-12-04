@@ -38,6 +38,16 @@ case "$FAKE_AUDIT" in
     printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
     kb audit propose --file "$dir/proposal.json"
     answer "kb-audit: proposed" ;;
+  # Proposes, ends badly, and waits for FAKE_GATE: another run starts in the same second meanwhile.
+  gate)
+    printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
+    kb audit propose --file "$dir/proposal.json"
+    answer "saved"
+    while [ ! -e "$FAKE_GATE" ]; do sleep 0.05; done ;;
+  # Says FAKE_ANSWER and opens FAKE_GATE.
+  say)
+    answer "$FAKE_ANSWER"
+    touch "$FAKE_GATE" ;;
   nothing) answer 'every note still holds\nkb-audit: nothing to propose' ;;
   # Ends with code 0 and no proposal, as a run that was denied its tools does.
   silent) answer 'I could not write the proposal file.' ;;

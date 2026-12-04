@@ -5,6 +5,7 @@
 // file starts that agent and says where its run stands.
 
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,16 +117,19 @@ export function readResult(path: string): AgentResult | undefined {
 /** The last line of a text, with no blank lines after it. */
 const lastLine = (text: string) => text.trimEnd().split("\n").at(-1)?.trim() ?? "";
 
-/** The agent of this log ended with code 0 and with `line` as the last line of its answer. */
-export function endedWith(log: string, line: string): boolean {
-  let code: number;
-  try {
-    code = Number(readFileSync(`${log}.exit`, "utf8").trim());
-  } catch {
-    return false;
-  }
+/**
+ * The agent ended with code 0 and with `line` as the last line of its answer in its own log. The
+ * weekly run passes the code that its own child gave, so no other run's output or exit file counts.
+ */
+export function endedWith(log: string, line: string, code: number | null): boolean {
   const result = readResult(log);
   return code === 0 && result !== undefined && !result.error && lastLine(result.text) === line;
+}
+
+/** What the agent of this log said when it stopped: its answer without the line of a run that found nothing, or the end of its output. */
+export function saidIn(log: string, nothing: boolean): string {
+  const result = readResult(log);
+  return ((nothing ? result!.text.trimEnd().slice(0, -NOTHING.length) : result?.text ?? "").trim() || tail(log));
 }
 
 /** Where the last agent run for the scope stands. */
@@ -146,8 +150,7 @@ export function runState(store: Store, scope: string): AuditRunState | undefined
   const result = readResult(run.log);
   const nothing = code === 0 && result !== undefined && !result.error && lastLine(result.text) === NOTHING;
   // The line of a run that found nothing is for kb: the user reads what came before it.
-  const said = (nothing ? result.text.trimEnd().slice(0, -NOTHING.length) : result?.text ?? "").trim() || tail(run.log);
-  return { ...base, status: nothing ? "nothing" : "failed", said };
+  return { ...base, status: nothing ? "nothing" : "failed", said: saidIn(run.log, nothing) };
 }
 
 /** The headless prompt: the audit skill, with what changes when nobody is in the session. `auto` is the weekly run of a session start. */
@@ -322,7 +325,8 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   // The real path: a rule with a path that a link leads through matches no file.
   const dir = realpathSync(mkdtempSync(join(tmpdir(), `kb-audit-${safe}-`)));
   const cwd = root ?? dir;
-  const log = store.statePath(`audit-${safe}-${stamp}.log`);
+  // Two scopes can have one safe name (a_b/c and a/b_c), so a random part keeps each launch to its own log and exit file.
+  const log = store.statePath(`audit-${safe}-${stamp}-${randomBytes(4).toString("hex")}.log`);
   const exit = `${log}.exit`;
   let child: ChildProcess;
   try {
@@ -331,8 +335,8 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
     const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir, auto !== undefined);
     const out = openSync(log, "a");
     // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
-    // from an agent that found nothing to change.
-    const script = `"$@"; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"`;
+    // from an agent that found nothing to change. It also ends with that code, for a runner that waits for it.
+    const script = `"$@"; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
     child = spawn("/bin/sh", ["-c", script, "sh", command!, ...args], {
       cwd,
       detached: true,

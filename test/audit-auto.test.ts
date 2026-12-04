@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
-import { AGENT_ENV, agentArgs } from "../cli/audit-run.ts";
+import { AGENT_ENV, agentArgs, launch, waitRun } from "../cli/audit-run.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
 import { due, runAutoAudit } from "../hooks/audit-auto.ts";
@@ -120,6 +120,37 @@ describe("the weekly audit", () => {
     rmSync(store.statePath("audits.json"));
     expect(await weekly(store, "propose", { FAKE_ANSWER: "saved" })).toMatchObject({ status: "failed" });
     expect(bytes(store, "a")).toEqual(before);
+  });
+
+  test("another scope's run that starts in the same second, with the same safe name, cannot approve the weekly Apply", async () => {
+    // a_b/c and a/b_c both become a_b_c in a file name.
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    const weekly = "gitlab.example.com/a_b/c";
+    const other = "gitlab.example.com/a/b_c";
+    for (const id of ["a", "b", "c", "d"]) putNote(store, { id, scope: weekly, kind: "convention", body: `body of ${id}` });
+    machineConfig(store, { sync: false });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "init");
+    const before = bytes(store, "a");
+    const gate = join(tempDir(), "gate");
+    const env: Record<string, string> = { [AGENT_ENV]: FAKE, FAKE_AUDIT: "gate", FAKE_GATE: gate, FAKE_OUT: tempDir(), FAKE_ITEMS: JSON.stringify({ items: ITEMS.slice(0, 2) }) };
+    const saved = Object.fromEntries([...Object.keys(env), "FAKE_ANSWER"].map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    setSystemTime(new Date("2026-11-30T12:00:00.100Z"));
+    try {
+      const run = runAutoAudit(store, { scope: weekly, root: tempRepo({ remote: `https://${weekly}.git` }), signal: STALE });
+      Object.assign(process.env, { FAKE_AUDIT: "say", FAKE_ANSWER: "kb-audit: proposed", FAKE_OUT: tempDir() });
+      launch(store, other, tempRepo({ remote: `https://${other}.git` }));
+      const outcome = await run;
+      await waitRun(store, other);
+      expect(outcome.status).toBe("failed");
+      expect(bytes(store, "a")).toEqual(before);
+      expect(store.find("b")!.trashed).toBeFalsy();
+    } finally {
+      setSystemTime();
+      for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value);
+    }
   });
 
   test("a note that the user edits while the run reads it keeps the edit", async () => {

@@ -20,7 +20,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Audit, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
-import { PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState } from "../cli/audit-run.ts";
+import { NOTHING, PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
 import { logEvent } from "../cli/log.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
@@ -218,35 +218,39 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
       const run = launch(store, scope, root ?? undefined, { token, base });
       if (!run.child) return skipped;
       running = run.child;
+      // The run reads only what its own child gave: its exit code and its own log.
+      let code: number | null = null;
       const ended = await new Promise<boolean>((done) => {
         const timer = setTimeout(() => done(false), runMs);
-        run.child!.once("exit", () => {
+        run.child!.once("exit", (exit) => {
+          code = exit;
           clearTimeout(timer);
           done(true);
         });
       });
       running = null;
+      const log = run.state.log;
       if (!ended) {
         endAgent(run.child);
         // The shell did not write the exit code, nor remove the run folder: the runner does both.
-        writeFileSync(`${run.state.log}.exit`, "137\n");
+        writeFileSync(`${log}.exit`, "137\n");
         if (run.dir) rmSync(run.dir, { recursive: true, force: true });
       }
-      const result = readResult(run.state.log);
-      const ran = runState(store, scope);
+      const result = readResult(log);
       const seconds = Math.round((performance.now() - begin) / 1000);
       const cost = result?.cost;
       const audit = readAudit(store, scope);
+      const mine = audit?.auto === token && !audit.result;
       if (!ended) outcome = { scope, status: "failed", error: `the run was stopped after ${runMs / 60_000} minutes` };
-      else if (ran?.status === "proposed" && audit?.auto === token && !audit.result && !endedWith(run.state.log, PROPOSED)) {
+      else if (mine && !endedWith(log, PROPOSED, code)) {
         // An agent that failed after its proposal may have proposed less than it meant to: the user picks.
         outcome = { scope, status: "failed", error: `the agent saved a proposal but did not end its run cleanly, so the proposal waits for your picks` };
-      } else if (ran?.status === "proposed" && audit?.auto === token && !audit.result) {
+      } else if (mine) {
         const applied = applyAuto(store, scope, token);
         outcome = { scope, status: "applied", ...(applied.applyId ? { applyId: applied.applyId } : {}) };
         if (applied.applyId) logEvent(store, { ev: "did", kind: "audit", op: applied.applyId, what: didWhat(scope, applied), command: `kb audit undo ${applied.applyId}` });
-      } else if (ran?.status === "nothing") outcome = { scope, status: "nothing" };
-      else outcome = { scope, status: "failed", error: oneLine(ran?.said || "the run ended with no proposal") };
+      } else if (endedWith(log, NOTHING, code)) outcome = { scope, status: "nothing" };
+      else outcome = { scope, status: "failed", error: oneLine(saidIn(log, false) || "the run ended with no proposal") };
       outcome = { ...outcome, ...(cost !== undefined ? { cost } : {}), seconds };
     } catch (error) {
       outcome = { scope, status: "failed", error: oneLine(error instanceof Error ? error.message : String(error)) };
