@@ -608,4 +608,27 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(trash, "utf8")).toBe(edited);
   });
 
+  test("a held rule that the user moved next to another rule of the Apply keeps that rule", () => {
+    const { store, file } = setup();
+    writeFileSync(file, "# Rules\n\n## Style\n\n- Never use the em dash.\n\n## Writing\n\n- Be brief.\n");
+    promote(store, [["c", "- Keep sentences short.", "Style"], ["d", "- Prefer plain words.", "Writing"]]);
+    edit(store, "d");
+    // The user moves the rule of d to just below the rule of c.
+    const moved = "# Rules\n\n## Style\n\n- Never use the em dash.\n- Keep sentences short.\n- Prefer plain words.\n\n## Writing\n\n- Be brief.\n";
+    writeFileSync(file, moved);
+
+    const outcome = undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toBe(moved);
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, kept: 1, held: [{ notes: ["d"] }] } } });
+  });
+
+  test("a new section keeps its heading while a held rule sits under it", () => {
+    const { store, file } = setup();
+    promote(store, [["c", "- Keep sentences short.", "Writing"], ["d", "- Prefer plain words.", "Writing"]]);
+    edit(store, "d");
+
+    undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n\n## Writing\n\n- Prefer plain words.\n`);
+  });
+
 });
