@@ -19,7 +19,7 @@ import { rejectSecrets } from "./secrets.ts";
 import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
-import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
+import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, sameTime, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
 import { transcriptOf, workAfter } from "../hooks/transcript.ts";
 import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
@@ -181,7 +181,7 @@ kb add reads: {"title", "kind", "body", "scope"?, "id"?, "anchors"?, "triggers"?
   the result is {"status": "newer", "id", "last_verified"}.
   With --recovered-from, a created or updated note is recorded in that unsaved session, so a second
   recovery of the session sees it. Its confidence is low, it is unconfirmed, and without --as-of it
-  is verified at the end of the session.
+  is verified at the end of the session. An automatic recovery refuses any other --as-of.
   Without "id", a note with the same title in the same scope
   is not overwritten: the result is {"status": "exists", "id"}.
   Without "id", kb also compares the words of the new note with the notes of its scope and the
@@ -330,6 +330,10 @@ function addNote(store: Store, args: Args, text: string): Output {
   if (from !== undefined && !mark) throw new KbError(`no unsaved session ${from}. \`kb unsaved\` lists them.`);
   // A fact from an earlier time, such as a session recovered later, is verified then and not now.
   const asOf = args.flags.has("as-of") ? asOfTime(String(args.flags.get("as-of")), clock) : mark ? asOfTime(mark.ended, clock) : undefined;
+  // An automatic run takes the time from the mark. A later time would put the old text over a newer check of the note.
+  if (mark && process.env[RECOVER_ENV] && asOf !== undefined && !sameTime(asOf, asOfTime(mark.ended, clock))) {
+    throw new KbError(`an automatic recovery writes as of the end of the session, ${mark.ended}. Pass \`--as-of ${mark.ended}\` or no --as-of.`);
+  }
   // A recovery records each write in the old session, so a second recovery does not add it again,
   // and in its list, so `kb trash --recovered-from` can take the whole recovery back. Both come
   // before the write, with the receipt of it: a command that stops after the write is on the list.

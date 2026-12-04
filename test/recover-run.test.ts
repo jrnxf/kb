@@ -436,6 +436,24 @@ describe("the limits of a kb command in a run", () => {
     expect(readLedger(store, "s1")!.entries).toMatchObject([{ id: added.json.id, change: "created", run: "run1" }]);
   });
 
+  // The helper writes the --as-of. A time after the end of the session would put old text over a newer check of a note.
+  test("kb add in a run takes the time of the mark and refuses another --as-of", () => {
+    const { store, dir, env } = setup();
+    putNote(store, { id: "checked-later", body: "Checked after the session.", last_verified: "2026-02-01T00:00:00Z" });
+    const update = join(dir, "update.json");
+    writeFileSync(update, JSON.stringify({ id: "checked-later", body: "The old advice." }));
+    const add = (...flags: string[]) => kb(store, ["add", "--json", "--file", update, "--recovered-from", "s1", ...flags], { cwd: dir, env });
+    for (const later of ["2026-03-01T00:00:00Z", "2026-01-05T10:00:01Z"]) {
+      const refused = add("--as-of", later);
+      expect([later, refused.code]).toEqual([later, 1]);
+      expect(refused.stdout + refused.stderr).toContain("an automatic recovery writes as of the end of the session");
+    }
+    expect(store.find("checked-later")!.body).toBe("Checked after the session.");
+    // The time of the mark, in any form or left out, finds the newer check and changes nothing.
+    for (const flags of [[], ["--as-of", "2026-01-05T11:00:00+01:00"]]) expect(add(...flags).json).toMatchObject({ status: "newer", id: "checked-later" });
+    expect(store.find("checked-later")!.body).toBe("Checked after the session.");
+  });
+
   // A /kb:recover of the same session may write while the run works. The run must not claim that write as its own.
   test("the did line of a run counts only the notes of that run", async () => {
     const store = tempStore();
