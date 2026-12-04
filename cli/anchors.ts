@@ -129,11 +129,7 @@ export function hashAnchorsAt(anchors: string[], root: string, commit: string): 
   const texts = new Map<string, string | null>();
   return hashEach(anchors, (path) => {
     if (!texts.has(path)) {
-      // A path that leaves the repo, or names a folder, gives no blob.
-      const clean = path.replace(/^(\.\/)+/, "");
-      const blob = clean !== "" && !clean.split("/").includes("..") && git(root, "cat-file", "-t", `${commit}:${clean}`).out === "blob";
-      const shown = blob ? git(root, "cat-file", "--filters", `${commit}:${clean}`) : null;
-      texts.set(path, shown?.ok && Buffer.byteLength(shown.out) <= READ_MAX_BYTES ? shown.out : null);
+      texts.set(path, textAt(root, commit, path));
     }
     return texts.get(path)!;
   });
@@ -305,10 +301,11 @@ export function lineDiff(before: string[], after: string[]): string[] | null {
   return out;
 }
 
-/** The text of a file at a commit, as a checkout gives it. null when the commit or the file is not there. */
+/** The text of a file at a commit, as a checkout gives it. null when the commit or the file is not there, or the path leaves the repo or names a folder. */
 function textAt(root: string, commit: string, path: string): string | null {
   const clean = samePath(path);
   if (clean === "" || clean.split("/").includes("..")) return null;
+  if (git(root, "cat-file", "-t", `${commit}:${clean}`).out !== "blob") return null;
   const shown = git(root, "cat-file", "--filters", `${commit}:${clean}`);
   return shown.ok && Buffer.byteLength(shown.out) <= READ_MAX_BYTES ? shown.out : null;
 }

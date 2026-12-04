@@ -201,8 +201,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   secrets masked, cut at 300 characters, for at most 2 notes and 3 anchors of one load, and only
   while the whole hook output stays under 9,800 characters. So the session can judge the note in
   place. kb shows them only when the file at the commit of the check has the hash that the check
-  saved: a check of uncommitted code, a missing commit, a binary file or a file over 256 KB
-  gives no lines. `kb show` says it too, in the repo of the note, with up to 2,000 characters of
+  saved: a check of uncommitted code, a missing commit, a binary file or a file over 256,000
+  characters gives no lines. `kb show` says it too, in the repo of the note, with up to 2,000 characters of
   lines, or a line that says it cannot show them (`changed_lines_unknown` in `--json`). The mark comes with what to do: read the code,
   then `kb verify <id>` when the note still holds, an update with `kb add` when it does not, or
   `kb verdict wrong <id>`. So the session that uses a note checks it, and the audit is the
