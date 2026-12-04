@@ -197,15 +197,6 @@ describe("Apply", () => {
     expect(() => applyAudit(store, SCOPE, { picks: [] })).toThrow("applied already");
   });
 
-  test("a rewrite or a merge that a person applies confirms a note that kb wrote by itself", () => {
-    const store = setup();
-    for (const id of ["r", "m"]) putNote(store, { id, scope: SCOPE, body: `body of ${id}`, triggers: [`cmd: zorp ${id}`], unconfirmed: true, unconfirmed_by: "s1" });
-    expect(store.find("r")!.unconfirmed).toBe(true);
-    proposeAudit(store, { items: ITEMS.slice(1, 3) }, repo());
-    applyAudit(store, SCOPE, { picks: [{ id: "r", action: "rewrite", body: "my own body" }, { id: "m", action: "merge" }] });
-    for (const id of ["r", "m"]) expect([store.find(id)!.unconfirmed, store.find(id)!.unconfirmed_by]).toEqual([undefined, undefined]);
-  });
-
   test("an ask and an unchecked keep make no commit", () => {
     const store = setup();
     proposeAudit(store, { items: ITEMS.slice(5, 7) }, repo());

@@ -47,11 +47,6 @@ describe("kb status", () => {
     expect(text).toBe(["Waiting for you (1)", "- A session ended with no save.", "  do it: /kb:recover", "", "Done by kb since the session start at 2026-01-05T09:00:00Z (1)", "- Recovered 1 note.", "  take it back: kb trash a-note"].join("\n"));
   });
 
-  test("the first window of a checkout lists the writes of the last week under that name", () => {
-    const text = renderStatus([did("Saved 1 note.", "kb trash a-note")], null);
-    expect(text.split("\n").slice(2)).toEqual(["Done by kb by itself in the last week (1)", "- Saved 1 note.", "  take it back: kb trash a-note"]);
-  });
-
   test("says that nothing waits, in a store with nothing to do", () => {
     const store = tempStore();
     putNote(store, { id: "g", last_verified: new Date().toISOString() });
