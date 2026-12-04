@@ -742,4 +742,17 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
 
     expect(undoAudit(store, "global")).toMatchObject({ undone: { instructions: { removed: 0, kept: 0, waiting: 2, held: [{ notes: ["e"] }] } } });
   });
+
+  test("a rule that waits past a rule another note needs is not named as moved", () => {
+    const { store, file } = setup();
+    // The rule of d goes into Style between the rule of c and the new section of e.
+    promote(store, [["c", "- Keep sentences short.", "Style"], ["e", "- Be brief.", "Testing"], ["d", "- Prefer plain words.", "Style"]]);
+    putNote(store, { id: "f", kind: "convention", body: "body of f", promoted_to: "CLAUDE.md", promoted_rule: ["- Prefer plain words."] });
+    writeFileSync(join(store.home, "notes/global/e-copy.md"), readFileSync(join(store.home, "notes/global/e.md")));
+
+    expect(undoAudit(store, "global")).toMatchObject({ undone: { instructions: { removed: 0, kept: 0, waiting: 1, held: [{ notes: ["e"] }, { notes: ["f"] }] } } });
+    rmSync(join(store.home, "notes/global/e-copy.md"));
+    undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toBe(`${RULES}\n- Prefer plain words.\n`);
+  });
 });

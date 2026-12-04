@@ -257,7 +257,7 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   // A rule next to a rule that only an open note holds is not moved: it waits for that note, and the
   // next undo takes it out. To tell, the undo takes the waiting rules out too, on a copy, as the next undo will.
   const unsettled = held.filter((splice) => !settled.includes(splice));
-  const blocked = unsettled.length > 0 ? unsplice(content, rules.splices.filter((splice) => moved.includes(splice) || unsettled.includes(splice)), settled).kept.filter((splice) => moved.includes(splice)) : moved;
+  const blocked = unsettled.length > 0 ? unsplice(content, rules.splices.filter((splice) => moved.includes(splice) || unsettled.includes(splice)), [...settled, ...kept]).kept.filter((splice) => moved.includes(splice)) : moved;
   const waiting = moved.length - blocked.length;
   const named = [...held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })), ...needed.map(({ splice, notes }) => ({ rule: ruleOf(splice), notes }))];
   return { report: { file: rules.name, removed, gone, kept: blocked.length, ...(waiting > 0 ? { waiting } : {}), ...(named.length > 0 ? { held: named } : {}) }, stayed };
