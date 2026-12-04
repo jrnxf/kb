@@ -25,7 +25,7 @@ import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
-import { findItems, lastStart, renderStatus } from "../hooks/status.ts";
+import { findItems, renderStatus, statusSince } from "../hooks/status.ts";
 import { afterWrite, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
@@ -839,7 +839,7 @@ function cmdStatus(store: Store, args: Args): Output {
   const dir = resolve(String(args.flags.get("repo") ?? "."));
   const repo = resolveRepo(dir, store, { record: false });
   const session = sessionOf(args.flags.get("session"));
-  const since = store.exists() ? lastStart(store, session) : null;
+  const since = store.exists() ? statusSince(store, session) : null;
   const items = findItems({
     store,
     cwd: dir,

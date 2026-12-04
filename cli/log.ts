@@ -51,6 +51,8 @@ export interface StartEvent {
   holdback?: boolean;
   /** A start that no person watched: a headless run. A line of an older kb has no flag. */
   headless?: true;
+  /** The time that the digest of a new start counted kb's own work from, or null for none. Only a new start with a person there has it. */
+  since?: string | null;
   /** Characters of the whole hook output. `fixed` is all that is not a brief, an index line or a body. */
   chars: { fixed: number; briefs?: number; index: number; bodies: number; total: number };
 }

@@ -54,6 +54,7 @@ try {
   const context = buildContext(store, cwd, typeof input.session_id === "string" ? input.session_id : undefined);
   const { text } = context;
   let line: string | null = null;
+  let since: string | null | undefined;
 
   if (store.exists()) {
     const repo = resolveRepo(cwd, store);
@@ -86,8 +87,9 @@ try {
     const fresh = (input.source === "startup" || input.source === "clear") && !input.agent_id;
     const dayKey = `kb: digest ${repo.root ?? cwd}`;
     const due = fresh && attended() && !claimedToday(store, dayKey);
+    if (fresh && attended()) since = lastStart(store);
     const items = findItems(
-      { store, cwd, repo, session, projectDir: process.env.CLAUDE_PROJECT_DIR || cwd, context: () => counted, staleNotes: () => stale?.notes ?? null, elsewhere: due, since: fresh && attended() ? lastStart(store, session) : null },
+      { store, cwd, repo, session, projectDir: process.env.CLAUDE_PROJECT_DIR || cwd, context: () => counted, staleNotes: () => stale?.notes ?? null, elsewhere: due, since: since ?? null },
       due ? ["wait", "did"] : fresh && attended() ? ["did"] : [],
     );
     // The claim is a file made with "wx", so of two sessions that start together only one gets it.
@@ -111,6 +113,7 @@ try {
     // HOLDBACK: the flag says which policy this start had. Only the hold-back arm has bodies.
     holdback: context.holdback,
     ...(attended() ? {} : { headless: true as const }),
+    ...(since === undefined ? {} : { since }),
     briefs: context.briefs,
     bodies: context.bodies,
     index: context.index,

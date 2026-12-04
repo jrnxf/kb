@@ -210,7 +210,7 @@ describe("SessionStart hook", () => {
     // A start outside any repo has the scope "global". A store with no note still logs the start.
     const empty = tempStore();
     runHook({ home: empty.home, stdin: JSON.stringify({ session_id: "s9", cwd: plain(), source: "clear" }) });
-    expect(logged(empty)).toEqual([{ ev: "start", session: "s9", scope: "global", source: "clear", holdback: false, briefs: [], bodies: [], index: [], triggerOnly: [], hidden: [], chars: { fixed: SAVING.length, briefs: 0, index: 0, bodies: 0, total: SAVING.length } }]);
+    expect(logged(empty)).toEqual([{ ev: "start", session: "s9", scope: "global", source: "clear", since: null, holdback: false, briefs: [], bodies: [], index: [], triggerOnly: [], hidden: [], chars: { fixed: SAVING.length, briefs: 0, index: 0, bodies: 0, total: SAVING.length } }]);
   });
 
   test("the item for hidden notes says whose notes they are, and which audit makes room", () => {

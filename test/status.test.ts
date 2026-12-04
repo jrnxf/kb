@@ -1,10 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { logEvent } from "../cli/log.ts";
+import { logEvent, readLog } from "../cli/log.ts";
 import { compactedSessions, forgetUnsaved, recordCompacted, recordUnsaved } from "../cli/session.ts";
 import { type Item, digestLine, renderStatus } from "../hooks/status.ts";
-import { kb, putNote, tempDir, tempStore } from "./helpers.ts";
+import { ROOT, kb, plain, putNote, tempDir, tempStore } from "./helpers.ts";
+
+const HOOK = join(ROOT, "hooks", "session-start.sh");
 
 // A Claude Code config folder with auto memory off, so the settings of the developer never reach a test.
 const QUIET = tempDir("kb-claude-");
@@ -57,22 +59,36 @@ describe("kb status", () => {
     expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 2 notes from 1 earlier session.", command: "kb trash a-note b-note" }]);
   });
 
-  test("counts from the start before the asking session, as the digest line of that session did", () => {
+  test("counts from the start that the digest line of the asking session counted from, whatever other tabs do", () => {
     const store = tempStore();
     putNote(store, { id: "g", last_verified: new Date().toISOString() });
-    const ago = (s: number) => new Date(Date.now() - s * 1000);
-    logEvent(store, { ev: "start", session: "a", scope: "global", source: "startup" } as never, ago(60));
-    logEvent(store, { ev: "recover", notes: ["a-note"], session: "a" }, ago(50));
+    const start = (session: string, source: string, extra: Record<string, unknown> = {}) => {
+      const r = Bun.spawnSync([HOOK], {
+        cwd: plain(),
+        env: { ...process.env, ...env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CODE_ENTRYPOINT: "cli", KB_HOME: store.home, ...extra },
+        stdin: Buffer.from(JSON.stringify({ session_id: session, transcript_path: "/home/user/s.jsonl", cwd: plain(), hook_event_name: "SessionStart", source })),
+      });
+      expect(r.exitCode).toBe(0);
+      return r.stdout.toString();
+    };
+    start("x", "startup");
+    logEvent(store, { ev: "recover", notes: ["a-note"], session: "x" });
     // Neither a headless run nor a subagent is a start of the user, so neither hides the recovery.
-    logEvent(store, { ev: "start", session: "h", scope: "global", source: "startup", headless: true } as never, ago(40));
-    logEvent(store, { ev: "start", session: "a", agent: "x", scope: "global", source: "startup" } as never, ago(30));
-    logEvent(store, { ev: "start", session: "b", scope: "global", source: "startup" } as never, ago(20));
-    // A session that starts later in another tab does not move the start that b counts from.
-    logEvent(store, { ev: "start", session: "c", scope: "global", source: "startup" } as never, ago(10));
+    start("h", "startup", { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" });
+    expect(start("b", "startup")).toContain("kb: did 1 thing by itself");
+    // A second tab starts, then b clears. The clear counts from the second tab, as its line says.
+    // The log keeps whole seconds, so the second tab starts in a later second than the first recovery.
+    Bun.sleepSync(1100);
+    start("c", "startup");
+    logEvent(store, { ev: "recover", notes: ["c-note"], session: "c" });
+    expect(start("b", "clear")).toContain("kb: did 1 thing by itself");
+    start("d", "startup");
     const { since, items } = kb(store, ["status", "--json", "--session", "b"], { env }).json;
-    expect(Date.parse(since)).toBeLessThan(ago(50).getTime());
-    expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 1 note from 1 earlier session.", command: "kb trash a-note" }]);
-  });
+    const clear = readLog(store, { session: "b", ev: "start" }).at(-1);
+    expect(clear).toMatchObject({ source: "clear", since });
+    expect(since).toBe(readLog(store, { session: "c", ev: "start" })[0]!.t);
+    expect(items).toEqual([{ kind: "recovered", part: "did", what: "Recovered 1 note from 1 earlier session.", command: "kb trash c-note" }]);
+  }, 20_000);
 });
 
 describe("a compacted session", () => {

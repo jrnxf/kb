@@ -157,20 +157,34 @@ export function findItems(look: Look, parts: Part[] = ["wait", "did"]): Item[] {
 
 /**
  * The time of the last session start that was new, a /clear or a first start, or null. A start of
- * a subagent or a headless run does not count, nor one of the session `skip`: the session that asks.
- * When that session has a start, only an older start counts, as it was the last one at that start.
- * Older than 40 days is not looked for.
+ * a subagent or a headless run does not count. Older than 40 days is not looked for.
  */
-export function lastStart(store: Store, skip?: string, now = new Date()): string | null {
+export function lastStart(store: Store, now = new Date()): string | null {
   try {
     const starts = readLog(store, { since: new Date(now.getTime() - 40 * 86_400_000), ev: "start" }).filter(
       (event) => event.ev === "start" && (event.source === "startup" || event.source === "clear") && !event.agent && !event.headless,
     );
-    const own = skip === undefined ? undefined : starts.findLast((event) => event.session === skip)?.t;
-    return starts.findLast((event) => event.session !== skip && (own === undefined || event.t < own))?.t ?? null;
+    return starts.at(-1)?.t ?? null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The time that `kb status` counts from. In a session, the one that its last new start counted
+ * from, as the start wrote it, so the list and the digest line of that start agree. Else, and for
+ * a start of an older kb, the last new start.
+ */
+export function statusSince(store: Store, session?: string): string | null {
+  if (session !== undefined) {
+    try {
+      const own = readLog(store, { session, ev: "start" }).findLast((event) => event.ev === "start" && event.since !== undefined);
+      if (own?.ev === "start" && own.since !== undefined) return own.since;
+    } catch {
+      // the last new start still counts
+    }
+  }
+  return lastStart(store);
 }
 
 /**
