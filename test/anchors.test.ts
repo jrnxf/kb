@@ -229,6 +229,9 @@ describe("kb add anchors on the symbols that a note names", () => {
     writeFileSync(join(repo, "src/limits.ts"), "export const MAX_ROWS = 9;\nexport const MIN_ROWS = 1;\nexport const MAX_COLS = 4;\nexport const MIN_COLS = 1;\n");
     const many = add(store, repo, { title: "The limits are MAX_ROWS, MIN_ROWS, MAX_COLS and MIN_COLS", anchors: ["src/limits.ts"] }).json;
     expect(store.find(many.id)!.anchors).toEqual(["src/limits.ts"]);
+    writeFileSync(join(repo, "src/sum.ts"), "export function sum(all: number[]) {\n  const count = all.length;\n  return count;\n}\n");
+    const local = add(store, repo, { title: "Sum reads `count` first", anchors: ["src/sum.ts"] }).json;
+    expect(store.find(local.id)!.anchors).toEqual(["src/sum.ts"]);
     const narrow = add(store, repo, { title: "Rows go through appendAll", anchors: ["src/ledger.ts"] }).json.id as string;
     expect(store.find(narrow)!.anchors).toEqual(["src/ledger.ts#appendAll"]);
     // The note named the file before, so the whole file is what the writer wants now.

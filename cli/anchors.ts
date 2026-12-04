@@ -150,15 +150,18 @@ export function hashChanged(note: { anchors: string[]; anchor_hashes?: AnchorHas
 
 /**
  * A line that defines a name, in the languages kb sees most: a function, a class, a const, a type.
- * kb parses no language, so this is a word before the name at the start of a line.
+ * kb parses no language, so this is a word before the name at the start of a line. A function or a
+ * class may be indented, as a method is. A const, a let, a var or a type counts only at column 0,
+ * so a local inside a body is no symbol of the file.
  */
-const DEFINITION = /^\s*(?:(?:export|default|declare|async|pub(?:\([^)]*\))?|public|private|protected|static|abstract|readonly|final)\s+)*(?:function\*?|class|const|let|var|type|interface|enum|def|fn|func|struct|trait|module|namespace)\s+([A-Za-z_$][\w$]*)/;
+const DEFINITION = /^\s*(?:(?:export|default|declare|async|pub(?:\([^)]*\))?|public|private|protected|static|abstract|readonly|final)\s+)*(?:function\*?|class|interface|enum|def|fn|func|struct|trait|module|namespace)\s+([A-Za-z_$][\w$]*)/;
+const TOP_DEFINITION = /^(?:(?:export|declare)\s+)*(?:const|let|var|type)\s+([A-Za-z_$][\w$]*)/;
 
 /** The names that a text defines. */
 export function definedNames(text: string): Set<string> {
   const names = new Set<string>();
   for (const line of text.split("\n")) {
-    const name = DEFINITION.exec(line)?.[1];
+    const name = (DEFINITION.exec(line) ?? TOP_DEFINITION.exec(line))?.[1];
     if (name) names.add(name);
   }
   return names;
@@ -197,7 +200,7 @@ export interface Narrowed {
  * turned into `path#symbol`, one per symbol. An anchor on a symbol gives no mark for a change
  * elsewhere in the file: a comment, another function. A path in `keep` stays whole: the writer
  * gave it on purpose. A folder, a file that kb cannot read, and a file of which the text names no
- * symbol, or more than SYMBOLS_PER_FILE, stay as they are.
+ * symbol, more than SYMBOLS_PER_FILE, or only symbols the note already anchors, stay as they are.
  */
 export function narrowAnchors(anchors: string[], text: string, root: string, keep: ReadonlySet<string> = new Set(), read: AnchorReader = anchorReader()): { anchors: string[]; narrowed: Narrowed[] } {
   const named = namesInText(text);
@@ -209,11 +212,11 @@ export function narrowAnchors(anchors: string[], text: string, root: string, kee
     const full = symbol || keep.has(path) ? null : anchorFile(root, path);
     const content = full === null ? null : read(full);
     const defined = content === null ? [] : [...definedNames(content)].filter((name) => named.has(name) && hashText(content, name) !== null);
-    if (defined.length === 0 || defined.length > SYMBOLS_PER_FILE) {
+    const to = defined.map((name) => `${path}#${name}`).filter((each) => !anchors.includes(each) && !out.includes(each));
+    if (to.length === 0 || defined.length > SYMBOLS_PER_FILE) {
       out.push(anchor);
       continue;
     }
-    const to = defined.map((name) => `${path}#${name}`).filter((each) => !anchors.includes(each) && !out.includes(each));
     out.push(...to);
     narrowed.push({ from: anchor, to });
   }
