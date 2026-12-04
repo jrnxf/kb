@@ -221,9 +221,7 @@ const overLine = (hidden: number) => `${hidden} more index ${hidden === 1 ? "lin
  * only. `session` is the id of the session that starts, when there is one: it picks the arm.
  */
 export function buildContext(store: Store, repoPath: string, session?: string): ContextResult {
-  const start = startAt(store, repoPath, session);
-  if (start.movedFrom && start.context.scope) rememberHint(store, start.context.scope, start.movedFrom);
-  return start.context;
+  return startAt(store, repoPath, session).context;
 }
 
 /**
@@ -245,8 +243,6 @@ interface Start {
   /** The ids of the notes on a changed file. */
   changed: Set<string>;
   config: Config;
-  /** The other scope that the moved hint named, so a session start can record that it showed the hint. */
-  movedFrom: string | null;
 }
 
 function startAt(store: Store, repoPath: string, session?: string): Start {
@@ -275,8 +271,6 @@ interface Session {
   syncError: string | null;
   /** A line for each note that a sync merged, while its other copy is in the trash. */
   merged: string[];
-  /** When the repo has no notes, a line that names the scopes of the same repo name that have some. */
-  moved: string | null;
   charBudget: number;
   briefChars: number;
 }
@@ -284,7 +278,7 @@ interface Session {
 function startOf(store: Store, scope: string | null, root: string | null = null, session?: string): Start {
   const config = store.config();
   const none = new Set<string>();
-  if (!store.exists()) return { context: { ...EMPTY, scope }, ranked: [], changed: none, config, movedFrom: null };
+  if (!store.exists()) return { context: { ...EMPTY, scope }, ranked: [], changed: none, config };
   // HOLDBACK: a share of the sessions keeps the old policy. `kb budget` passes no session, so it shows the new one.
   const holdback = inHoldback(session, config.holdback);
 
@@ -292,11 +286,8 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
   const all = store.notes();
   const visible = all.filter((n) => !n.promoted_to && (n.scope === "global" || n.scope === scope));
   const syncError = store.syncError();
-  const hint = scope ? movedHint(all, scope, new Set([...scopesElsewhere(store, scope, root), ...shownHints(store, scope)])) : null;
-  const moved = hint?.text ?? null;
   const merged = mergedNotices(store);
-  const movedFrom = hint?.from ?? null;
-  if (visible.length === 0 && !syncError && !moved && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config, movedFrom };
+  if (visible.length === 0 && !syncError && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config };
 
   const ranked = rank(visible, lastActivity(store));
   const goneOf = new Map<string, string>();
@@ -312,8 +303,8 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
       else if (changedOf(note).length > 0) changed.add(note.id);
     }
   }
-  const laid: Session = { scope, ranked, goneOf, changed, syncError, merged, moved, charBudget: contextBudget(config.budgets.contextChars), briefChars: config.budgets.briefChars };
-  if (holdback) return { context: heldStart(laid), ranked, changed, config, movedFrom }; // HOLDBACK
+  const laid: Session = { scope, ranked, goneOf, changed, syncError, merged, charBudget: contextBudget(config.budgets.contextChars), briefChars: config.budgets.briefChars };
+  if (holdback) return { context: heldStart(laid), ranked, changed, config }; // HOLDBACK
 
   const context = newStart(laid);
   // Only global notes are hidden here. Which audit makes room? Lay out the global notes alone, as
@@ -322,41 +313,18 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
     const alone = newStart({ ...laid, scope: null, ranked: ranked.filter((n) => n.scope === "global"), goneOf: new Map(), changed: none });
     context.globalAudit = alone.hidden.length > 0;
   }
-  return { context, ranked, changed, config, movedFrom };
-}
-
-const HINTS = "moved-hints.json";
-
-function readHints(store: Store): Record<string, string[]> {
-  try {
-    return JSON.parse(readFileSync(store.statePath(HINTS), "utf8")) as Record<string, string[]>;
-  } catch {
-    return {};
-  }
-}
-
-/** The scopes that a session start named already for this scope. The hint shows once for each pair, so it can be ignored. */
-const shownHints = (store: Store, scope: string): string[] => readHints(store)[scope] ?? [];
-
-/** Record that the hint named `from` for `scope`. It is per machine and never committed. */
-function rememberHint(store: Store, scope: string, from: string): void {
-  try {
-    const seen = readHints(store);
-    writeAtomic(store.statePath(HINTS), `${JSON.stringify({ ...seen, [scope]: [...(seen[scope] ?? []), from] }, null, 2)}\n`);
-  } catch {
-    // the hint shows again at the next start, which costs nothing
-  }
+  return { context, ranked, changed, config };
 }
 
 /**
  * When no note that loads has the repo's scope, but another scope with the same repo name (the
- * last part of the id) has some, one line that names it and the move. The repo may have got a
- * remote, or its remote moved. It may also be another repo of that name, so kb moves nothing by
- * itself. The move goes only to a scope with a remote (an id with a "/"), never to a bare scope
- * that stands for no remote. `skip` holds the scopes that the line must not name: a scope that
- * another checkout uses, and a scope that the line named already.
+ * last part of the id) has some: that scope, how many notes it has, and the other such scopes.
+ * The repo may have got a remote, or its remote moved. It may also be another repo of that name,
+ * so kb moves nothing by itself: `kb status` lists the move for the user. The move goes only to a
+ * scope with a remote (an id with a "/"), never to a bare scope that stands for no remote.
+ * `skip` holds the scopes that must not be named, such as a scope that another checkout uses.
  */
-export function movedHint(notes: StoredNote[], scope: string, skip: ReadonlySet<string> = new Set()): { from: string; text: string } | null {
+export function movedHint(notes: StoredNote[], scope: string, skip: ReadonlySet<string> = new Set()): { from: string; notes: number; also: string[] } | null {
   const name = (id: string) => id.split("/").at(-1);
   // A promoted note loads from an instruction file, so it does not count as a note of the scope.
   const loads = notes.filter((n) => !n.promoted_to);
@@ -365,9 +333,13 @@ export function movedHint(notes: StoredNote[], scope: string, skip: ReadonlySet<
   for (const n of loads) if (n.scope !== "global" && n.scope !== scope && !skip.has(n.scope) && name(n.scope) === name(scope)) counts.set(n.scope, (counts.get(n.scope) ?? 0) + 1);
   const others = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   if (others.length === 0) return null;
-  const [top, n] = others[0]!;
-  const also = others.length > 1 ? ` (also ${others.slice(1, 3).map(([s]) => s).join(", ")}${others.length > 3 ? ", ..." : ""})` : "";
-  return { from: top, text: `No note has the scope ${scope}, but ${top} has ${n} ${n === 1 ? "note" : "notes"} and the same repo name${also}. If they belong to this repo, tell the user: \`kb scope move ${top} ${scope} --dry-run\` shows what moves, and with no --dry-run it moves them. This line shows once.` };
+  const [from, count] = others[0]!;
+  return { from, notes: count, also: others.slice(1).map(([id]) => id) };
+}
+
+/** `movedHint` for a repo, with the scopes that other checkouts of this machine use left out. */
+export function movedFor(store: Store, scope: string | null, root: string | null): ReturnType<typeof movedHint> {
+  return scope ? movedHint(store.notes(), scope, new Set(scopesElsewhere(store, scope, root))) : null;
 }
 
 const MERGED_LINES = 3;
@@ -377,7 +349,7 @@ const MERGED_LINES = 3;
  * index section of the notes listed, with a last line that counts the hidden ones. `goneIn` gives
  * what is gone from the notes shown.
  */
-function partsOf({ scope, goneOf, changed, syncError, merged, moved }: Session, line: (note: StoredNote) => string) {
+function partsOf({ scope, goneOf, changed, syncError, merged }: Session, line: (note: StoredNote) => string) {
   const goneIn = (shown: StoredNote[]): ContextResult["gone"] => (goneOf.size === 0 ? [] : shown.filter((n) => goneOf.has(n.id)).map((n) => ({ id: n.id, detail: goneOf.get(n.id)! })));
   const head = (shown: StoredNote[]): string[] => {
     const lines = [`# kb: saved knowledge for ${scope ?? "this machine"}`, FORMAT_LINE, SAVE_RULE];
@@ -386,7 +358,6 @@ function partsOf({ scope, goneOf, changed, syncError, merged, moved }: Session, 
     // A merged note is named while its other copy is in the trash.
     lines.push(...merged.slice(0, MERGED_LINES));
     if (merged.length > MERGED_LINES) lines.push(`kb sync merged ${merged.length - MERGED_LINES} more notes. \`kb list --trash\` shows each copy, with an id that ends in -conflict.`);
-    if (moved) lines.push(moved);
     // A note whose file or symbol is gone may be wrong now. The session checks it before it acts on it.
     const gone = goneIn(shown);
     if (gone.length > 0) {

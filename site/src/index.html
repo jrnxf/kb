@@ -223,7 +223,7 @@ The seed script inserts into tables that only the latest migration creates. On a
     <li class="turn ai"><span class="g" aria-hidden="true">●</span><div class="msg">
       <p>Then the session stays recoverable for 7 days. <b>Its transcript is still on disk, and kb has a record of it.</b></p>
       <div class="tool"><div class="h"><b>SessionStart</b><span class="args">next session</span><span class="ok">✓ 1 unsaved</span></div><div class="b"><pre class="wrap"><span class="c">SessionStart · kb</span>
-An earlier session here ended with no /kb:save.
+kb: 1 thing waits for you (kb status). You may pass this one line on to the user, and nothing more.
 
 <span class="c">you type</span>
 /kb:recover
@@ -231,7 +231,7 @@ An earlier session here ended with no /kb:save.
 <span class="i">Recovered the session of 2026-11-16 in ~/acme/shop</span> - 2 saved, 1 updated</pre></div></div>
       <div class="cmds">
         <div><b>at the end</b><span>A hook records each session that ends with no save: a /clear, an exit, or a headless run. A prompt after a save counts from that save on.</span></div>
-        <div><b>at the next start</b><span>I tell you in one line, once per day. A session too short to hold a lesson is forgotten.</span></div>
+        <div><b>at the next start</b><span>One line says it, once per day. <code>kb status</code> lists it with its command. A session too short to hold a lesson is forgotten.</span></div>
         <div><b>/kb:recover</b><span>A subagent reads what we said, and each tool call that failed. No output of a call that worked reaches it.</span></div>
         <div><b>the notes</b><span>Each one gets low confidence and the time the old session ended. So a later change to the code flags it.</span></div>
         <div><b>/kb:recover all</b><span>Sweeps every directory, at most 10 sessions per run.</span></div>

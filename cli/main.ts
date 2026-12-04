@@ -9,7 +9,7 @@ import { type ChangedLines, changedLines } from "./anchors.ts";
 import { openAudits, proposeAudit, readAudit } from "./audit.ts";
 import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
 import { rememberRepo, repoRoot } from "./repos.ts";
-import { buildBudget, buildContext, rank } from "./context.ts";
+import { buildBudget, buildContext, contextFor, rank } from "./context.ts";
 import { REPO_FILES, globalInstructions } from "./instructions.ts";
 import { MAX_NEIGHBORS, NOT_WRITTEN, type Neighbor, findNeighbors } from "./neighbors.ts";
 import { FORGET_WHYS, type ForgetWhy, type Logged, type NoteLog, VERDICTS, type Verdict, type Why, emptyNoteLog, idsWithHistory, lastActivity, logEvent, readLog, saysWorth, sessionOf, setActor, summarize } from "./log.ts";
@@ -20,11 +20,12 @@ import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
 import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, unsavedSession, unsavedSessions } from "./session.ts";
-import { CHANGED_LINES, CHANGED_MARK, changedAsk, changedUnknown, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
+import { CHANGED_LINES, CHANGED_MARK, cachedStaleCount, changedAsk, changedUnknown, changedSinceCheck, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { version, versionText } from "./version.ts";
+import { findItems, lastStart, renderStatus } from "../hooks/status.ts";
 import { afterWrite, asOfTime, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
@@ -88,6 +89,10 @@ const USAGE = `kb - a personal knowledge store for coding agents
   kb log [--session id] [--since days]   what the log of this machine says of each note: how often a
                                          session got it, opened it and judged it. With --session, the
                                          events of one session in time order. The log keeps 12 months
+  kb status [--repo .]                   what kb did by itself since the last session start, and what
+                                         waits for the user, each with the one command that does it or
+                                         takes it back. The session start gives one line of this, at
+                                         most once per day for a checkout
   kb unsaved [--repo .]                  sessions here that ended with no checkpoint, and their transcripts.
                                          Never the session that asks
   kb unsaved --all                       those of every directory, newest first, with the count per
@@ -825,6 +830,35 @@ function cmdUnsaved(store: Store, args: Args): Output {
   return { json: sessions, text };
 }
 
+/** The time that `kb status` may spend to measure the sessions that ended with no checkpoint. */
+const STATUS_BUDGET_MS = 5000;
+
+/** What kb did by itself since the last session start, and what waits for the user, each with its command. */
+function cmdStatus(store: Store, args: Args): Output {
+  if (args.positional.length > 0) throw new UsageError("usage: kb status [--repo .]");
+  const dir = resolve(String(args.flags.get("repo") ?? "."));
+  const repo = resolveRepo(dir, store, { record: false });
+  const since = store.exists() ? lastStart(store) : null;
+  const items = findItems({
+    store,
+    cwd: dir,
+    repo,
+    session: sessionOf(args.flags.get("session")),
+    projectDir: dir,
+    context: () => contextFor(store, repo.scope, repo.root),
+    // The count of a session start, when it is of today and of this commit. Else it is computed now.
+    staleNotes: () => {
+      if (!store.exists()) return null;
+      const cached = cachedStaleCount(store, repo.scope, repo.head);
+      return cached?.fresh ? cached.notes : findStale(store, dir).notes;
+    },
+    elsewhere: true,
+    budget: STATUS_BUDGET_MS,
+    since,
+  });
+  return { json: { since, items }, text: renderStatus(items, since) };
+}
+
 /**
  * Where the notes of an unsaved session go, for the session that recovers it.
  * `scope`: the repo id, "global" for a session outside any repo, or null when nobody knows it.
@@ -984,6 +1018,7 @@ const HANDLERS: Record<string, (store: Store, args: Args, json: boolean) => Outp
   instructions: cmdInstructions,
   saved: cmdSaved,
   unsaved: cmdUnsaved,
+  status: cmdStatus,
   serve: cmdServe,
   audit: (store, args) => cmdAudit(store, args, () => inputText(args, "audit propose")),
   sync: (store) => cmdSync(store),

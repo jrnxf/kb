@@ -254,6 +254,54 @@ export function recordRecovered(store: Store, session: string, id: string): bool
   });
 }
 
+/** A session that was compacted when it had saved nothing since its last save, or never saved. Per machine, in .state/. */
+export interface CompactedSession {
+  session: string;
+  cwd: string;
+  at: string;
+}
+
+const compactedPath = (store: Store, session: string) => store.statePath(`compacted-${safe(session)}.json`);
+
+/**
+ * Record that a session was compacted with knowledge that no save holds. Its earlier work now
+ * lives only in the summary. The mark goes when the session saves later, and after 7 days. Never throws.
+ */
+export function recordCompacted(store: Store, session: string, cwd: string, now = new Date()): void {
+  try {
+    store.ensure();
+    const entry: CompactedSession = { session, cwd, at: now.toISOString() };
+    writeAtomic(compactedPath(store, session), JSON.stringify(entry));
+  } catch {
+    // a store that cannot be written keeps no mark, and the session still starts
+  }
+}
+
+/** The sessions that were compacted and have not saved since, the oldest first. A save after the compaction ends the wait. */
+export function compactedSessions(store: Store): CompactedSession[] {
+  let names: string[];
+  try {
+    names = readdirSync(store.statePath(""));
+  } catch {
+    return [];
+  }
+  const found: CompactedSession[] = [];
+  for (const name of names) {
+    if (!name.startsWith("compacted-")) continue;
+    try {
+      const entry = JSON.parse(readFileSync(store.statePath(name), "utf8")) as CompactedSession;
+      if (typeof entry.session !== "string" || typeof entry.at !== "string" || typeof entry.cwd !== "string") continue;
+      const saved = savedAt(store, entry.session);
+      // An unreadable time of a save counts as a save: nothing says the compaction came after it.
+      if (saved !== null && !(Date.parse(saved) < Date.parse(entry.at))) continue;
+      found.push(entry);
+    } catch {
+      // a broken mark is not worth a failure
+    }
+  }
+  return found.sort((a, b) => a.at.localeCompare(b.at));
+}
+
 /** The file that claims one day (local time) for a directory or a fixed name, on this machine. */
 function claimPath(store: Store, dir: string, now: Date): string {
   const two = (n: number) => String(n).padStart(2, "0");
@@ -316,7 +364,7 @@ function dropOld(path: string): boolean {
 }
 
 /** The files that hold state of a session or of a day, which lose their value with age. */
-const AGES = /^(unsaved|live|saved|told)-/;
+const AGES = /^(unsaved|live|saved|told|compacted)-/;
 
 /**
  * Drop the mark of an unsaved session, and say in the log why: it is short, the user said so, it
@@ -395,7 +443,7 @@ export function allUnsaved(store: Store): UnsavedSession[] {
  * the repo around `cwd`, a session that ended anywhere in that checkout counts: a session can end
  * in a subdirectory and the next one start at the root.
  */
-export function endedHere(cwd: string, root: string | null = null): (entry: UnsavedSession) => boolean {
+export function endedHere(cwd: string, root: string | null = null): (entry: Pick<UnsavedSession, "cwd">) => boolean {
   const top = root && real(root);
   // Compare real paths: the hook gets the directory from Claude Code, the CLI from the shell, and
   // one of them can go through a link (/tmp on macOS).

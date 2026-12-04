@@ -235,12 +235,14 @@ function scanLog(store: Store, from: string, has?: string): Logged[] {
   return events.sort((a, b) => a.t.localeCompare(b.t));
 }
 
-/** The events in time order, of one session or from a start time on. A line that does not parse is skipped. */
-export function readLog(store: Store, filter: { since?: Date; session?: string } = {}): Logged[] {
+/** The events in time order, of one session, of one kind, or from a start time on. A line that does not parse is skipped. */
+export function readLog(store: Store, filter: { since?: Date; session?: string; ev?: Logged["ev"] } = {}): Logged[] {
   const from = filter.since ? stamp(filter.since) : "";
-  if (filter.session === undefined) return scanLog(store, from);
+  const ofKind = (event: Logged) => filter.ev === undefined || event.ev === filter.ev;
+  // A line holds its kind as JSON text, so a line of another kind is not even parsed.
+  if (filter.session === undefined) return scanLog(store, from, filter.ev ? `"ev":"${filter.ev}"` : undefined).filter(ofKind);
   // A line holds its session id as JSON text. Only a line with that text can belong to the session.
-  return scanLog(store, from, JSON.stringify(filter.session).slice(1, -1)).filter((event) => event.session === filter.session);
+  return scanLog(store, from, JSON.stringify(filter.session).slice(1, -1)).filter((event) => event.session === filter.session && ofKind(event));
 }
 
 // ---- summary ----
