@@ -165,7 +165,7 @@ export const DIR_MODE = 0o700;
 export const FILE_MODE = 0o600;
 
 /** Write a file in one step. It and any folder made for it are for the user alone. */
-export function writeAtomic(path: string, content: string, mode: number = FILE_MODE): void {
+export function writeAtomic(path: string, content: string | Uint8Array, mode: number = FILE_MODE): void {
   mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
   const temp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   writeFileSync(temp, content, { mode });

@@ -163,9 +163,10 @@ export function setActor(who: () => Who): void {
 /**
  * Append events to the log, each with the time `t`. It never throws, and it does one small append:
  * a hook and a read command must not fail or wait for the log. Sessions that append at the same
- * time each add whole lines. Returns false when nothing was written.
+ * time each add whole lines. Returns false when nothing was written. `failed` gets the error of
+ * an append that failed, for a caller that must tell the user.
  */
-export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date = new Date()): boolean {
+export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date = new Date(), failed?: (error: unknown) => void): boolean {
   try {
     const list = Array.isArray(events) ? events : [events];
     // A log must not create a store: only a command that writes a note does.
@@ -184,13 +185,14 @@ export function logEvent(store: Store, events: LogEvent | LogEvent[], now: Date 
     try {
       appendFileSync(path, text, { mode: FILE_MODE });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       store.ensure(); // keeps .state/ out of git in a store made by an older version
       mkdirSync(logDir(store), { recursive: true, mode: DIR_MODE });
       appendFileSync(path, text, { mode: FILE_MODE });
     }
     return true;
-  } catch {
+  } catch (error) {
+    failed?.(error);
     return false;
   }
 }
@@ -272,6 +274,36 @@ export function logEnd(store: Store): LogMark {
   } catch {
     return { file, at: 0 };
   }
+}
+
+/**
+ * The place before the first event of kind `ev` at or after `since`, or null when the log has
+ * none. A start with no earlier window counts from there, so a first action in a new store is
+ * still reported.
+ */
+export function markBeforeFirst(store: Store, ev: Logged["ev"], since: Date): LogMark | null {
+  const from = stamp(since);
+  for (const file of logFiles(store)) {
+    if (file.slice(0, 7) < from.slice(0, 7)) continue; // a monthly file from before `since`
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(join(logDir(store), file));
+    } catch {
+      continue;
+    }
+    let at = 0;
+    while (at < bytes.length) {
+      const newline = bytes.indexOf(10, at);
+      if (newline === -1) break; // an append in flight belongs to the next window
+      const line = bytes.subarray(at, newline).toString("utf8");
+      if (line.includes(`"ev":"${ev}"`)) {
+        const event = parseLine(line);
+        if (event && event.ev === ev && event.t >= from) return { file, at, sig: sigAt(bytes, at) };
+      }
+      at = newline + 1;
+    }
+  }
+  return null;
 }
 
 /** True when the place is where the file says it is: the file still has the bytes that the place saw. */

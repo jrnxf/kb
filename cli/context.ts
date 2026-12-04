@@ -206,10 +206,13 @@ export function briefBlock(note: Pick<StoredNote, "id" | "kind" | "title" | "bod
  */
 const loadsAtTrigger = (note: StoredNote) => note.scope === "global" && note.kind !== "open-work" && readTriggers(note.triggers).length > 0;
 
-function pointer(triggerOnly: number): string {
+/** The part of the pointer on the notes that kb saved by itself (Note.unconfirmed). Both arms print it. */
+const unconfirmedPart = (unconfirmed: number) => (unconfirmed === 1 ? "1 note that kb saved by itself loads only at its trigger or file until a helped verdict confirms it. " : unconfirmed > 1 ? `${unconfirmed} notes that kb saved by itself load only at their trigger or file until a helped verdict confirms them. ` : "");
+
+function pointer(triggerOnly: number, unconfirmed: number): string {
   const one = triggerOnly === 1;
   const at = triggerOnly > 0 ? `${triggerOnly} more global ${one ? "note loads" : "notes load"} only at ${one ? "its" : "their"} trigger, a command or an error. ` : "";
-  return `${at}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
+  return `${at}${unconfirmedPart(unconfirmed)}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
 }
 
 /** Under the heading of an index that has a line with "changed". A title in the index reads as a fact, so the line says what the word means. */
@@ -275,6 +278,8 @@ interface Session {
   merged: string[];
   charBudget: number;
   briefChars: number;
+  /** Notes of the session that kb wrote by itself and no person confirmed (Note.unconfirmed). They are not in `ranked`. */
+  unconfirmed: number;
 }
 
 function startOf(store: Store, scope: string | null, root: string | null = null, session?: string): Start {
@@ -286,10 +291,13 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
 
   // A promoted note loads from the instruction file that holds it now, so it is not here too.
   const all = store.notes();
-  const visible = all.filter((n) => !n.promoted_to && (n.scope === "global" || n.scope === scope));
+  const own = all.filter((n) => !n.promoted_to && (n.scope === "global" || n.scope === scope));
+  // A note that no person read is in no index: it loads only at its trigger or file, and in a search.
+  const visible = own.filter((n) => !n.unconfirmed);
+  const unconfirmed = own.length - visible.length;
   const syncError = store.syncError();
   const merged = mergedNotices(store);
-  if (visible.length === 0 && !syncError && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config };
+  if (own.length === 0 && !syncError && merged.length === 0) return { context: { ...EMPTY, scope, holdback }, ranked: [], changed: none, config };
 
   const ranked = rank(visible, lastActivity(store));
   const goneOf = new Map<string, string>();
@@ -305,7 +313,7 @@ function startOf(store: Store, scope: string | null, root: string | null = null,
       else if (changedOf(note).length > 0) changed.add(note.id);
     }
   }
-  const laid: Session = { scope, ranked, goneOf, changed, syncError, merged, charBudget: contextBudget(config.budgets.contextChars), briefChars: config.budgets.briefChars };
+  const laid: Session = { scope, ranked, goneOf, changed, syncError, merged, charBudget: contextBudget(config.budgets.contextChars), briefChars: config.budgets.briefChars, unconfirmed };
   if (holdback) return { context: heldStart(laid), ranked, changed, config }; // HOLDBACK
 
   const context = newStart(laid);
@@ -457,7 +465,7 @@ function newStart(session: Session): ContextResult {
     lines.push(...index(listed, hidden.length));
     if (sizes) Object.assign(sizes, { briefs: size(lines, briefsFrom, indexFrom), index: size(lines, indexFrom, lines.length) });
     lines.push("");
-    if (ranked.length > 0) lines.push(pointer(triggerOnly.length));
+    if (ranked.length > 0 || session.unconfirmed > 0) lines.push(pointer(triggerOnly.length, session.unconfirmed));
     return `${lines.join("\n")}\n`;
   };
 
@@ -526,7 +534,7 @@ function newStart(session: Session): ContextResult {
 /** HOLDBACK: a start of the arm. The old policy picks the notes and builds the text, with the fixed text and the index lines of today. */
 function heldStart(session: Session): ContextResult {
   const { goneIn, head, index } = partsOf(session, (note) => indexLine(note, session.changed.has(note.id)));
-  const old = oldStart(session.ranked, session.scope !== null, { head, index }, session.charBudget);
+  const old = oldStart(session.ranked, session.scope !== null, { head, index }, session.charBudget, unconfirmedPart(session.unconfirmed));
   return {
     text: old.text,
     scope: session.scope,

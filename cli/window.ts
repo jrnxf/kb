@@ -16,7 +16,7 @@
 
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { type LogMark, logEnd } from "./log.ts";
+import { type LogMark, logEnd, markBeforeFirst } from "./log.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
 
 /** A stretch of the log, from one place to another. */
@@ -30,7 +30,7 @@ export interface Window {
   /**
    * The stretches that this window counts, oldest first. The last one ends where the window was
    * opened. Earlier ones are stretches that an earlier start gave back. With no earlier start in
-   * the checkout there is no stretch: nothing to count from.
+   * the checkout, the one stretch starts at the first `did` event of the last FIRST_MS, or there is none.
    */
   stretches: Stretch[];
   /** The time of the start that began the window before it, or null when there was none. */
@@ -70,6 +70,8 @@ const REACH_MS = 40 * 86_400_000;
 /** A hook is killed after 5 seconds, so a reservation that is older than this has no owner. */
 const PENDING_MS = 30_000;
 const MAX_STRETCHES = 50;
+/** How far back the first window of a checkout looks for what kb did by itself. */
+const FIRST_MS = 7 * 86_400_000;
 const statePath = (store: Store) => store.statePath("digest-windows.json");
 
 const isMark = (value: unknown): value is LogMark => typeof value === "object" && value !== null && typeof (value as LogMark).file === "string" && typeof (value as LogMark).at === "number";
@@ -145,7 +147,10 @@ export function openWindow(store: Store, checkout: string, session: string | und
             for (const entry of [...reach.open]) if (!alive(entry.pid) || now.getTime() - Date.parse(entry.window.at) > PENDING_MS) release(state, reach, entry);
           }
           const end = logEnd(store);
-          const stretches = reach ? [...reach.carry.stretches, { from: reach.cursor, to: end }].slice(-MAX_STRETCHES) : [];
+          // With no earlier window, the count starts at the first thing kb did by itself in the last
+          // week, so the first save of a new store is still reported.
+          const first = reach ? null : markBeforeFirst(store, "did", new Date(now.getTime() - FIRST_MS));
+          const stretches = reach ? [...reach.carry.stretches, { from: reach.cursor, to: end }].slice(-MAX_STRETCHES) : first ? [{ from: first, to: end }] : [];
           const since = reach ? (reach.carry.stretches.length > 0 ? reach.carry.since : null) ?? reach.at : null;
           const window: Window = { id: randomBytes(8).toString("hex"), stretches, since, at: now.toISOString() };
           state.checkouts[checkout] = { cursor: end, at: window.at, latest: window, open: [...(reach?.open ?? []), { window, pid }], carry: { stretches: [], since: null } };

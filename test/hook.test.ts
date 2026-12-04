@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, closeSync, copyFileSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { SAVE_RULE } from "../cli/context.ts";
-import { CHECKPOINT_RULE } from "../hooks/checkpoint-rule.ts";
+import { CHECKPOINT_RULE, COMPACTED_RULE } from "../hooks/checkpoint-rule.ts";
 import { RUN_ENV } from "../cli/audit-run.ts";
 import { rememberRepo } from "../cli/repos.ts";
 import { forgetUnsaved, isLive, privateDir, pruneMemoryBackups, isSaved, markSaved, recordRecovered, recordWorth, recordUnsaved, unsavedSession } from "../cli/session.ts";
@@ -330,15 +330,15 @@ describe("SessionStart hook", () => {
     expect(first.stdout).toContain("\n- repo-note [gotcha]");
   });
 
-  test("the rule to suggest a checkpoint comes only to a session with a person there", () => {
+  test("the rule to save by itself comes only to a session with a person there", () => {
     const store = tempStore();
     putNote(store, { id: "g" });
     const repo = tempRepo();
     expect(runHook({ home: store.home, stdin: input(repo) }).stdout).toContain(`${SAVE_RULE}\n${CHECKPOINT_RULE}\n`);
     // A headless run has nobody to read it, and a subagent does not end the session.
-    for (const entrypoint of ["sdk-cli", "sdk-ts"]) expect(runHook({ home: store.home, stdin: input(repo), env: { CLAUDE_CODE_ENTRYPOINT: entrypoint } }).stdout).not.toContain("Good time to /kb:clear");
+    for (const entrypoint of ["sdk-cli", "sdk-ts"]) expect(runHook({ home: store.home, stdin: input(repo), env: { CLAUDE_CODE_ENTRYPOINT: entrypoint } }).stdout).not.toContain(CHECKPOINT_RULE);
     const sub = JSON.stringify({ ...JSON.parse(input(repo)), agent_id: "a1" });
-    expect(runHook({ home: store.home, stdin: sub }).stdout).not.toContain("Good time to /kb:clear");
+    expect(runHook({ home: store.home, stdin: sub }).stdout).not.toContain(CHECKPOINT_RULE);
   });
 
   test("stays under the 10,000 character limit at the largest budget, with the digest line", () => {
@@ -1834,13 +1834,19 @@ describe("session notices", () => {
     expect(runHook({ home: store.home, stdin: startInput(repo, "startup") }).stdout).toStartWith(`${SAVING}\n${NOTICE}`);
   });
 
-  test("a compaction with no /kb:save after it waits for the user, and the agent hears no sentence about it", () => {
+  test("a compaction with no /kb:save after it tells the agent to save by itself, and waits for the user too", () => {
     const store = tempStore();
     const repo = tempRepo();
     putNote(store, { id: "g" });
     const wait = "was compacted with no /kb:save after. What came before lives only in the summary.\n  do it: /kb:save, in that session\n";
     const out = runHook({ home: store.home, stdin: startInput(repo, "compact", "s1") }).stdout;
-    expect(out).not.toContain("compacted");
+    expect(out).toContain(`\n${COMPACTED_RULE}\n`);
+    expect(out).not.toMatch(/tell the user|ask the user/i);
+    // A headless run and a subagent do not save by themselves. Another directory keeps their waits apart.
+    const away = tempRepo();
+    expect(runHook({ home: store.home, stdin: startInput(away, "compact", "h1"), env: { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } }).stdout).not.toContain(COMPACTED_RULE);
+    const sub = JSON.stringify({ ...JSON.parse(startInput(away, "compact", "a1")), agent_id: "a1" });
+    expect(runHook({ home: store.home, stdin: sub }).stdout).not.toContain(COMPACTED_RULE);
     expect(out).not.toContain(LINE);
     expect(status(store, repo)).toContain(`1 session here ${wait}`);
     // The next start of the day says that something waits, once.

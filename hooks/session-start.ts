@@ -14,9 +14,9 @@ import { Store } from "../cli/store.ts";
 import { detached, kickSync } from "../cli/sync.ts";
 import { type Window, openWindow, settle } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
-import { CHECKPOINT_RULE } from "./checkpoint-rule.ts";
+import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
-import { promptAfter } from "./transcript.ts";
+import { workAfter } from "./transcript.ts";
 
 /** Claude Code shows SessionStart output above 10,000 characters as a file preview. */
 const OUTPUT_LIMIT = 9900;
@@ -57,7 +57,7 @@ try {
   const repo = resolveRepo(cwd, store);
   const projectDir = process.env.CLAUDE_PROJECT_DIR || repo.root || cwd;
   if (!autoMemoryOn(process.env, projectDir)) rules = SAVE_RULE;
-  // Nobody reads the line in a headless run, and a subagent does not end the session.
+  // A save by itself is for a session that a person watches: not a headless run, and not a subagent, which does not end the session.
   if (attended() && !input.agent_id) rules = rules.replace(SAVE_RULE, `${SAVE_RULE}\n${CHECKPOINT_RULE}`);
   // The notes a trigger loaded before a compaction or a /clear are gone from the context, so they may load again.
   if (input.source === "compact" || input.source === "clear") forgetSeen(store, input.session_id);
@@ -67,6 +67,8 @@ try {
   const session = typeof input.session_id === "string" && !input.agent_id ? input.session_id : undefined;
   const fresh = (input.source === "startup" || input.source === "clear") && !input.agent_id && attended();
 
+  // True after a compaction that came after the last save of the session.
+  let behind = false;
   if (store.exists()) {
     // A session that ended with no checkpoint and starts again is live: the user resumed it. Its
     // record goes, so no other session recovers it while it works. Its next end records it again.
@@ -76,8 +78,12 @@ try {
       // A checkpoint before the compaction saves only what came before it. What it did not save
       // now lives only in the summary, so `kb status` lists the session until it saves again.
       const at = savedAt(store, session);
-      const went = at !== null && typeof input.transcript_path === "string" && promptAfter(input.transcript_path, at) !== null;
-      if (at === null || went) recordCompacted(store, session, cwd);
+      // A prompt of the user or a tool call that is not kb is new work, which the save did not hold.
+      const went = at !== null && typeof input.transcript_path === "string" && workAfter(input.transcript_path, at) === true;
+      if (at === null || went) {
+        recordCompacted(store, session, cwd);
+        behind = true;
+      }
     }
   }
 
@@ -101,6 +107,8 @@ try {
   // The claim is a file made with "wx", so of two sessions that start together only one gets it.
   const head = text ? text.replace(SAVE_RULE, rules) : rulesOnly();
   let output = head;
+  // After a compaction the agent saves by itself, as it does at a breakpoint: never in a headless run or a subagent.
+  if (behind && attended() && !input.agent_id && head.length + COMPACTED_RULE.length + 2 <= OUTPUT_LIMIT) output = `${head}\n${COMPACTED_RULE}\n`;
   let window: Window | null = null;
   let key = "";
   let didItems = 0;
