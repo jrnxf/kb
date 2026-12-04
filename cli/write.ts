@@ -314,7 +314,7 @@ export function moveScope(store: Store, from: string, to: string, dryRun = false
 }
 
 /** Remove the folders that a move left empty, up to the root. Git keeps no empty folder, so they would differ per machine. */
-function pruneEmpty(dir: string, root: string): void {
+export function pruneEmpty(dir: string, root: string): void {
   for (let at = dir; at.startsWith(`${root}/`); at = dirname(at)) {
     try {
       if (readdirSync(at).length > 0) return;

@@ -135,6 +135,8 @@ export interface AuditResult {
   requests: { id: string; request: string }[];
   /** Notes whose rule moved to an instruction file. An audit applied by an older kb has no list. */
   promoted?: string[];
+  /** The id of this Apply. The page sends it with an undo, so a page that shows an older Apply cannot take back a newer one. */
+  applyId?: string;
   /** True while `kb audit undo` can take this Apply back: the page shows its Undo button. */
   undoable?: boolean;
   /** Set once the Apply was taken back. */
@@ -146,6 +148,8 @@ export interface AuditUndone {
   at: string;
   /** The notes that the Apply changed and the undo put back. */
   notes: string[];
+  /** Notes that the Apply changed and that are gone from the store now, such as a rewritten note that the user deleted. The undo leaves them. */
+  gone?: string[];
   /** The rule lines that Apply added to an instruction file: `removed` are out of it, `left` were not in it any more, so kb left them. */
   instructions?: { file: string; removed: number; left: number };
 }

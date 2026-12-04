@@ -129,9 +129,9 @@ export function kbHome(): string {
   return resolve(process.env.KB_HOME || join(userHome(), ".kb"));
 }
 
-export function git(cwd: string, ...args: string[]): { ok: boolean; out: string } {
+export function git(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
   const result = gitRaw(cwd, ...args);
-  return { ok: result.ok, out: result.out.trim() };
+  return { ok: result.ok, out: result.out.trim(), err: result.err.trim() };
 }
 
 /**
@@ -149,14 +149,14 @@ export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boo
   }
 }
 
-/** git with its output as git wrote it, for output where a leading space counts. */
-function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string } {
+/** git with its output as git wrote it, for output where a leading space counts. `err` is what git said on stderr, such as the answer of a hook. */
+function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string; err: string } {
   try {
     // Bun gives a child the environment of the start without `env`, so a change to process.env would not reach git.
     const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env });
-    return { ok: result.exitCode === 0, out: result.stdout.toString() };
+    return { ok: result.exitCode === 0, out: result.stdout.toString(), err: result.stderr.toString() };
   } catch {
-    return { ok: false, out: "" };
+    return { ok: false, out: "", err: "" };
   }
 }
 
@@ -615,36 +615,47 @@ export class Store {
    * was made.
    */
   commit(message: string, options: { all?: boolean } = {}): boolean {
+    return this.tryCommit(message, options).committed;
+  }
+
+  /**
+   * Like `commit`, and it says why when git refuses (a hook, a lock), so a caller that needs the
+   * commit can put its files back. `committed` is false, with no `error`, when there was nothing to
+   * commit or the store does not commit.
+   */
+  tryCommit(message: string, options: { all?: boolean } = {}): { committed: boolean; error?: string } {
     if (!this.isGitRepo() || !this.config().autocommit) {
       this.touched.clear();
-      return false;
+      return { committed: false };
     }
     // A path leaves the set only after a commit that took it, so a lock timeout keeps it for the next one.
     // .gitignore is written by kb alone, and a command that does not commit (a read that ran ensure()) may have changed it.
     const touched = [...new Set([...this.touched, ".gitignore"])];
     try {
       return (
-        this.withGitLock(() => {
+        this.withGitLock((): { committed: boolean; error?: string } => {
           // isGitRepo() looks for .git in the store itself, so the store is the repo root and git's paths are relative to it.
           // Only the paths that changed: a path that was made and removed again is not a pathspec git knows.
           const status = gitRaw(this.home, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...(options.all ? ["."] : touched.map((path) => `:(literal)${path}`)));
-          if (!status.ok) return false;
-          const changed = status.out.split("\0").filter(Boolean).map((entry) => entry.slice(3));
+          if (!status.ok) return { committed: false, error: status.err.trim() || "git status failed" };
+          const changed = status.out.split(" ").filter(Boolean).map((entry) => entry.slice(3));
           if (changed.length > 0) {
             const paths = changed.map((path) => `:(literal)${path}`);
-            if (!git(this.home, "add", "-A", "--", ...paths).ok) return false;
+            const added = git(this.home, "add", "-A", "--", ...paths);
+            if (!added.ok) return { committed: false, error: added.err || added.out || "git add failed" };
             // A machine with no git identity still keeps its history.
             const who = git(this.home, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"];
-            if (!git(this.home, ...who, "commit", "-q", "-m", message, "--", ...paths).ok) return false;
+            const made = git(this.home, ...who, "commit", "-q", "-m", message, "--", ...paths);
+            if (!made.ok) return { committed: false, error: [made.out, made.err].filter(Boolean).join("\n") || "git commit failed" };
           }
           for (const path of touched) this.touched.delete(path);
-          return changed.length > 0;
-        }) ?? false
+          return { committed: changed.length > 0 };
+        }) ?? { committed: false, error: "a write holds the store's git lock" }
       );
     } catch (error) {
       // The note is saved already: a store that git cannot lock must not fail the write.
       process.stderr.write(`kb: warning: could not commit to the store's git history (${(error as Error).message})\n`);
-      return false;
+      return { committed: false, error: (error as Error).message };
     }
   }
 

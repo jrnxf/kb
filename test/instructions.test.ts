@@ -89,4 +89,20 @@ describe("unsplice", () => {
     const moved = `# Intro\n\n- Never use X.\n\n${after}`;
     expect(unsplice(moved, [splice])).toEqual({ content: moved, undone: 0, left: 1 });
   });
+
+  test("a rule line that was edited in part, or that the file holds twice, stays", () => {
+    const after = insertRule(FILE, "- Never use X.", "style").content;
+    const splice = spliceOf(FILE, after);
+    const edited = after.replace("- Never use X.", "- Never use X or Y.");
+    expect(unsplice(edited, [splice])).toEqual({ content: edited, undone: 0, left: 1 });
+    // A line that only contains the rule is not the rule.
+    const longer = after.replace("- Never use X.", "- Never use X. Ever.");
+    expect(unsplice(longer, [splice])).toEqual({ content: longer, undone: 0, left: 1 });
+  });
+
+  test("the line endings of the file stay", () => {
+    const crlf = FILE.replace(/\n/g, "\r\n");
+    const after = insertRule(crlf, "- Never use X.", "style").content;
+    expect(unsplice(after, [spliceOf(crlf, after)]).content).toBe(crlf);
+  });
 });

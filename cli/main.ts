@@ -83,9 +83,12 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          file. Without --file, the JSON comes from stdin
   kb audit status [--repo .]             where the audit of this scope stands, and the notes the user
                                          sent back for a rewrite
-  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it: one
-                                         new commit in the store, and the rules the Apply added to an
-                                         instruction file taken out. A second undo says there is none
+  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it: each
+                                         note it changed goes back, a later edit of another part of a
+                                         note stays, and one new commit holds it. The rules the Apply
+                                         added to an instruction file come out. An edit that overlaps
+                                         stops the undo and changes nothing. A second undo says there
+                                         is none
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds

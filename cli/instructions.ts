@@ -229,34 +229,40 @@ export function insertRule(content: string, rule: string, section?: string, cont
   return { content: out.join(""), above: lines.slice(Math.max(0, at - context), at), added: block };
 }
 
-/** One change to a file as a splice: `inserted` took the place of `removed`, `at` characters from the start. */
+/** One change to a file as a splice: whole lines, each with its own line end. `inserted` took the place of `removed`. */
 export interface Splice {
-  at: number;
-  removed: string;
-  inserted: string;
+  removed: string[];
+  inserted: string[];
 }
 
-/** The one splice that turns `before` into `after`: what is left once the text both share at each end is cut off. */
+/** The lines of a text, each with its line end, so the lines joined again are the text. */
+const linesOf = (text: string): string[] => text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
+/** The one splice that turns `before` into `after`: the lines in the middle, once the lines both share at each end are cut off. */
 export function spliceOf(before: string, after: string): Splice {
+  const a = linesOf(before);
+  const b = linesOf(after);
   let start = 0;
-  while (start < before.length && start < after.length && before[start] === after[start]) start++;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let end = 0;
-  while (end < before.length - start && end < after.length - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
-  return { at: start, removed: before.slice(start, before.length - end), inserted: after.slice(start, after.length - end) };
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  return { removed: a.slice(start, a.length - end), inserted: b.slice(start, b.length - end) };
 }
 
 /**
- * Take the splices back, the last one first. A splice goes only where its text is still in the file,
- * at its own place or else at the one other place that has the text. An edit around it does not
- * stop it. `left` counts the splices whose text is gone, or is at more than one other place.
+ * Take the splices back, the last one first. A splice goes only where all of its inserted lines are
+ * still in the file, whole and unchanged, one after the other, and only when that is the one place
+ * in the file that has them. `left` counts the splices that did not go: an edited line, a line that
+ * went, or lines that the file has twice.
  */
 export function unsplice(content: string, splices: Splice[]): { content: string; undone: number; left: number } {
   let undone = 0;
-  for (const { at, removed, inserted } of [...splices].reverse()) {
-    const once = content.indexOf(inserted) === content.lastIndexOf(inserted);
-    const place = content.startsWith(inserted, at) ? at : once ? content.indexOf(inserted) : -1;
-    if (inserted === "" || place === -1) continue;
-    content = content.slice(0, place) + removed + content.slice(place + inserted.length);
+  for (const { removed, inserted } of [...splices].reverse()) {
+    const lines = linesOf(content);
+    const at: number[] = [];
+    if (inserted.length > 0) for (let i = 0; i + inserted.length <= lines.length; i++) if (inserted.every((line, j) => lines[i + j] === line)) at.push(i);
+    if (at.length !== 1) continue;
+    content = [...lines.slice(0, at[0]), ...removed, ...lines.slice(at[0]! + inserted.length)].join("");
     undone++;
   }
   return { content, undone, left: splices.length - undone };

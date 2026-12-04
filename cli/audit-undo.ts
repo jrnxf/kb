@@ -1,146 +1,234 @@
-// `kb audit undo`: take back the last Apply of a scope. The Apply made one commit in the store, so the
-// undo is one revert commit, which can be undone too. The Apply may also have added lines to an
-// instruction file. The store's git does not hold that file, so the audit recorded the lines, and
-// the undo takes them out again.
+// `kb audit undo`: take back the last Apply of a scope. The Apply kept a receipt: for each note it
+// changed, the file before and after. The undo does not look in the store's history for the Apply,
+// because a sync can squash or rewrite that commit. It works per note, in memory first.
 //
-// A later change to a note the Apply changed can stop the undo. kb takes the merge git makes and
-// nothing more: when git finds a conflict in a note, the undo stops, the store is as it was, and the
-// error names the notes. kb never picks a side for a note. Only the lines of a note's last check
-// differ: every kb write of a note sets them, so the later check stays, and git merges the rest.
+// For each note, kb takes a three-way merge of text: the note as it is now, with the text after the
+// Apply as the base and the text before the Apply as the other side. A later edit in another part of
+// the note merges. An overlapping edit stops the undo with an error that names the notes, and
+// nothing is written. kb never picks a side. Only the lines of a note's last check can differ in
+// both versions: every kb write sets them, so the later check stays.
+//
+// When every note merges, kb writes all of them and the instruction file, and makes one commit of
+// only those paths. When the commit fails, every file goes back as it was, and the receipt stays,
+// so the undo can run again. The receipt counts as used only after the commit exists.
 
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, accessSync, constants } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { canUndo, findApplyCommit, readAll, writeAll } from "./audit.ts";
+import { type AppliedNote, canUndo, readAll, writeAll } from "./audit.ts";
 import { unsplice } from "./instructions.ts";
+import { rollUp } from "./log.ts";
 import { KbError, type Note, parseNote, serializeNote } from "./note.ts";
-import { type Store, git } from "./store.ts";
+import { clearStaleCache } from "./stale.ts";
+import { type Store, git, writeAtomic } from "./store.ts";
+import { kickSync } from "./sync.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
-import { afterWrite, logWrites, nowIso } from "./write.ts";
+import { logWrites, nowIso } from "./write.ts";
 
-/** A path of the store that holds a note. Every other file an Apply commits is generated, so a revert never takes it back. */
-const isNote = (path: string) => path.startsWith("notes/") || path.startsWith("trash/");
+/** The page asked to undo an Apply that is not the last one of the scope. The server answers 409. */
+export class StaleApplyError extends KbError {}
 
 /** The lines that say when and at what commit a note was last checked. The Apply sets them, and so does every later kb write of the note. */
 const CHECK = ["last_verified", "verified_at_commit", "anchor_hashes"] as const;
 
-/**
- * Merge a note in conflict again, with the check of the later write in all three versions. The
- * later write checked the note after the Apply, so its check stays. Returns false when the rest of
- * the note still conflicts, or when the conflict is not in the check lines.
- */
-function mergeKeepingCheck(store: Store, path: string): boolean {
-  let base: Note, ours: Note, theirs: Note;
-  try {
-    // A revert stages the Apply as 1, HEAD as 2 and the state before the Apply as 3.
-    [base, ours, theirs] = [1, 2, 3].map((stage) => {
-      const shown = git(store.home, "show", `:${stage}:${path}`);
-      if (!shown.ok) throw new KbError(`no stage ${stage}`);
-      return parseNote(shown.out);
-    }) as [Note, Note, Note];
-  } catch {
-    return false;
-  }
-  const later = CHECK.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
-  if (later.length === 0) return false;
-  const withLater = (note: Note): Note => ({ ...note, ...Object.fromEntries(later.map((key) => [key, ours[key]])) });
+/** The state of git that stops an undo: a merge, a rebase or a revert that waits for the user. */
+const OPERATIONS = ["MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply"];
+
+/** A merge of three texts with `git merge-file`. Returns the merged text, or undefined when the changes overlap. */
+function merge3(store: Store, current: string, base: string, other: string): string | undefined {
   const dir = mkdtempSync(join(tmpdir(), "kb-undo-"));
   try {
-    const [current, original, other] = ["ours", "base", "theirs"].map((name) => join(dir, name));
-    writeFileSync(current!, serializeNote(ours));
-    writeFileSync(original!, serializeNote(withLater(base)));
-    writeFileSync(other!, serializeNote(withLater(theirs)));
-    if (!git(store.home, "merge-file", current!, original!, other!).ok) return false;
-    writeFileSync(join(store.home, path), readFileSync(current!));
+    const [a, b, c] = ["current", "base", "other"].map((name) => join(dir, name)) as [string, string, string];
+    writeFileSync(a, current);
+    writeFileSync(b, base);
+    writeFileSync(c, other);
+    const merged = Bun.spawnSync(["git", "-C", store.home, "merge-file", "-p", a, b, c], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env });
+    return merged.exitCode === 0 ? merged.stdout.toString() : undefined;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  return git(store.home, "add", "--", `:(literal)${path}`).ok;
 }
 
-export function undoAudit(store: Store, scope: string): UndoOutcome {
+/**
+ * The text that the undo writes for a note, or undefined when the changes overlap. A later check of
+ * the note stays: when only the check lines make the conflict, the merge runs again with the later
+ * check in all three texts.
+ */
+function mergeNote(store: Store, current: string, applied: AppliedNote): string | undefined {
+  if (current === applied.before.text) return current;
+  if (current === applied.after.text) return applied.before.text;
+  const plain = merge3(store, current, applied.after.text, applied.before.text);
+  if (plain !== undefined) return plain;
+  let ours: Note, base: Note, other: Note;
+  try {
+    [ours, base, other] = [current, applied.after.text, applied.before.text].map((text) => parseNote(text)) as [Note, Note, Note];
+  } catch {
+    return undefined;
+  }
+  const later = CHECK.filter((key) => !isDeepStrictEqual(ours[key], base[key]));
+  if (later.length === 0) return undefined;
+  const withLater = (note: Note): string => serializeNote({ ...note, ...Object.fromEntries(later.map((key) => [key, ours[key]])) });
+  return merge3(store, serializeNote(ours), withLater(base), withLater(other));
+}
+
+/** The path of the same note in the other of notes/ and trash/. */
+const swapFolder = (path: string) => (path.startsWith("notes/") ? `trash/${path.slice(6)}` : path.startsWith("trash/") ? `notes/${path.slice(6)}` : path);
+
+/** One file that the undo writes, or removes when `text` is undefined. `path` is relative to the store. */
+interface Change {
+  path: string;
+  text?: string;
+}
+
+export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
   const all = readAll(store);
-  const audit = all[scope];
-  const applied = audit?.applied;
+  const applied = all[scope]?.applied;
   const nothing = (reason: string): UndoOutcome => ({ status: "nothing", scope, reason });
   if (!applied) return nothing(`nothing to undo for ${scope}: kb has no Apply of its audit to take back`);
+  if (applyId !== undefined && applyId !== applied.id) {
+    throw new StaleApplyError(`the Apply that this page shows is not the last Apply of ${scope}. Reload the page.`);
+  }
   if (applied.undone) return nothing(`nothing to undo for ${scope}: the last Apply was taken back at ${applied.undone.at}`);
   if (!canUndo(applied)) return nothing(`nothing to undo for ${scope}: the last Apply, at ${applied.at}, changed no note`);
 
-  const commit = findApplyCommit(store, scope, applied.at);
-  if (!commit) {
-    throw new KbError(`cannot undo the Apply of ${scope} at ${applied.at}: its commit is not in the history of the store. Autocommit may be off, or the history was rewritten. Undo it by hand with git in the store.`);
+  // A merge, a rebase or a revert that waits for the user holds files that an undo must not touch.
+  if (store.isGitRepo()) {
+    const busy = OPERATIONS.find((name) => {
+      const path = git(store.home, "rev-parse", "--git-path", name).out;
+      return path !== "" && existsSync(resolve(store.home, path));
+    });
+    if (busy) throw new KbError(`cannot undo the Apply of ${scope}: git has an operation in progress in the store (${busy}). Finish or abort it, then undo again.`);
   }
 
-  // Check what can fail before the first change: a note changed and not committed yet, or an instruction file kb cannot write.
-  const listed = git(store.home, "diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", commit);
-  if (!listed.ok) throw new KbError(`cannot read the commit ${commit.slice(0, 7)} of the Apply of ${scope}`);
-  const files = listed.out.split("\0").filter(Boolean);
-  const notes = files.filter(isNote);
-  const dirty = git(store.home, "status", "--porcelain", "--untracked-files=all", "--", ...notes.map((path) => `:(literal)${path}`)).out;
-  if (dirty) throw new KbError(`cannot undo the Apply of ${scope}: ${dirty.split("\n").length} of its notes changed since, and the change is not committed yet. Run kb sync, then undo again.`);
-  const instructions = applied.instructions;
-  if (instructions && existsSync(instructions.path)) {
-    try {
-      accessSync(instructions.path, constants.W_OK);
-    } catch {
-      throw new KbError(`cannot write ${instructions.name}, so kb cannot take out the lines the Apply added to it`);
+  // Plan every file in memory. Nothing is written before every note merges.
+  const read = (path: string) => (existsSync(join(store.home, path)) ? readFileSync(join(store.home, path), "utf8") : undefined);
+  const changes: Change[] = [];
+  const restored = new Set<string>();
+  const conflicts: string[] = [];
+  const gone: string[] = [];
+  const back: string[] = [];
+  for (const note of applied.notes) {
+    const { before, after } = note;
+    const trashed = before.path !== after.path;
+    if (trashed) {
+      // The Apply moved the note to the trash. It goes back to its place, unless the user moved it already.
+      const inTrash = read(after.path);
+      const there = read(before.path);
+      if (inTrash !== undefined && there !== undefined) {
+        conflicts.push(`${note.id} (${before.path} is taken)`);
+      } else if (inTrash !== undefined) {
+        const text = mergeNote(store, inTrash, note);
+        if (text === undefined) conflicts.push(note.id);
+        else {
+          changes.push({ path: after.path }, { path: before.path, text });
+          restored.add(note.id);
+        }
+      } else if (there !== undefined) {
+        const text = mergeNote(store, there, note);
+        if (text === undefined) conflicts.push(note.id);
+        else if (text !== there) changes.push({ path: before.path, text });
+      } else {
+        // The trash cleared the note after the Apply, and its place is free: the receipt has its text.
+        changes.push({ path: before.path, text: before.text });
+        restored.add(note.id);
+      }
+      back.push(note.id);
+      continue;
     }
+    // The Apply rewrote the note in place. The user may have moved it to the trash since.
+    const path = [after.path, swapFolder(after.path)].find((candidate) => read(candidate) !== undefined);
+    if (path === undefined) {
+      gone.push(note.id);
+      continue;
+    }
+    const current = read(path)!;
+    const text = mergeNote(store, current, note);
+    if (text === undefined) conflicts.push(note.id);
+    else if (text !== current) changes.push({ path, text });
+    back.push(note.id);
   }
-
-  const reverted = store.withGitLock(() => {
-    const step = git(store.home, "revert", "--no-commit", commit);
-    if (!step.ok) {
-      const conflicts = git(store.home, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
-      const unmerged = conflicts.filter(isNote).filter((path) => !mergeKeepingCheck(store, path));
-      if (unmerged.length > 0) {
-        git(store.home, "revert", "--abort");
-        return unmerged;
-      }
-      // A conflict in a generated file only: the next step takes the file as it is.
-      if (conflicts.length === 0) {
-        git(store.home, "revert", "--abort");
-        throw new KbError(`git could not revert the Apply of ${scope} (${commit.slice(0, 7)}):\n${step.out || "no output"}`);
-      }
-    }
-    // The Apply committed generated files too: the index of the notes, and now and then the activity roll-up.
-    // The revert leaves them as they are. The index is written again below.
-    for (const path of files.filter((file) => !isNote(file))) if (git(store.home, "cat-file", "-e", `HEAD:${path}`).ok) git(store.home, "checkout", "HEAD", "--", path);
-    git(store.home, "revert", "--quit");
-    // The revert staged its changes. kb's own commit takes them from the working files, as for every other write.
-    git(store.home, "reset", "-q", "--", ...notes.map((path) => `:(literal)${path}`));
-    return [];
-  });
-  if (reverted === undefined) throw new KbError("a write holds the store's git lock. Try the undo again in a moment.");
-  if (reverted.length > 0) {
-    throw new KbError(`cannot undo the Apply of ${scope}: ${reverted.join(", ")} changed after the Apply, and git cannot merge the two changes. Nothing changed. Edit the notes by hand, or revert ${commit.slice(0, 7)} with git in the store.`);
+  if (conflicts.length > 0) {
+    throw new KbError(`cannot undo the Apply of ${scope}: ${conflicts.join(", ")} changed after the Apply, and the two changes overlap. Nothing changed. Edit ${conflicts.length === 1 ? "that note" : "those notes"} by hand.`);
   }
 
   // The lines of an instruction file that the Apply added. An edit around them does not matter. A line that was edited or removed stays as it is.
-  const undone: AuditUndone = { at: nowIso(), notes: applied.notes ?? [] };
+  const undone: AuditUndone = { at: nowIso(), notes: back, ...(gone.length > 0 ? { gone } : {}) };
+  const instructions = applied.instructions;
+  let instructionText: string | null | undefined;
   if (instructions) {
-    let left = instructions.splices.length;
     let removed = 0;
+    let left = instructions.splices.length;
     if (existsSync(instructions.path)) {
+      // Check the file before the first write: a path that is no file, or that kb cannot write, would fail after the notes changed.
+      if (!statSync(instructions.path).isFile()) throw new KbError(`cannot undo the Apply of ${scope}: ${instructions.name} is not a file now, so kb cannot take out the lines the Apply added to it. Nothing changed.`);
+      try {
+        accessSync(instructions.path, constants.W_OK);
+      } catch {
+        throw new KbError(`cannot undo the Apply of ${scope}: kb cannot write ${instructions.name}, so it cannot take out the lines the Apply added to it. Nothing changed.`);
+      }
       const result = unsplice(readFileSync(instructions.path, "utf8"), instructions.splices);
       ({ undone: removed, left } = result);
       // A file the Apply created goes away when nothing else is in it.
-      if (instructions.created && result.content === "") rmSync(instructions.path);
-      else if (removed > 0) writeFileSync(instructions.path, result.content);
+      if (instructions.created && result.content === "") instructionText = null;
+      else if (removed > 0) instructionText = result.content;
     }
     undone.instructions = { file: instructions.name, removed, left };
   }
 
-  // Everything the revert changed goes into one commit, with the index of the notes as it is now.
-  for (const path of notes) store.track(join(store.home, path));
-  afterWrite(store, `kb: undo the apply of the audit of ${scope}`);
-  const back = new Set(applied.trashed);
-  logWrites(store, "restore", [...back]);
-  logWrites(store, "update", undone.notes.filter((id) => !back.has(id)));
+  // Write. Every file that changes is saved first, so a failure puts it back.
+  const absolute = (path: string) => join(store.home, path);
+  const saved = new Map<string, Buffer | null>();
+  const save = (path: string) => saved.set(path, existsSync(path) ? readFileSync(path) : null);
+  for (const { path } of changes) save(absolute(path));
+  if (instructions && instructionText !== undefined) save(instructions.path);
+  const putBack = () => {
+    for (const [path, content] of [...saved].reverse()) {
+      if (content === null) rmSync(path, { force: true });
+      else writeFileSync(path, content);
+    }
+    // Whatever a failed commit staged of these paths leaves the index too.
+    if (store.isGitRepo() && changes.length > 0) git(store.home, "reset", "-q", "--", ...changes.map(({ path }) => `:(literal)${path}`));
+  };
+  const committed = (() => {
+    try {
+      for (const { path, text } of changes) {
+        if (text === undefined) rmSync(absolute(path), { force: true });
+        else {
+          mkdirSync(dirname(absolute(path)), { recursive: true });
+          writeAtomic(absolute(path), text);
+        }
+        store.track(absolute(path));
+      }
+      if (instructions && instructionText !== undefined) {
+        if (instructionText === null) rmSync(instructions.path);
+        else writeFileSync(instructions.path, instructionText);
+      }
+      store.writeIndex();
+      clearStaleCache(store);
+      return store.tryCommit(`kb: undo the apply of the audit of ${scope}`);
+    } catch (error) {
+      putBack();
+      throw new KbError(`cannot undo the Apply of ${scope}: ${(error as Error).message}. Nothing changed.`);
+    }
+  })();
+  if (committed.error !== undefined) {
+    putBack();
+    store.writeIndex();
+    throw new KbError(`cannot undo the Apply of ${scope}: git refused the commit.\n${committed.error}\nNothing changed. The undo can run again.`);
+  }
 
+  // The receipt counts as used only now, with the commit in the history.
   applied.undone = undone;
   writeAll(store, all);
+  if (committed.committed) {
+    // The roll-up of the log is due once per day. It goes into its own commit, so a failure above never leaves it half done.
+    rollUp(store);
+    store.commit("kb: roll up the activity log");
+    kickSync(store);
+  }
+  logWrites(store, "restore", back.filter((id) => restored.has(id)));
+  logWrites(store, "update", back.filter((id) => !restored.has(id)));
   return { status: "undone", scope, applied: applied.at, undone };
 }
 
@@ -149,6 +237,7 @@ export function undoText(outcome: UndoOutcome): string {
   if (outcome.status === "nothing") return outcome.reason;
   const { undone, scope } = outcome;
   const lines = [`undid the Apply of the audit of ${scope} from ${outcome.applied}: ${undone.notes.length === 1 ? "1 note is as it was" : `${undone.notes.length} notes are as they were`}`];
+  if (undone.gone) lines.push(`${undone.gone.length === 1 ? "1 note is" : `${undone.gone.length} notes are`} gone from the store, so kb left ${undone.gone.length === 1 ? "it" : "them"}: ${undone.gone.join(", ")}`);
   if (undone.instructions) {
     const { file, removed, left } = undone.instructions;
     lines.push(`${file}: took out ${removed} ${removed === 1 ? "rule" : "rules"} that the Apply added${left > 0 ? `, and left ${left} that changed or went since. Check the file.` : ""}`);

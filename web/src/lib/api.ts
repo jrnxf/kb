@@ -91,5 +91,6 @@ export const loadAudit = (scope: string) => call<AuditData>("GET", `/api/audit?s
 /** One agent audits the repo in its checkout. The page data says when its cards are ready. */
 export const startAudit = (scope: string) => call<AuditRunState>("POST", "/api/audit/start", { scope });
 /** Take back the last Apply of the scope. `text` is the message to show. */
-export const undoAudit = (scope: string) => call<UndoOutcome & { text: string }>("POST", "/api/audit/undo", { scope });
+// The id of the Apply that the page shows, so a page that is out of date cannot take back a newer Apply.
+export const undoAudit = (scope: string, applyId: string) => call<UndoOutcome & { text: string }>("POST", "/api/audit/undo", { scope, applyId });
 export const applyAudit = (scope: string, picks: AuditPick[]) => call<AuditResult>("POST", "/api/audit/apply", { scope, picks });

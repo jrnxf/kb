@@ -5,8 +5,9 @@
 // note, and Apply makes every pick in one commit. A note the user sends back for a rewrite waits in
 // the audit file for the agent's next run.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { relative } from "node:path";
 import { budgetOf } from "./context.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
 import { KbError, type Note, validateNote } from "./note.ts";
@@ -59,30 +60,46 @@ export interface Audit {
   applied?: Applied;
 }
 
-/** The last Apply of a scope, as far as an undo needs it. */
+/** A note file as the Apply found it or left it: its path in the store, and its text. */
+export interface NoteFile {
+  path: string;
+  text: string;
+}
+
+/** One note that an Apply changed, with its file before and after. A trash moves the file to trash/. */
+export interface AppliedNote {
+  id: string;
+  before: NoteFile;
+  after: NoteFile;
+}
+
+/**
+ * The last Apply of a scope: what an undo needs, and nothing it would have to look up. The store's
+ * history is not one of those things, since a sync can squash or rewrite the commit of an Apply.
+ */
 export interface Applied {
-  /** The time of the Apply, as in its result. With the scope, it names the commit. */
+  /** Random, one for each Apply. The page names it in an undo, so a page that shows an older Apply cannot take back a newer one. */
+  id: string;
+  /** The time of the Apply, as in its result. */
   at: string;
-  /** False when the Apply changed no note, so no commit holds it. */
+  /** False when the Apply changed no note. */
   wrote: boolean;
-  /** The commit of the Apply, as it was found right after it. A sync can rewrite it, so an undo looks it up again by the line in its message. */
-  commit?: string;
-  /** The notes that the Apply changed. A new proposal drops the result, so the undo reads them here. */
-  notes?: string[];
-  /** The notes of `notes` that the Apply put in the trash. */
-  trashed?: string[];
+  /** The notes that the Apply changed, with their files before and after. */
+  notes: AppliedNote[];
   /** The lines that the Apply added to an instruction file, which the store's git does not hold. */
   instructions?: { name: string; path: string; created?: true; splices: Splice[] };
-  /** Set by `kb audit undo`. A second undo then has nothing to take back. */
+  /** Set by `kb audit undo`, once its commit exists. A second undo then has nothing to take back. */
   undone?: AuditUndone;
 }
 
-/** The line in the commit message of an Apply, so the commit is found again also after a sync rewrote its id. */
-export const applyLine = (scope: string, at: string) => `kb-apply: ${scope} ${at}`;
+/** The line in the commit message of an Apply, for the person who reads the log. An undo never looks for it. */
+export const applyLine = (id: string) => `kb-apply: ${id}`;
 
-/** The commit of an Apply: the newest one in the history whose message has its line. */
-export function findApplyCommit(store: Store, scope: string, at: string): string | undefined {
-  return git(store.home, "log", "-n", "1", "--format=%H", "--fixed-strings", `--grep=${applyLine(scope, at)}`).out || undefined;
+/** The paths among `paths` that have a change that is not committed. Empty when the store does not commit. */
+export function uncommitted(store: Store, paths: string[]): string[] {
+  if (!store.isGitRepo() || !store.config().autocommit || paths.length === 0) return [];
+  const listed = git(store.home, "status", "--porcelain", "--untracked-files=all", "--", ...[...new Set(paths.map((path) => relative(store.home, path)))].map((path) => `:(literal)${path}`));
+  return listed.out.split("\n").filter(Boolean).map((line) => line.replace(/^\s*\S+\s+/, ""));
 }
 
 const FILE = "audits.json";
@@ -281,7 +298,7 @@ export function auditData(store: Store, scope: string): AuditData {
 export const canUndo = (applied: Applied | undefined) => applied !== undefined && applied.wrote && !applied.undone;
 
 /** The result as the page gets it: with whether its Undo button shows, and what an undo did. */
-const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult => (applied?.at === result.at ? { ...result, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : result);
+const withUndo = (result: AuditResult, applied: Applied | undefined): AuditResult => (applied?.at === result.at ? { ...result, applyId: applied.id, undoable: canUndo(applied), ...(applied.undone ? { undone: applied.undone } : {}) } : result);
 
 /**
  * Make the user's picks, in one commit. Every pick is checked before the first note changes.
@@ -358,6 +375,14 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
     return { pick, item, note, checked, written, rule, leaving };
   });
 
+  // The receipt of an undo holds each note's file before and after, so a note with a change that is not committed would
+  // lose that change at an undo. A note like that stops the Apply, and the error names it.
+  const touched = new Map<string, StoredNote>();
+  for (const { written, leaving } of plan) for (const each of [...written.map((n) => active.get(n.id)!), ...leaving]) touched.set(each.id, each);
+  const dirty = uncommitted(store, [...touched.values()].flatMap((note) => [note.path, store.notePath(note, true)]));
+  if (dirty.length > 0) throw new KbError(`cannot apply: ${dirty.join(", ")} ${dirty.length === 1 ? "has" : "have"} a change that is not committed yet. Run kb sync, then apply again.`);
+  const beforeText = new Map([...touched.values()].map((note) => [note.id, readFileSync(note.path, "utf8")]));
+
   // Every rule goes into the instructions file before the first note changes. A note marked as moved
   // whose rule is not in the file would reach no session at all.
   const promotes = plan.filter((p) => p.pick.action === "promote");
@@ -405,19 +430,16 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
     }
   }
   audit.result = result;
-  const wrote = plan.some(({ pick, written }) => written.length > 0 || pick.action === "trash");
   const trashed = [...result.merged.flatMap((m) => m.trashed), ...result.trashed];
-  const notes = [...new Set([...result.rewritten, ...result.merged.map((m) => m.kept), ...trashed, ...result.promoted!, ...result.checked])];
-  audit.applied = { at: result.at, wrote, notes, trashed, ...(instructions ? { instructions } : {}) };
+  const gone = new Set(trashed);
+  const notes: AppliedNote[] = [...touched.values()].map((note) => {
+    const path = gone.has(note.id) ? store.notePath(note, true) : note.path;
+    return { id: note.id, before: { path: relative(store.home, note.path), text: beforeText.get(note.id)! }, after: { path: relative(store.home, path), text: readFileSync(path, "utf8") } };
+  });
+  const id = randomBytes(6).toString("hex");
+  audit.applied = { id, at: result.at, wrote: notes.length > 0, notes, ...(instructions ? { instructions } : {}) };
   writeAll(store, all);
-  if (wrote) {
-    afterWrite(store, `kb: apply the audit of ${scope}\n\n${applyLine(scope, result.at)}`);
-    const commit = findApplyCommit(store, scope, result.at);
-    if (commit) {
-      audit.applied.commit = commit;
-      writeAll(store, all);
-    }
-  }
+  if (notes.length > 0) afterWrite(store, `kb: apply the audit of ${scope}\n\n${applyLine(id)}`);
   logWrites(store, "update", [...result.rewritten, ...result.merged.map((m) => m.kept), ...result.promoted!]);
   logWrites(store, "trash", trashed);
   logWrites(store, "verify", result.checked);

@@ -3,8 +3,10 @@ import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { type Served, linkToRunning, pagePolicy, serve } from "../cli/serve.ts";
+import { applyAudit, proposeAudit } from "../cli/audit.ts";
+import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
-import { MAIN, daysAgo, kb, plain, putNote, sh, tempDir, tempStore, watchPolicy } from "./helpers.ts";
+import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempStore, watchPolicy } from "./helpers.ts";
 
 /** The JSON that a `kb serve --json` child prints. A child that exits first fails the test with what it wrote to stderr. */
 async function firstJson(child: ReturnType<typeof Bun.spawn>): Promise<{ url: string; started: boolean }> {
@@ -359,6 +361,36 @@ describe("kb serve", () => {
       one.stop();
       two.stop();
     }
+  });
+
+  test("the undo route needs the key and a POST, checks its input, and refuses a page that shows an older Apply", async () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    for (const id of ["a", "b"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "init");
+    const global = { scope: null, root: null, head: null } as unknown as RepoInfo;
+    const apply = (id: string) => {
+      proposeAudit(store, { items: [{ id, action: "rewrite", why: "x", body: `new body of ${id}` }] }, global);
+      return applyAudit(store, "global", { picks: [{ id, action: "rewrite" }] }).applyId!;
+    };
+    const first = apply("a");
+    const second = apply("b");
+    const { call } = start(store);
+
+    expect((await call("POST", "/api/audit/undo", { scope: "global", applyId: second }, {})).status).toBe(403);
+    expect((await call("GET", "/api/audit/undo")).status).toBe(404);
+    expect((await call("POST", "/api/audit/undo", { scope: 3, applyId: second })).status).toBe(400);
+    expect((await call("POST", "/api/audit/undo", { scope: "global" })).status).toBe(400);
+    // A page that still shows the first Apply cannot take back the second one.
+    const stale = await call("POST", "/api/audit/undo", { scope: "global", applyId: first });
+    expect(stale.status).toBe(409);
+    expect(store.find("b")!.body.trim()).toBe("new body of b");
+    const done = await call("POST", "/api/audit/undo", { scope: "global", applyId: second });
+    expect(done.status).toBe(200);
+    expect(done.json.status).toBe("undone");
+    expect(store.find("b")!.body.trim()).toBe("body of b");
   });
 
   test("the link to a running server has the key only when the server uses the key in the file", async () => {
