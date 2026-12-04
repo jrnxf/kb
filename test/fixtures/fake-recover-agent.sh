@@ -33,10 +33,9 @@ case "$FAKE_RECOVER" in
     cp "$PWD/conversation.md" "$FAKE_COPY"
     answer ;;
   sleep)
-    # A long run: it says its process id, then works for FAKE_SLEEP seconds.
+    # A run that hangs: it says its process id, then becomes a sleep of FAKE_SLEEP seconds with that id.
     echo "$$" >> "$FAKE_PIDS"
-    sleep "${FAKE_SLEEP:-5}"
-    answer ;;
+    exec sleep "${FAKE_SLEEP:-5}" ;;
   beside)
     # A /kb:recover of the same session writes while this run works, then this run fails.
     printf '%s' "{\"title\":\"A note of a recovery by hand\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Written beside the run.\"}" > "$PWD/hand.json"

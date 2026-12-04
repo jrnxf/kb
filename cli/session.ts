@@ -61,8 +61,10 @@ const safe = (session: string) => session.replace(/[^A-Za-z0-9._-]/g, "_").slice
 /** The file of a session in a folder of the state: a recovery's claim, its list of notes, its rules. */
 export const sessionFile = (store: Store, folder: string, session: string) => store.statePath(join(folder, `${safe(session)}.json`));
 
-/** The claim of an automatic recovery of a session: its attempts, and the last error. See hooks/recover-run.ts. */
+/** The claim of the runner whose helper recovers a session now. See hooks/recover-run.ts. */
 export const CLAIMS = "recover-claims";
+/** The automatic attempts of a session, and the last error. */
+export const ATTEMPTS = "recover-attempts";
 
 /** Where /kb:recover keeps what a session said, until the session is marked or forgotten. */
 const recoverPath = (store: Store, session: string) => store.statePath(join("recover", `${safe(session)}.md`));
@@ -158,6 +160,7 @@ export function markSaved(store: Store, session: string, { keepMark = false } = 
   rmSync(livePath(store, session), { force: true });
   rmSync(recoverPath(store, session), { force: true });
   rmSync(sessionFile(store, CLAIMS, session), { force: true });
+  rmSync(sessionFile(store, ATTEMPTS, session), { force: true });
   // The save holds what the compaction left in the summary. The session may go on and end with
   // more unsaved, and that is a new unsaved session: the old compaction must not come back with it.
   rmSync(compactedPath(store, session), { force: true });
@@ -484,6 +487,7 @@ const AGES = /^(unsaved|live|saved|told|compacted)-/;
 export function forgetUnsaved(store: Store, session: string, why: ForgetWhy, by?: string): boolean {
   rmSync(recoverPath(store, session), { force: true });
   rmSync(sessionFile(store, CLAIMS, session), { force: true });
+  rmSync(sessionFile(store, ATTEMPTS, session), { force: true });
   rmSync(compactedPath(store, session), { force: true });
   const path = markPath(store, session);
   if (!existsSync(path)) return false;

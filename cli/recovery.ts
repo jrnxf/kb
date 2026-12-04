@@ -2,21 +2,22 @@
 // the knowledge of a session that ended with no /kb:save: a session start runs one by itself
 // (hooks/recover-run.ts), and /kb:recover runs one when the user types it.
 // - recovered/<session>.json: the notes it wrote, so `kb trash --recovered-from` takes it back.
-// - recover-claims/<session>.json: the attempts of the automatic run, and its last error.
+// - recover-claims/<session>.json: the claim of the runner whose helper works on the session now.
+// - recover-attempts/<session>.json: the attempts of the automatic run, and its last error.
 // - recover-rules/<session>.json: the rules it found, which wait for the user's yes.
 // - recover-count.json: how many automatic runs started today.
 // Nothing here is synced: a recovery is of a transcript on this machine.
 
-import { readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { logEvent } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
-import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession, worthSize } from "./session.ts";
+import { ATTEMPTS, CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession, worthSize } from "./session.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
-import { moveNotes, nowIso, revertChange } from "./write.ts";
+import { isoTime, moveNotes, nowIso, revertChange } from "./write.ts";
 
 /**
  * Set in the environment of an automatic recovery run. Its own SessionStart starts no recovery and
@@ -269,86 +270,80 @@ export function settleSaved(store: Store, session: string, by: string | undefine
 
 /** A session whose automatic recovery failed this often is not tried again by itself. */
 export const MAX_ATTEMPTS = 2;
-/** A claim older than this is no longer in progress: the run died, or hangs. */
-export const CLAIM_MS = 30 * 60_000;
+/**
+ * A claim older than this is stale, and a later runner may take it over. It is far above any real
+ * run: a runner ends its helper after 10 minutes (RUN_MS), and a helper whose runner died ends at
+ * its turn limit. A measured run took 26 seconds and 12 turns.
+ */
+export const CLAIM_MS = 60 * 60_000;
 
+/**
+ * The claim that one runner starts the helper of a session. The runner makes it with an exclusive
+ * create before the spawn, and removes it when the helper ended. No process is looked up by it:
+ * only its age makes it stale.
+ */
 export interface Claim {
+  session: string;
+  created: string;
+}
+
+/** The automatic attempts of a session, and the last error. Kept until the session is saved or forgotten. */
+export interface Attempts {
   attempts: number;
-  /** When the last attempt started. */
-  started: string;
-  /** The process of the runner while the attempt works. It goes when the attempt ends. */
-  pid?: number;
-  /**
-   * The agent of the attempt, once it started: its process id, which is also the id of its own
-   * process group, and its start time, so a new process that gets the same id later is not it.
-   * The agent can outlive its runner, so a later runner checks it, and stops it after `deadline`.
-   */
-  agent?: { pid: number; start: string; deadline: string };
-  /** Why the last attempt failed. */
+  /** Why the last attempt failed. With no error, the last attempt did not finish. */
   error?: string;
 }
 
-export const readClaim = (store: Store, session: string) => readFile<Claim>(sessionFile(store, CLAIMS, session));
-export const writeClaim = (store: Store, session: string, claim: Claim) => writeAtomic(sessionFile(store, CLAIMS, session), `${JSON.stringify(claim)}\n`);
-export const dropClaim = (store: Store, session: string) => rmSync(sessionFile(store, CLAIMS, session), { force: true });
-
-export const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
-
-/** When a process started, as `ps` prints it, or null when no process has this id. */
-export function processStart(pid: number): string | null {
-  try {
-    const ps = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
-    const start = ps.stdout.toString().trim();
-    return ps.exitCode === 0 && start ? start : null;
-  } catch {
-    return null;
-  }
-}
-
-/** The agent of a claim runs now: the same process, not a new one with its id. */
-export const agentRuns = (claim: Claim | null): claim is Claim & { agent: NonNullable<Claim["agent"]> } => claim?.agent !== undefined && processStart(claim.agent.pid) === claim.agent.start;
+const claimPath = (store: Store, session: string) => sessionFile(store, CLAIMS, session);
+export const readClaim = (store: Store, session: string) => readFile<Claim>(claimPath(store, session));
+export const dropClaim = (store: Store, session: string) => rmSync(claimPath(store, session), { force: true });
+export const readAttempts = (store: Store, session: string) => readFile<Attempts>(sessionFile(store, ATTEMPTS, session));
+export const writeAttempts = (store: Store, session: string, attempts: Attempts) => writeAtomic(sessionFile(store, ATTEMPTS, session), `${JSON.stringify(attempts)}\n`);
+export const dropAttempts = (store: Store, session: string) => rmSync(sessionFile(store, ATTEMPTS, session), { force: true });
 
 /**
- * An attempt that runs now. Once its agent started, that is while the agent runs, also when the
- * runner that started it died. Before that, while its runner is there, for less than 30 minutes.
+ * A runner holds the claim of this session now: the claim is younger than CLAIM_MS. A claim that
+ * cannot be read yet (its create and its write are two steps) is as old as its file. A time that
+ * is far ahead of the clock is stale too, so a clock that went back keeps no claim for ever.
  */
-export function inProgress(claim: Claim | null, now = Date.now()): boolean {
-  if (claim?.agent !== undefined) return agentRuns(claim);
-  return claim?.pid !== undefined && alive(claim.pid) && now - Date.parse(claim.started) < CLAIM_MS;
+export function inProgress(store: Store, session: string, now = Date.now()): boolean {
+  const path = claimPath(store, session);
+  let created = Date.parse(readFile<Claim>(path)?.created ?? "");
+  if (Number.isNaN(created)) {
+    try {
+      created = statSync(path).mtimeMs;
+    } catch {
+      return false;
+    }
+  }
+  return Math.abs(now - created) < CLAIM_MS;
 }
 
 /**
- * Stop the agent of an attempt that runs past its deadline, with each process it started (its
- * process group), and record the attempt as failed. Returns true when it stopped one.
+ * Take the claim of a session with an exclusive create, before its helper starts. A stale claim is
+ * removed and taken over. False when a runner holds it now. Only the runner calls this, under its lock.
  */
-export function stopOverdue(store: Store, session: string, now = Date.now()): boolean {
-  const claim = readClaim(store, session);
-  if (!agentRuns(claim) || now < Date.parse(claim.agent.deadline)) return false;
-  try {
-    process.kill(-claim.agent.pid, "SIGKILL");
-  } catch {
-    // it ended in the meantime
+export function takeClaim(store: Store, session: string, now = Date.now()): boolean {
+  const path = claimPath(store, session);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  for (const _ of [1, 2]) {
+    try {
+      writeFileSync(path, `${JSON.stringify({ session, created: isoTime(now) } satisfies Claim)}\n`, { flag: "wx" });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || inProgress(store, session, now)) return false;
+      rmSync(path, { force: true });
+    }
   }
-  writeClaim(store, session, { attempts: claim.attempts, started: claim.started, error: "the run went past its deadline and was stopped" });
-  return true;
+  return false;
 }
 
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
-export const givenUp = (claim: Claim | null, now = Date.now()) => claim !== null && claim.attempts >= MAX_ATTEMPTS && !inProgress(claim, now);
+export const givenUp = (store: Store, session: string, now = Date.now()) => (readAttempts(store, session)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, session, now);
 
 /** The sessions whose automatic recovery failed too often, with the last error of each. */
 export function givenUpSessions(store: Store, unsaved: UnsavedSession[]): { session: UnsavedSession; error: string }[] {
-  return unsaved.flatMap((session) => {
-    const claim = readClaim(store, session.session);
-    return givenUp(claim) ? [{ session, error: claim!.error ?? "the run stopped before it finished" }] : [];
-  });
+  return unsaved.flatMap((session) => (givenUp(store, session.session) ? [{ session, error: readAttempts(store, session.session)?.error ?? "the run stopped before it finished" }] : []));
 }
 
 // --- The count of the day ---
@@ -386,8 +381,19 @@ export function startedToday(store: Store, now = new Date()): number {
   return Object.entries(runsPerDay(store)).reduce((sum, [day, runs]) => (day >= from && day <= to ? sum + runs : sum), 0);
 }
 
-/** Count one more run today. Only the runner writes it, under its lock. It keeps the days that still count. */
-export function countRun(store: Store, now = new Date()): void {
+/**
+ * Take one run of the daily limit (recoverPerDay), or say that the day has no room. The caller reads
+ * the clock once, right before the spawn, and the check and the count both use that time: a run
+ * that starts after midnight counts on the new day. Only the runner calls this, under its lock.
+ */
+export function reserveRun(store: Store, at: Date): boolean {
+  if (startedToday(store, at) >= store.config().recoverPerDay) return false;
+  countRun(store, at);
+  return true;
+}
+
+/** Count one more run on the day of `now`. It keeps the days that still count. */
+function countRun(store: Store, now: Date): void {
   const today = localDay(now);
   const [from, to] = [dayAfter(now, -BACK_DAYS), dayAfter(now, BACK_DAYS)];
   const days = Object.fromEntries(Object.entries(runsPerDay(store)).filter(([day]) => day >= from && day <= to));
@@ -495,7 +501,7 @@ export const worthIt = (mark: UnsavedSession): boolean => mark.logged === true |
 
 /** The sessions that a session start may still recover: not the live one, maybe worth it, and not given up. */
 export function candidates(store: Store, marks: UnsavedSession[], session: string | undefined, now = Date.now()): UnsavedSession[] {
-  return marks.filter((mark) => mark.session !== session && (worthIt(mark) || !mark.size) && !givenUp(readClaim(store, mark.session), now));
+  return marks.filter((mark) => mark.session !== session && (worthIt(mark) || !mark.size) && !givenUp(store, mark.session, now));
 }
 
 /** The sessions that no note can be written for (`placeOf`), with no git call. A session start does not try them; `kb status` lists them. */

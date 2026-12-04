@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, readClaim, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, recordInLedger, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -992,7 +992,7 @@ function cmdUnsaved(store: Store, args: Args): Output {
   // The session that asks is live. It is never in the list, also when its own mark is still there.
   const self = sessionOf(args.flags.get("session"));
   // A session that a run of kb recovers now is not listed: two recoveries of it would write each note twice.
-  const others = (sessions: UnsavedSession[]) => sessions.filter((s) => s.session !== self && !inProgress(readClaim(store, s.session)));
+  const others = (sessions: UnsavedSession[]) => sessions.filter((s) => s.session !== self && !inProgress(store, s.session));
   if (args.flags.has("rules")) {
     const found = store.exists() ? waitingRules(store) : [];
     const text = found.map((f) => [`${f.session} | ${f.scope ?? "scope not known"} | ended ${f.ended} | ${f.dir ?? "no checkout"}`, ...f.rules.map((rule) => `  - ${rule}`)].join("\n")).join("\n") || "no rule waits for you";

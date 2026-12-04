@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
-import { readClaim, readLedger } from "../cli/recovery.ts";
+import { CLAIM_MS, readAttempts, readClaim, readLedger } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
-import { LOG, runRecovery, wanted } from "../hooks/recover-run.ts";
+import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const FAKE = join(ROOT, "test", "fixtures", "fake-recover-agent.sh");
@@ -44,7 +44,7 @@ describe("the automatic recovery", () => {
     for (const attempt of [1, 2]) {
       const [done] = await runRecovery(store, { cwd: dir, by: "now" });
       expect(done).toMatchObject({ session: "s1", saved: false, notes: 0, error: "API Error: the usage limit is reached" });
-      expect(readClaim(store, "s1")).toMatchObject({ attempts: attempt, error: "API Error: the usage limit is reached" });
+      expect(readAttempts(store, "s1")).toMatchObject({ attempts: attempt, error: "API Error: the usage limit is reached" });
     }
     expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([]);
     expect(wanted(store, "now")).toBe(false);
@@ -65,7 +65,7 @@ describe("the automatic recovery", () => {
     expect(done).toMatchObject({ session: "s1", saved: false });
     expect(done?.error).toContain("no report, rules or failed field");
     expect(unsaved(store)).toEqual(["s1"]);
-    expect(readClaim(store, "s1")).toMatchObject({ attempts: 1 });
+    expect(readAttempts(store, "s1")).toMatchObject({ attempts: 1 });
   });
 
   // A recovery takes the mark of the session aside while it marks it saved. A process that dies in that step must not lose the mark.
@@ -101,45 +101,71 @@ describe("the automatic recovery", () => {
     expect(unsaved(store)).toEqual(["s1"]);
   });
 
-  // A runner can die while its agent works. A second agent for the same session would write the same notes twice.
-  test("an agent whose runner died blocks a second run of its session, and a later runner stops it after its deadline", async () => {
+  const runs = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // A runner can die at any point while its helper works. A second helper for the same session would
+  // write the same notes twice, and no runner may signal a process that it did not start.
+  test("the claim of a runner that died blocks a second helper until it is stale, and no later runner signals its helper", async () => {
     const store = tempStore();
     const dir = tempDir("kb-plain-");
     lost(store, "s1", dir, "2026-01-05T10:00:00Z");
     const pids = join(tempDir(), "pids");
-    const env = { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "8" };
+    // The runner that dies is in another timezone: the claim must not depend on it.
+    const env = { ...process.env, TZ: "Pacific/Auckland", KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "20" };
     const runner = Bun.spawn([process.execPath, join(ROOT, "hooks", "recover-run.ts"), "--cwd", dir], { env, stdout: "ignore", stderr: "ignore" });
     for (let i = 0; i < 400 && !existsSync(pids); i++) await Bun.sleep(25);
     runner.kill("SIGKILL");
     await runner.exited;
     const agent = Number(readFileSync(pids, "utf8").trim());
-    const runs = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
     try {
       expect(runs(agent)).toBe(true);
-      Object.assign(process.env, { FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "1" });
-      expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([]);
-      expect(readFileSync(pids, "utf8").trim().split("\n")).toHaveLength(1);
-      // Past the deadline, the next runner stops it and tries again.
+      expect(readClaim(store, "s1")).toMatchObject({ session: "s1" });
       process.env.FAKE_RECOVER = "save";
-      const [done] = await runRecovery(store, { cwd: dir, by: "now", now: new Date(Date.now() + 11 * 60_000) });
+      // Past the 10 minutes of a run, the claim still blocks, and the helper runs on.
+      for (const minutes of [0, 11]) expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + minutes * 60_000) })).toEqual([]);
+      expect(runs(agent)).toBe(true);
+      // A stale claim is taken over. The old helper ends by its own limits, not by this runner.
+      const [done] = await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + CLAIM_MS + 60_000) });
       expect(done).toMatchObject({ session: "s1", saved: true });
-      expect(runs(agent)).toBe(false);
+      expect(runs(agent)).toBe(true);
+      expect(readClaim(store, "s1")).toBeNull();
     } finally {
       try {
         process.kill(agent, "SIGKILL");
       } catch {
-        // stopped
+        // ended
       }
       delete process.env.FAKE_PIDS;
       delete process.env.FAKE_SLEEP;
     }
+  }, 30_000);
+
+  // A helper that hangs must not hold its session, or the runner, for ever.
+  test("the runner ends its own helper after the time of a run, and the helper has a turn limit", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const pids = join(tempDir(), "pids");
+    Object.assign(process.env, { FAKE_RECOVER: "sleep", FAKE_PIDS: pids, FAKE_SLEEP: "20" });
+    try {
+      const [done] = await runRecovery(store, { cwd: dir, by: "now", runMs: 500 });
+      expect(done).toMatchObject({ session: "s1", saved: false, error: expect.stringContaining("the run was stopped after") });
+      expect(runs(Number(readFileSync(pids, "utf8").trim()))).toBe(false);
+      expect(readClaim(store, "s1")).toBeNull();
+      expect(readAttempts(store, "s1")).toMatchObject({ attempts: 1 });
+    } finally {
+      delete process.env.FAKE_PIDS;
+      delete process.env.FAKE_SLEEP;
+    }
+    const args = recoverArgs("the prompt", dir);
+    expect(args[args.indexOf("--max-turns") + 1]).toBe(String(MAX_TURNS));
   }, 30_000);
 
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
@@ -277,13 +303,29 @@ describe("the automatic recovery", () => {
     lost(store, "s2", dir, "2026-01-04T10:00:00Z");
     process.env.FAKE_RECOVER = "save";
     const today = new Date(2026, 0, 10, 9);
-    expect((await runRecovery(store, { cwd: dir, by: "now", now: today })).map((d) => d.session)).toEqual(["s1"]);
+    expect((await runRecovery(store, { cwd: dir, by: "now", clock: () => today })).map((d) => d.session)).toEqual(["s1"]);
     const yesterday = new Date(2026, 0, 9, 23);
     expect(wanted(store, "now", yesterday)).toBe(false);
-    expect(await runRecovery(store, { cwd: dir, by: "now", now: yesterday })).toEqual([]);
+    expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => yesterday })).toEqual([]);
     expect(unsaved(store)).toEqual(["s2"]);
     // The next day has its own room.
-    expect((await runRecovery(store, { cwd: dir, by: "now", now: new Date(2026, 0, 11, 9) })).map((d) => d.session)).toEqual(["s2"]);
+    expect((await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(2026, 0, 11, 9) })).map((d) => d.session)).toEqual(["s2"]);
+  });
+
+  // A runner that crosses midnight must count each launch on its own day, or the new day gets its whole limit again.
+  test("a runner that crosses midnight counts its second launch on the new day", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    machineConfig(store, { recoverPerDay: 2 });
+    for (const [session, day] of [["s1", 8], ["s2", 7], ["s3", 6], ["s4", 5]] as const) lost(store, session, dir, `2026-01-0${day}T10:00:00Z`);
+    process.env.FAKE_RECOVER = "save";
+    // The clock is before midnight until the first helper wrote its note.
+    const evening = new Date(2026, 0, 10, 23, 59);
+    const morning = new Date(2026, 0, 11, 0, 1);
+    const clock = () => (readLedger(store, "s1") ? morning : evening);
+    expect((await runRecovery(store, { cwd: dir, by: "now", clock })).map((d) => d.session)).toEqual(["s1", "s2"]);
+    // The new day has one launch, so a later runner has room for one more only.
+    expect((await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(2026, 0, 11, 9) })).map((d) => d.session)).toEqual(["s3"]);
   });
 
   test("a limit lowered during a run stops the next launch", async () => {

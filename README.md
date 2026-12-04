@@ -339,10 +339,12 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     them cached, or $0.17 at list price.
   - A failed run (no network, a quota, an older Claude Code with no `--json-schema`) records its
     error, and the session stays unsaved. After 2 failed runs kb does not try it again by itself:
-    `kb status` lists it with the error, for `/kb:recover all`. A run that is still going holds a
-    claim that names its agent, so two starts never read the same session, also when the
-    runner died and its agent works on. The agent leads its own process group. After 10 minutes
-    it stops with each process it started, and a later runner stops one that a dead runner left.
+    `kb status` lists it with the error, for `/kb:recover all`. The runner makes a claim of the
+    session before it starts the helper, so two helpers never work on the same session. The
+    runner stops its own helper after 10 minutes, and the helper stops at its turn limit (40). No
+    runner signals a process that it did not start. When a runner dies, its helper can work on to
+    its turn limit, and its claim blocks a second helper for 60 minutes. Then a later runner
+    takes the claim over.
   - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
     session confirms it), has low confidence, and is verified at the time the old session ended.
     Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the
