@@ -118,7 +118,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Context stays small.** Budgets in `kb.config.json`: `contextChars` (8000, clamped under the
   10,000 character hook cap, with the save rule on top) and `briefChars` (1500, the part of it that
   the briefs may take). The characters are the one limit of the index. When the index does not
-  fit, lines drop from the bottom, and the session start says how many notes of the repo and how
+  fit, lines drop from the bottom, and `kb status` says how many notes of the repo and how
   many global notes reach no session. The
   repo's own notes rank first, by kind (open-work, gotcha, convention, decision, how-to), then last
   activity on any machine, then last verified. Global notes come after them: open work first, then
@@ -254,10 +254,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   merge, as many as free the characters that the hidden lines need, and leaves gotchas and
   conventions for you to name, because a rule that works leaves no trace in the log. An audit
   covers one scope. So when a repo hides only global notes, and those do not fit outside a repo
-  either, `kb budget` and the session start name no repo note: they say to run `/kb:audit`
+  either, `kb budget` and `kb status` name no repo note: they say to run `/kb:audit`
   outside any repo.
-  A session start says so in one
-  line when more than 5 notes are candidates.
+  `kb status` lists the stale notes as one item when more than 5 notes are candidates.
 - **Rules move to an instruction file.** A rule you stated belongs where every session loads it
   whole. The audit card offers to move it: a repo audit moves a repo rule to the repo's `CLAUDE.md`
   (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, and it creates
@@ -337,8 +336,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   - A session start never reads a transcript over 2 MB: such a session is reported as it is. The
     whole step has 300 ms. A session it could not measure in that time waits for a later start.
 
-  Nothing runs in the background. Before a compaction, a hook tells the summary what to keep, and
-  the next start says once that no checkpoint ran.
+  Nothing runs in the background. Before a compaction, a hook tells the summary what to keep.
+  When no checkpoint ran, `kb status` lists the session until it saves again.
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
   on this machine and pushes nowhere. The event log stays on its
@@ -433,7 +432,7 @@ characters.
 
 ## Hooks
 
-- `SessionStart` (startup, resume, clear, compact, fork) prints `kb context`, the save rule and the notices.
+- `SessionStart` (startup, resume, clear, compact, fork) prints `kb context`, the save rule and at most one digest line.
 - `PreToolUse` on Bash, Edit, Write and NotebookEdit loads the notes of a `cmd` or a `stop` trigger, and the notes on a path.
 - `PostToolUseFailure` loads the notes of an `err` trigger. Claude Code sends the output of a failed call only there.
 - `PostToolUse` on Read loads the notes on the file.
