@@ -84,16 +84,24 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     return true;
   };
 
+  // Before a restore writes a byte, the receipt says so. A retry then knows that a short file at that path is its own.
+  const claim = (id: string, path: string) => {
+    audit.applied = { ...audit.applied!, notes: audit.applied!.notes.map((note) => (note.id === id ? { ...note, restoring: path } : note)) };
+    writeAll(store, all);
+  };
+
   const open: AppliedNote[] = [];
   for (const note of applied.notes) {
-    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
+    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create, claim });
     if ("done" in outcome) {
       undone.notes.push(note.id);
       if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
     } else if ("kept" in outcome) undone.kept.push({ id: note.id, why: outcome.kept });
     else {
       undone.kept.push({ id: note.id, why: outcome.open, open: true });
-      open.push(note);
+      // The undo ended normally, so no restore of it stopped half way: the mark goes.
+      const { restoring: _, ...rest } = note;
+      open.push(rest);
     }
   }
 
@@ -135,19 +143,27 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
  * Put one note back. `files` are the files that have the note's id now. Each is read once and sorted
  * from that one read, and a write or a delete goes only to a file that still has the bytes it was sorted by.
  */
-/** The writes of an undo. `create` writes only a file that does not exist, and returns false when one does. */
+/**
+ * The writes of an undo. `create` writes only a file that does not exist, and returns false when one
+ * does. `claim` saves in the receipt that a restore to the path starts.
+ */
 interface Writes {
   write: (path: string, bytes: Buffer) => void;
   remove: (path: string) => void;
   create: (path: string, bytes: Buffer) => boolean;
+  claim: (id: string, path: string) => void;
 }
 
-function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remove, create }: Writes): NoteOutcome {
+function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remove, create, claim }: Writes): NoteOutcome {
   const before = bytesOf(note.before), after = bytesOf(note.after);
   const moves = inTrash(note.before) !== inTrash(note.after);
   const to = join(store.home, note.before.path);
-  /** Empty, or the first bytes of the note before the Apply: what a restore that stopped half way leaves. */
-  const partial = (bytes: Buffer) => bytes.length < before.length && before.subarray(0, bytes.length).equals(bytes);
+  /**
+   * Empty, or the first bytes of the note before the Apply: what a restore that stopped half way leaves.
+   * Only a restore that the receipt marks: without the mark, such a file is the user's, such as an edit.
+   */
+  const mine = note.restoring === note.before.path;
+  const partial = (bytes: Buffer) => mine && bytes.length < before.length && before.subarray(0, bytes.length).equals(bytes);
   const read = (path: string) => {
     try {
       return readFileSync(path);
@@ -200,7 +216,10 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
     if (existsSync(to)) return { open: `${note.before.path} is taken by another file, so it and ${where(one)} both stay` };
     if (!still(one)) return { kept: moved };
     // A file may appear at the target after the check: the restore never writes over it.
+    claim(note.id, note.before.path);
     if (!create(to, before)) return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
+    // Another writer may put its own file at the path after the create: then the note is only in the trash.
+    if (read(to)?.equals(before) !== true) return { open: `${note.before.path} changed while the undo ran, so it and ${where(one)} both stay` };
     // A writer may change the copy that goes while the restore runs: then both copies stay, for the next undo.
     if (!still(one)) return { open: `${where(one)} changed while the undo ran, so it and ${note.before.path} both stay` };
     remove(one.file.path);

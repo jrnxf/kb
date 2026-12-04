@@ -1,6 +1,6 @@
 // The store on disk: paths, config, notes, generated files and git.
 
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -175,8 +175,10 @@ export function writeAtomic(path: string, content: string | Uint8Array, mode: nu
 /**
  * Write a file that does not exist yet, whole, and never over another file. Returns false, and
  * writes nothing, when a file is at the path. A link makes the full file appear in one step. On a
- * file system with no links, an empty file takes the path first, in a step that never replaces a
- * file, and the full file then moves onto it. A crash in between leaves only that empty file.
+ * file system with no links, an exclusive open takes the path, and the bytes go through that same
+ * handle, so they never land on a file that another writer put there. A crash in between leaves an
+ * empty file or the first bytes at the path. A file that replaces it after the open keeps its bytes:
+ * the caller reads the path again before it counts the write as done.
  */
 export function writeNew(path: string, content: string | Uint8Array, mode: number = FILE_MODE): boolean {
   mkdirSync(dirname(path), { recursive: true, mode: DIR_MODE });
@@ -188,8 +190,13 @@ export function writeNew(path: string, content: string | Uint8Array, mode: numbe
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") throw error;
-      writeFileSync(path, "", { mode, flag: "wx" });
-      renameSync(temp, path);
+      const fd = openSync(path, "wx", mode);
+      try {
+        writeFileSync(fd, content);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
     return true;
   } catch (error) {
