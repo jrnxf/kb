@@ -1,0 +1,336 @@
+// The recovery that a session start runs by itself. The SessionStart hook starts this file in a
+// detached process and does not wait for it (startRecovery). It saves the knowledge of at most
+// PER_START past sessions that ended with no /kb:save, each in one headless Sonnet run that does
+// what a /kb:recover subagent does. A person never waits on it, and no session start reads its output.
+//
+// What it keeps from /kb:recover: the run reads only the masked text that kb-transcript writes
+// (what was said, and the failed calls), never the raw transcript. It writes notes only, never an
+// instruction file. A rule that the old session stated waits for the user (`kb status`).
+// What it adds: each note is unconfirmed, low confidence and verified at the end of the old
+// session (`kb add --recovered-from`). Each recovery writes one `did` line with the command that
+// takes it back: `kb trash --recovered-from <session>`.
+//
+// Limits: PER_START sessions per start, recoverPerDay (local.json) per machine and day, and
+// MAX_ATTEMPTS failed runs per session. A failed run never marks a session saved.
+
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { logEvent } from "../cli/log.ts";
+import { KbError } from "../cli/note.ts";
+import { type Place, RECOVER_ENV, countRun, dropClaim, givenUp, inProgress, operationId, placeOf, readClaim, readLedger, saveRules, settleSaved, startedToday, writeClaim } from "../cli/recovery.ts";
+import { maskSecrets } from "../cli/secrets.ts";
+import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
+import { Store } from "../cli/store.ts";
+import { NO_SYNC_ENV } from "../cli/sync.ts";
+import { nowIso } from "../cli/write.ts";
+import { conversationOf } from "./recover-file.ts";
+import { settle } from "./unsaved-notice.ts";
+
+/** A command to run in place of `claude`, for tests. It gets the arguments `claude` would get. */
+export const RECOVER_AGENT_ENV = "KB_RECOVER_AGENT";
+/** How many past sessions one session start recovers. */
+export const PER_START = 2;
+/** The model of the run. The measured run cost $0.17 on it; see the decision note of kb. */
+export const RECOVER_MODEL = "sonnet";
+/** A run that takes longer is stopped and counts as a failed attempt. */
+const RUN_MS = 10 * 60_000;
+/** The time that the measure of unmeasured sessions may take. No person waits on this process. */
+const MEASURE_MS = 10_000;
+/** One runner per machine. The file holds its process id. */
+const LOCK = "recover-run.lock";
+/** What the runner and its runs printed. Cut to its last LOG_KEEP bytes at each start. */
+export const LOG = "recover-run.log";
+const LOG_KEEP = 64 * 1024;
+
+const PLUGIN = join(import.meta.dir, "..");
+const BASH = "/bin/bash";
+const SAVE_SKILL = join(PLUGIN, "skills", "save");
+
+/** What the run may do with kb: search, read and write notes. */
+export const RECOVER_TOOLS = ["Bash(kb search *)", "Bash(kb show *)", "Bash(kb add *)", "Bash(kb help*)"];
+/** The answer of the run. `rules` never reach a note. */
+const SCHEMA = {
+  type: "object",
+  properties: {
+    report: { type: "string" },
+    rules: { type: "array", items: { type: "string" } },
+    failed: { type: "string" },
+  },
+  required: ["report", "rules", "failed"],
+};
+
+/**
+ * True when a session start has a reason to start the runner: the daily limit has room, and a past
+ * session may be worth a recovery. A cheap read of the marks, with no transcript read.
+ */
+export function wanted(store: Store, session: string | undefined, now = new Date()): boolean {
+  const cap = store.config().recoverPerDay;
+  if (cap <= 0 || startedToday(store, now) >= cap) return false;
+  return allUnsaved(store).some((mark) => mark.session !== session && (mark.logged || !mark.size) && !givenUp(readClaim(store, mark.session), now.getTime()));
+}
+
+/**
+ * Start the runner in its own process group, with no pipe to the hook, and return at once. The
+ * hook does not wait for it: Claude Code ends the hook, and the runner goes on.
+ */
+export function startRecovery(store: Store, cwd: string, by: string | undefined): boolean {
+  try {
+    const log = openSync(store.statePath(LOG), "a");
+    const child = spawn(process.execPath, [join(import.meta.dir, "recover-run.ts"), "--cwd", cwd, ...(by ? ["--by", by] : [])], {
+      detached: true,
+      stdio: ["ignore", log, log],
+      env: { ...process.env, KB_HOME: store.home },
+    });
+    closeSync(log);
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The sessions to recover now, at most `room`: worth a recovery, a place to write to, not running
+ * in another attempt and not given up. Those of this checkout come first, then those of other
+ * directories, the newest first in each group: a newer session is closer to the code of today.
+ */
+export function pickSessions(store: Store, marks: UnsavedSession[], { cwd, root = null, by, room, now = Date.now() }: { cwd: string; root?: string | null; by?: string; room: number; now?: number }): { mark: UnsavedSession; place: Place }[] {
+  if (room <= 0) return [];
+  const here = endedHere(cwd, root);
+  const newest = (a: UnsavedSession, b: UnsavedSession) => b.ended.localeCompare(a.ended);
+  const open = marks.filter((mark) => mark.session !== by && mark.logged).filter((mark) => {
+    const claim = readClaim(store, mark.session);
+    return !inProgress(claim, now) && !givenUp(claim, now);
+  });
+  const ordered = [...open.filter(here).sort(newest), ...open.filter((mark) => !here(mark)).sort(newest)];
+  const picked: { mark: UnsavedSession; place: Place }[] = [];
+  for (const mark of ordered) {
+    if (picked.length >= room) break;
+    const place = placeOf(store, mark);
+    if (place.recoverable) picked.push({ mark, place });
+  }
+  return picked;
+}
+
+/** The block of step 3 of the recover skill: the prompt of each /kb:recover subagent. */
+function skillPrompt(): string {
+  const skill = readFileSync(join(PLUGIN, "skills", "recover", "SKILL.md"), "utf8");
+  const lines = skill.split("\n").filter((line) => line.startsWith("> "));
+  if (lines.length === 0) throw new KbError("skills/recover/SKILL.md has no prompt block");
+  return lines.map((line) => line.slice(2)).join("\n");
+}
+
+/** The prompt of one run: the skill's subagent prompt with the values filled in, then what changes with nobody there. */
+export function recoverPrompt(mark: UnsavedSession, place: Place, file: string): string {
+  const scope = place.scope ?? "global";
+  const repo = place.dir ? `Pass \`--repo ${place.dir}\` to every \`kb add\` and \`kb search\`.` : "The directory of the session is gone. Pass no `--repo`.";
+  const filled = skillPrompt()
+    .replaceAll("<this skill's base directory>/../save/SKILL.md", join(SAVE_SKILL, "SKILL.md"))
+    .replaceAll("<the --repo sentence>", repo)
+    .replaceAll("<date of ended>", mark.ended.slice(0, 10))
+    .replaceAll("<file>", file)
+    .replaceAll("<cwd>", mark.cwd)
+    .replaceAll("<ended>", mark.ended)
+    .replaceAll("<session>", mark.session)
+    .replaceAll("<scope>", scope);
+  return [
+    "You run headless: a kb session start started you, and no user is in this session. Never ask a question.",
+    "",
+    filled,
+    "",
+    "Give the answer in the structured output:",
+    "- `report`: the report above.",
+    "- `rules`: each rule that the user stated in the old session, one line each. An empty list when there is none. kb asks the user about them later.",
+    "- `failed`: empty, or one line that names the `kb` command that failed and its error. A `neighbors` or `newer` answer is no failure.",
+  ].join("\n");
+}
+
+/**
+ * The arguments of `claude` for a run in `dir`, the folder of the conversation. `--setting-sources ""`
+ * loads no settings file, so no plugin: no kb hook runs in the run, and no allow rule of the user
+ * widens what it may do. In dontAsk mode a call that no rule allows is denied.
+ * Read gets one rule per folder: the conversation and the save skill, never the repo. The setting
+ * blockReadsOutsideWorkingDirectories is not used: it also denies `kb search --repo <checkout>`,
+ * because the checkout is a path outside the working directories (measured on Claude Code 2.1.322).
+ */
+export function recoverArgs(prompt: string, dir: string): string[] {
+  const read = (folder: string) => `Read(/${folder}/**)`;
+  return ["-p", prompt, "--model", RECOVER_MODEL, "--setting-sources", "", "--permission-mode", "dontAsk", "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA), "--allowedTools", ...RECOVER_TOOLS, read(dir), read(SAVE_SKILL)];
+}
+
+export interface RunAnswer {
+  report: string;
+  rules: string[];
+  failed: string;
+}
+
+/** One line for the log and for `kb status`: never more than 200 characters, and masked. */
+const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
+
+/** Run the agent for one session in `dir`. Returns its answer, or the error of a failed run. */
+async function runAgent(prompt: string, dir: string, store: Store): Promise<{ answer: RunAnswer } | { error: string }> {
+  const fake = process.env[RECOVER_AGENT_ENV];
+  const claude = fake || Bun.which("claude");
+  if (!claude) return { error: "the claude CLI is not on PATH" };
+  const child = Bun.spawn([claude, ...recoverArgs(prompt, dir)], {
+    cwd: dir,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway.
+    // No sync: the runner's process is not the place to push or pull.
+    // The Bash tool loads the functions and aliases of the user's shell. A zsh function named `kb`
+    // that runs another copy of kb wins over PATH, and an older kb writes no undo list. Bash reads
+    // no zsh file, so the `kb` of this plugin runs (measured on Claude Code 2.1.322).
+    env: { ...process.env, KB_HOME: store.home, [RECOVER_ENV]: "1", [NO_SYNC_ENV]: "1", PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`, ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}) },
+  });
+  const timer = setTimeout(() => child.kill(), RUN_MS);
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  clearTimeout(timer);
+  if (child.signalCode) return { error: `the run was stopped after ${RUN_MS / 60_000} minutes` };
+  let result: { is_error?: boolean; result?: string; subtype?: string; structured_output?: RunAnswer } | null = null;
+  try {
+    result = JSON.parse(out);
+  } catch {
+    // no JSON: an older claude, or a failure before the run
+  }
+  if (code !== 0 || !result || result.is_error) return { error: oneLine(result?.result || err.split("\n").filter(Boolean).at(-1) || out || (code === 0 ? "the run gave no JSON answer" : `claude exited with code ${code}`)) };
+  const answer = result.structured_output;
+  if (!answer || typeof answer.report !== "string") return { error: `the run gave no structured answer (${result.subtype ?? "no subtype"}). An older Claude Code has no --json-schema.` };
+  return { answer: { report: answer.report, rules: Array.isArray(answer.rules) ? answer.rules.filter((r) => typeof r === "string" && r.trim()) : [], failed: typeof answer.failed === "string" ? answer.failed : "" } };
+}
+
+/** Recover one session. Returns how many notes the run wrote and if it saved the session. */
+async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: string | undefined): Promise<{ notes: number; saved: boolean; error?: string }> {
+  const before = readLedger(store, mark.session)?.entries.length ?? 0;
+  const claim = readClaim(store, mark.session);
+  const attempts = (claim?.attempts ?? 0) + 1;
+  writeClaim(store, mark.session, { attempts, started: nowIso(), pid: process.pid });
+  countRun(store);
+  let dir: string | null = null;
+  let outcome: { answer: RunAnswer } | { error: string };
+  try {
+    const text = conversationOf(store, mark).text;
+    // A new private folder holds the one conversation, so the run can read nothing of another session.
+    dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
+    const file = join(dir, "conversation.md");
+    writeFileSync(file, text, { mode: 0o600 });
+    outcome = await runAgent(recoverPrompt(mark, place, file), dir, store);
+  } catch (error) {
+    outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+  const ledger = readLedger(store, mark.session);
+  const wrote = new Set((ledger?.entries ?? []).slice(before).map((entry) => entry.id)).size;
+  // One line for each recovery that wrote a note, also for one that failed later: the notes are there, and the command takes them back.
+  if (wrote > 0) {
+    logEvent(store, {
+      ev: "did",
+      kind: "recover",
+      session: mark.session,
+      op: operationId(),
+      notes: wrote,
+      what: `Recovered ${wrote === 1 ? "1 note" : `${wrote} notes`} from the session of ${mark.ended.slice(0, 10)} in ${mark.cwd}.`,
+      command: `kb trash --recovered-from ${mark.session}`,
+    });
+  }
+  const failed = "error" in outcome ? outcome.error : outcome.answer.failed.trim() ? oneLine(outcome.answer.failed) : null;
+  if (failed !== null) {
+    // The session stays unsaved. After MAX_ATTEMPTS it waits for the user, with this error.
+    writeClaim(store, mark.session, { attempts, started: nowIso(), error: failed });
+    return { notes: wrote, saved: false, error: failed };
+  }
+  const { rules } = (outcome as { answer: RunAnswer }).answer;
+  if (rules.length > 0) saveRules(store, { session: mark.session, ended: mark.ended, cwd: mark.cwd, scope: place.scope, dir: place.dir, rules: rules.map(oneLine) });
+  try {
+    settleSaved(store, mark.session, by, mark.ended);
+    return { notes: wrote, saved: true };
+  } catch (error) {
+    // The session runs again, or ran again after the read: it gets a new mark and a new try. Not a failure.
+    if (!(error instanceof KbError)) throw error;
+    dropClaim(store, mark.session);
+    return { notes: wrote, saved: false };
+  }
+}
+
+/** Take the lock of the runner, or say that another runner holds it. A lock of a dead process is taken over. */
+function lock(store: Store): boolean {
+  const path = store.statePath(LOCK);
+  for (let i = 0; i < 2; i++) {
+    try {
+      const fd = openSync(path, "wx");
+      writeFileSync(fd, String(process.pid));
+      closeSync(fd);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      const pid = Number(readFileSync(path, "utf8"));
+      let pidAlive = false;
+      try {
+        process.kill(pid, 0);
+        pidAlive = true;
+      } catch (e) {
+        pidAlive = (e as NodeJS.ErrnoException).code === "EPERM";
+      }
+      if (pidAlive && Date.now() - statSync(path).mtimeMs < RUN_MS * (PER_START + 1)) return false;
+      rmSync(path, { force: true });
+    }
+  }
+  return false;
+}
+
+/** Keep the log short: only its end. */
+function trimLog(store: Store): void {
+  const path = store.statePath(LOG);
+  try {
+    const text = readFileSync(path, "utf8");
+    if (text.length > LOG_KEEP) writeFileSync(path, text.slice(-LOG_KEEP));
+  } catch {
+    // no log yet
+  }
+}
+
+/** One pass of the runner: measure, pick, recover. Returns what it did, for the log and the tests. */
+export async function runRecovery(store: Store, { cwd, root = null, by, now = new Date() }: { cwd: string; root?: string | null; by?: string; now?: Date }) {
+  const done: { session: string; notes: number; saved: boolean; error?: string }[] = [];
+  if (process.env[RECOVER_ENV] || !store.exists()) return done;
+  if (!lock(store)) return done;
+  try {
+    trimLog(store);
+    const cap = store.config().recoverPerDay;
+    const room = Math.min(PER_START, cap - startedToday(store, now));
+    if (room <= 0) return done;
+    // A start measures little in its 5 seconds. Here no person waits, so the rest is measured now.
+    const start = performance.now();
+    const marks = allUnsaved(store).filter((mark) => mark.session !== by);
+    settle(store, marks.filter((mark) => !mark.size && !mark.logged), () => performance.now() - start < MEASURE_MS);
+    for (const { mark, place } of pickSessions(store, allUnsaved(store), { cwd, root, by, room, now: now.getTime() })) {
+      const result = await recoverOne(store, mark, place, by);
+      done.push({ session: mark.session, ...result });
+      console.log(`${nowIso()} ${mark.session}: ${result.saved ? "saved" : "not saved"}, ${result.notes} notes${result.error ? `, ${result.error}` : ""}`);
+    }
+    return done;
+  } finally {
+    rmSync(store.statePath(LOCK), { force: true });
+  }
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const flag = (name: string) => {
+    const i = args.indexOf(name);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const cwd = flag("--cwd") ?? process.cwd();
+  try {
+    const { resolveRepo } = await import("../cli/scope.ts");
+    const store = new Store();
+    await runRecovery(store, { cwd, root: resolveRepo(cwd, store, { record: false }).root, by: flag("--by") });
+  } catch (error) {
+    console.error(`${nowIso()} the recovery runner failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  process.exit(0);
+}

@@ -9,12 +9,14 @@ import { SAVE_RULE, buildContext, contextFor } from "../cli/context.ts";
 import { hookWho, logEvent } from "../cli/log.ts";
 import { resolveRepo } from "../cli/scope.ts";
 import { checkoutKey, claimedToday, firstToday, recordCompacted, reopenSession, savedAt } from "../cli/session.ts";
+import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { detached, kickSync } from "../cli/sync.ts";
 import { type Window, openWindow, settle } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
+import { startRecovery, wanted } from "./recover-run.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
 import { workAfter } from "./transcript.ts";
 
@@ -156,6 +158,9 @@ try {
     hidden: context.hidden,
     chars: { fixed: output.length - briefs - index - bodies, briefs, index, bodies, total: output.length },
   });
+  // Recover past sessions that ended with no /kb:save, in a detached process that the hook does
+  // not wait for. Only at the new start of a session a person watches, never in a recovery run.
+  if (fresh && store.exists() && !process.env[RECOVER_ENV] && wanted(store, session)) startRecovery(store, cwd, session);
   // Fetch changes from other machines in the background, at most once per 5 minutes.
   kickSync(store, 5 * 60_000);
 } catch {

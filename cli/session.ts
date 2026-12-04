@@ -55,6 +55,12 @@ export interface UnsavedSession {
 
 const safe = (session: string) => session.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100);
 
+/** The file of a session in a folder of the state: a recovery's claim, its list of notes, its rules. */
+export const sessionFile = (store: Store, folder: string, session: string) => store.statePath(join(folder, `${safe(session)}.json`));
+
+/** The claim of an automatic recovery of a session: its attempts, and the last error. See hooks/recover-run.ts. */
+export const CLAIMS = "recover-claims";
+
 /** Where /kb:recover keeps what a session said, until the session is marked or forgotten. */
 const recoverPath = (store: Store, session: string) => store.statePath(join("recover", `${safe(session)}.md`));
 
@@ -103,6 +109,29 @@ export function pruneMemoryBackups(store: Store, days: number, now = Date.now())
   }
 }
 
+/**
+ * Remove the files of a state folder that did not change for `days`. The lists of what a recovery
+ * wrote (`recovered/`) go this way, with the trash: after that, the undo has nothing to take back.
+ */
+export function pruneFolder(store: Store, folder: string, days: number, now = Date.now()): void {
+  const root = store.statePath(folder);
+  const at = now - days * 86_400_000;
+  if (!Number.isFinite(at)) return;
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return; // nothing was ever written there on this machine
+  }
+  for (const name of names) {
+    try {
+      if (statSync(join(root, name)).mtimeMs < at) rmSync(join(root, name), { force: true });
+    } catch {
+      // a file that went in the meantime
+    }
+  }
+}
+
 const markPath = (store: Store, session: string) => store.statePath(`unsaved-${safe(session)}.json`);
 /** The mark of a session that ended and runs again. It is no unsaved session while it runs. */
 const livePath = (store: Store, session: string) => store.statePath(`live-${safe(session)}.json`);
@@ -121,6 +150,7 @@ export function markSaved(store: Store, session: string): void {
   rmSync(markPath(store, session), { force: true });
   rmSync(livePath(store, session), { force: true });
   rmSync(recoverPath(store, session), { force: true });
+  rmSync(sessionFile(store, CLAIMS, session), { force: true });
   // The save holds what the compaction left in the summary. The session may go on and end with
   // more unsaved, and that is a new unsaved session: the old compaction must not come back with it.
   rmSync(compactedPath(store, session), { force: true });
@@ -193,8 +223,8 @@ export function isLive(store: Store, session: string): boolean {
 /**
  * Change the mark of an unsaved session, and say if it was written. The mark is written in place,
  * and only while it exists: a write to a new file would bring back a mark that `kb saved`
- * or a forget removed a moment ago. The mark keeps its age, so it still goes 7 days after the
- * session ended. Never throws: a store that cannot be written changes nothing.
+ * or a forget removed a moment ago. The mark keeps its age, so a mark not worth a recovery still
+ * goes 7 days after the session ended. Never throws: a store that cannot be written changes nothing.
  */
 function changeMark(store: Store, session: string, change: (mark: UnsavedSession) => void): boolean {
   if (isSaved(store, session)) return false;
@@ -392,6 +422,7 @@ const AGES = /^(unsaved|live|saved|told|compacted)-/;
  */
 export function forgetUnsaved(store: Store, session: string, why: ForgetWhy, by?: string): boolean {
   rmSync(recoverPath(store, session), { force: true });
+  rmSync(sessionFile(store, CLAIMS, session), { force: true });
   rmSync(compactedPath(store, session), { force: true });
   const path = markPath(store, session);
   if (!existsSync(path)) return false;
@@ -412,8 +443,8 @@ export function isDir(path: string | null | undefined): path is string {
 }
 
 /**
- * The unsaved sessions of every directory on this machine, the oldest first. Each stays until
- * /kb:recover saves it or the user forgets it, or for 7 days. A session whose transcript is gone
+ * The unsaved sessions of every directory on this machine, the oldest first. Each stays until a
+ * recovery saves it or the user forgets it. One that is not worth a recovery goes after 7 days. A session whose transcript is gone
  * is forgotten, as nothing can recover it. A transcript that is there and cannot be read now
  * keeps its session.
  */
@@ -446,8 +477,10 @@ export function allUnsaved(store: Store): UnsavedSession[] {
         dropOld(path);
         continue;
       }
-      // An old mark has no value: nobody will ask for it. With no transcript, nothing can recover it.
-      const why = old(path) ? "aged" : gone(entry.transcript) ? "gone" : null;
+      // With no transcript, nothing can recover it. A mark of a session that is worth a recovery
+      // stays while its transcript does: Claude Code keeps it for cleanupPeriodDays (30 by default),
+      // and a session start recovers a few each day. Any other old mark has no value.
+      const why = gone(entry.transcript) ? "gone" : old(path) && !entry.logged ? "aged" : null;
       if (!why) found.push(entry);
       // A mark under a name that its session does not give is removed with no line.
       else if (!forgetUnsaved(store, entry.session, why)) rmSync(path, { force: true });

@@ -1,0 +1,312 @@
+// What a recovery of a past session leaves on this machine, in the state folder. A recovery saves
+// the knowledge of a session that ended with no /kb:save: a session start runs one by itself
+// (hooks/recover-run.ts), and /kb:recover runs one when the user types it.
+// - recovered/<session>.json: the notes it wrote, so `kb trash --recovered-from` takes it back.
+// - recover-claims/<session>.json: the attempts of the automatic run, and its last error.
+// - recover-rules/<session>.json: the rules it found, which wait for the user's yes.
+// - recover-count.json: how many automatic runs started today.
+// Nothing here is synced: a recovery is of a transcript on this machine.
+
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { logEvent } from "./log.ts";
+import { KbError } from "./note.ts";
+import { repoRoot } from "./repos.ts";
+import { resolveRepo } from "./scope.ts";
+import { CLAIMS, type UnsavedSession, isDir, isLive, markSaved, sessionFile, unsavedSession } from "./session.ts";
+import { type Store, writeAtomic } from "./store.ts";
+import { moveNotes, nowIso, revertChange } from "./write.ts";
+
+/**
+ * Set in the environment of an automatic recovery run. Its own SessionStart starts no recovery and
+ * its SessionEnd leaves no mark, should a kb hook run in it at all.
+ */
+export const RECOVER_ENV = "KB_RECOVER_RUN";
+
+/** tidyTrash prunes this folder by name (cli/write.ts). */
+const LEDGERS = "recovered";
+const RULES = "recover-rules";
+const COUNT = "recover-count.json";
+
+function readFile<T>(path: string): T | null {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** A random id for one operation, such as one recovery. */
+export const operationId = () => randomBytes(6).toString("hex");
+
+// --- The list of notes that a recovery wrote ---
+
+export interface LedgerEntry {
+  id: string;
+  /** `created`: the trash takes it back. `updated`: `kb revert` writes the old text back. */
+  change: "created" | "updated";
+  /** For an update: what `kb revert` takes to write back the text from before it. */
+  op?: string;
+  at: string;
+  /** Taken back by `kb trash --recovered-from`. */
+  done?: true;
+}
+
+export interface Ledger {
+  session: string;
+  entries: LedgerEntry[];
+  /** When `kb trash --recovered-from` took back every entry. */
+  undone?: string;
+}
+
+export const readLedger = (store: Store, session: string) => readFile<Ledger>(sessionFile(store, LEDGERS, session));
+
+/**
+ * Add one write of a recovery to the list of its session. `kb add --recovered-from` calls it after
+ * the write. A note that the recovery wrote before keeps its first entry, and an update adds its own.
+ */
+export function recordInLedger(store: Store, session: string, entry: Omit<LedgerEntry, "at">): void {
+  const ledger = readLedger(store, session) ?? { session, entries: [] };
+  ledger.entries.push({ ...entry, at: nowIso() });
+  delete ledger.undone;
+  writeAtomic(sessionFile(store, LEDGERS, session), `${JSON.stringify(ledger, null, 2)}\n`);
+}
+
+export interface Undo {
+  session: string;
+  trashed: string[];
+  reverted: string[];
+  /** Taken back before, by an earlier run of the command. */
+  before: string[];
+  /** Not taken back, and why. The note and its old text stay as they are. */
+  refused: { id: string; why: string }[];
+}
+
+/**
+ * Take back what the recovery of one session wrote, and nothing else: each note it created goes to
+ * the trash, and each note it updated gets its old text back through `kb revert`, the newest first.
+ * A note that it created and then updated goes to the trash whole. Each step is marked when it is
+ * done, so a second run does only what is left. A revert that would lose a later change is refused,
+ * and the entry stays for a later run.
+ */
+export function undoRecovery(store: Store, session: string): Undo {
+  const ledger = readLedger(store, session);
+  if (!ledger || ledger.entries.length === 0) {
+    const days = store.config().trashDays;
+    throw new KbError(`no recovery of session ${session} is on record on this machine. Either no recovery of it wrote a note, or its list went after ${days} days (trashDays). Nothing changed.`);
+  }
+  const result: Undo = { session, trashed: [], reverted: [], before: [], refused: [] };
+  const created = new Set(ledger.entries.filter((e) => e.change === "created").map((e) => e.id));
+  const save = () => writeAtomic(sessionFile(store, LEDGERS, session), `${JSON.stringify(ledger, null, 2)}\n`);
+  for (const entry of [...ledger.entries].reverse()) {
+    if (entry.done) {
+      if (!result.before.includes(entry.id)) result.before.push(entry.id);
+      continue;
+    }
+    // The trash takes back the whole note, with each update of the same recovery.
+    if (entry.change === "updated" && created.has(entry.id)) {
+      entry.done = true;
+      continue;
+    }
+    const note = store.find(entry.id);
+    try {
+      if (entry.change === "created") {
+        // A note that is in the trash already, or that the user deleted, needs nothing.
+        if (note && !note.trashed) {
+          moveNotes(store, [entry.id], true);
+          result.trashed.push(entry.id);
+        } else result.before.push(entry.id);
+      } else {
+        if (!entry.op) throw new KbError("the recovery kept no old text of it");
+        // `kb revert`, as the command runs it: it refuses when the note changed after the recovery wrote it.
+        const { done } = revertChange(store, entry.id, entry.op, `kb: revert ${entry.id}, which a recovery of ${session} updated`);
+        (done ? result.before : result.reverted).push(entry.id);
+      }
+      entry.done = true;
+    } catch (error) {
+      if (!(error instanceof KbError)) throw error;
+      result.refused.push({ id: entry.id, why: error.message });
+    }
+    save();
+  }
+  for (const entry of ledger.entries) if (entry.change === "updated" && created.has(entry.id)) entry.done = true;
+  if (ledger.entries.every((e) => e.done)) ledger.undone ??= nowIso();
+  save();
+  return result;
+}
+
+// --- The mark that a session is saved ---
+
+/** Two times of a mark that are the same moment, however they are written. */
+const sameTime = (a: string, b: string) => a === b || Date.parse(a) === Date.parse(b);
+
+/**
+ * Record that a session saved its knowledge: `kb saved`, and the end of an automatic recovery.
+ * `by` is the session that asks. `read` is the end of the session that a recovery read. Returns
+ * true when another session recovered it. Refused, with nothing recorded, when the session runs
+ * again or ran again after the read: what it said since is in no note.
+ */
+export function settleSaved(store: Store, session: string, by: string | undefined, read?: string): boolean {
+  // A session that ended with no checkpoint, and that another session now saves, is recovered. A
+  // session that was resumed and saves itself is saved, as any session is.
+  const mark = store.exists() ? unsavedSession(store, session) : null;
+  // The session was resumed while another session recovered it. What it learns from now on is
+  // not in the notes of that recovery, so only the session itself can say that it is saved.
+  if (mark === null && (read !== undefined || (by !== undefined && by !== session)) && store.exists() && isLive(store, session)) {
+    throw new KbError(`session ${session} runs again: the user resumed it. Nothing was recorded. It gets a new record when it ends. Recover it again then.`);
+  }
+  // It was resumed, and it ended again in that time. The record is now of a longer session than
+  // the one that the recovery read, so it stays for a second recovery.
+  if (mark !== null && read !== undefined && !sameTime(mark.ended, read)) {
+    throw new KbError(`session ${session} ran again and ended at ${mark.ended}, after this recovery read it. Nothing was recorded. Recover it again: /kb:recover reads what it said since.`);
+  }
+  const recovered = mark !== null && by !== session;
+  if (store.exists()) markSaved(store, session);
+  // The event has the scope of the old session, so the audit can count the recoveries of a project.
+  if (recovered) logEvent(store, { ev: "recover", session, by, notes: mark.notes ?? [], ...(mark.reason ? { reason: mark.reason } : {}), ...(mark.scope !== undefined ? { scope: mark.scope ?? "global" } : {}) });
+  else logEvent(store, { ev: "checkpoint", session });
+  return recovered;
+}
+
+// --- The claim of an automatic run ---
+
+/** A session whose automatic recovery failed this often is not tried again by itself. */
+export const MAX_ATTEMPTS = 2;
+/** A claim older than this is no longer in progress: the run died, or hangs. */
+export const CLAIM_MS = 30 * 60_000;
+
+export interface Claim {
+  attempts: number;
+  /** When the last attempt started. */
+  started: string;
+  /** The process of the run while it works. It goes when the attempt ends. */
+  pid?: number;
+  /** Why the last attempt failed. */
+  error?: string;
+}
+
+export const readClaim = (store: Store, session: string) => readFile<Claim>(sessionFile(store, CLAIMS, session));
+export const writeClaim = (store: Store, session: string, claim: Claim) => writeAtomic(sessionFile(store, CLAIMS, session), `${JSON.stringify(claim)}\n`);
+export const dropClaim = (store: Store, session: string) => rmSync(sessionFile(store, CLAIMS, session), { force: true });
+
+export const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** An attempt that runs now: its process is there, and it started less than 30 minutes ago. */
+export const inProgress = (claim: Claim | null, now = Date.now()) => claim?.pid !== undefined && alive(claim.pid) && now - Date.parse(claim.started) < CLAIM_MS;
+
+/** Failed too often: kb does not try it again by itself. /kb:recover still can. */
+export const givenUp = (claim: Claim | null, now = Date.now()) => claim !== null && claim.attempts >= MAX_ATTEMPTS && !inProgress(claim, now);
+
+/** The sessions whose automatic recovery failed too often, with the last error of each. */
+export function givenUpSessions(store: Store, unsaved: UnsavedSession[]): { session: UnsavedSession; error: string }[] {
+  return unsaved.flatMap((session) => {
+    const claim = readClaim(store, session.session);
+    return givenUp(claim) ? [{ session, error: claim!.error ?? "the run stopped before it finished" }] : [];
+  });
+}
+
+// --- The count of the day ---
+
+/** The day in local time, as the daily limit counts it. */
+export function localDay(now = new Date()): string {
+  const two = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+}
+
+/** How many automatic runs started today on this machine. */
+export function startedToday(store: Store, now = new Date()): number {
+  const count = readFile<{ day: string; runs: number }>(store.statePath(COUNT));
+  return count?.day === localDay(now) && Number.isInteger(count.runs) ? count.runs : 0;
+}
+
+/** Count one more run today. Only the runner writes it, under its lock. */
+export function countRun(store: Store, now = new Date()): void {
+  writeAtomic(store.statePath(COUNT), `${JSON.stringify({ day: localDay(now), runs: startedToday(store, now) + 1 })}\n`);
+}
+
+// --- The rules that a recovery found ---
+
+export interface FoundRules {
+  session: string;
+  ended: string;
+  cwd: string;
+  scope: string | null;
+  /** A checkout of the repo to pass to `kb instructions --repo`, or null. */
+  dir: string | null;
+  rules: string[];
+}
+
+export function saveRules(store: Store, found: FoundRules): void {
+  writeAtomic(sessionFile(store, RULES, found.session), `${JSON.stringify(found, null, 2)}\n`, 0o600);
+}
+
+/** The rules that wait for the user's yes, the oldest session first. */
+export function waitingRules(store: Store): FoundRules[] {
+  let names: string[];
+  try {
+    names = readdirSync(store.statePath(RULES));
+  } catch {
+    return [];
+  }
+  return names
+    .flatMap((name) => {
+      const found = readFile<FoundRules>(store.statePath(`${RULES}/${name}`));
+      return found && Array.isArray(found.rules) && found.rules.length > 0 ? [found] : [];
+    })
+    .sort((a, b) => a.ended.localeCompare(b.ended));
+}
+
+/** The user answered for the rules of a session. Says if there were any. */
+export function dropRules(store: Store, session: string): boolean {
+  const path = sessionFile(store, RULES, session);
+  try {
+    statSync(path);
+  } catch {
+    return false;
+  }
+  rmSync(path, { force: true });
+  return true;
+}
+
+// --- Where the notes of a session go ---
+
+/** "global" and each scope that has a note, active or in the trash. */
+export function knownScopes(store: Store): string[] {
+  const scopes = new Set([...store.notes(), ...store.notes({ trashed: true })].map((n) => n.scope));
+  scopes.delete("global");
+  return ["global", ...[...scopes].sort()];
+}
+
+export interface Place {
+  /** The repo id, "global" for a session outside any repo, or null when nobody knows it. */
+  scope: string | null;
+  /** The directory the session ran in is still there. */
+  exists: boolean;
+  /**
+   * A checkout to pass as --repo: that directory, the root around it, the main checkout of its
+   * repo, or the checkout of the same repo that kb saw last. Null when none is on disk. The
+   * worktree of a finished run is often deleted, and the main checkout stays.
+   */
+  dir: string | null;
+  /**
+   * False when no note can be written: the scope is not known, or the repo has no note yet and no
+   * checkout, so `kb add` cannot start its notes.
+   */
+  recoverable: boolean;
+}
+
+/** Where the notes of an unsaved session go, for the session or run that recovers it. */
+export function placeOf(store: Store, session: UnsavedSession, known: Set<string> = new Set(knownScopes(store))): Place {
+  const own = [session.cwd, session.root].find(isDir) ?? null;
+  // A mark of an older kb has no scope. The directory still says it, while it is there.
+  const scope = session.scope !== undefined ? (session.scope ?? "global") : own ? (resolveRepo(own, store, { record: false }).scope ?? "global") : null;
+  const dir = own ?? (isDir(session.main) ? session.main : scope && scope !== "global" ? (repoRoot(store, scope) ?? null) : null);
+  return { scope, exists: isDir(session.cwd), dir, recoverable: scope !== null && (scope === "global" || dir !== null || known.has(scope)) };
+}

@@ -117,8 +117,10 @@ export type LogEvent = Who &
      * `command` the one command that takes it back. `kb status` and the digest line of a session
      * start list it, once, in the window after the start that comes next. A command must be whole:
      * no "..." and no list cut short, and it must never lose an older version of a note.
+     * A recovery by itself (kind `recover`) adds `op`, the id of that recovery, `notes`, how many
+     * notes it wrote, and in `session` the past session it read.
      */
-    | { ev: "did"; kind: string; what: string; command: string }
+    | { ev: "did"; kind: string; what: string; command: string; op?: string; notes?: number }
   );
 
 /** An event as the log holds it. A reader must expect kinds and fields that a later kb wrote. */

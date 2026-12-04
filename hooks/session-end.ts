@@ -1,7 +1,7 @@
 // SessionEnd hook, for every reason a session ends: /clear, an exit, a logout, a switch to another
 // session, and the end of a headless run. Nothing can run before the end, so this records a session
 // that ended with no checkpoint, or with a prompt typed after its last checkpoint. A later
-// SessionStart then says that /kb:recover saves it.
+// SessionStart then recovers it by itself (hooks/recover-run.ts).
 // SessionEnd has a 1.5 second limit and its output is discarded. The record is one small write,
 // and it comes before any git call: on a large repo or a slow disk the hook is killed in git, and
 // the session still has its record. Then come the repo of the record, and one line in the event
@@ -10,6 +10,7 @@
 import { existsSync } from "node:fs";
 import { RUN_ENV } from "../cli/audit-run.ts";
 import { hookWho, logEvent } from "../cli/log.ts";
+import { RECOVER_ENV } from "../cli/recovery.ts";
 import { mainCheckout, resolveRepo } from "../cli/scope.ts";
 import { isSaved, recordPlace, recordUnsaved, savedAt, unsave } from "../cli/session.ts";
 import { promptAfter } from "./transcript.ts";
@@ -24,6 +25,8 @@ try {
     typeof input?.session_id === "string" &&
     // The agent of `kb audit` reads notes and proposes. It learns nothing that a note must keep.
     !process.env[RUN_ENV] &&
+    // An automatic recovery run reads an old session. It is no session to recover.
+    !process.env[RECOVER_ENV] &&
     store.exists()
   ) {
     // A later kb may get a reason that this one does not know. Every end is recorded.

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Stands in for `claude -p` in the tests of the automatic recovery. FAKE_RECOVER says what it does.
+# It reads the session and its end from the prompt, as the real run does, and writes with the real kb.
+prompt="$2"
+session=$(printf '%s\n' "$prompt" | sed -n 's/.*Its session id is `\([^`]*\)`.*/\1/p' | head -n 1)
+ended=$(printf '%s\n' "$prompt" | sed -n 's/.*and ended `\([^`]*\)`.*/\1/p' | head -n 1)
+answer() {
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"report":"ok","rules":%s,"failed":""}}\n' "${FAKE_RULES:-[]}"
+}
+add() {
+  printf '%s' "$1" > "$PWD/note.json"
+  kb add --file "$PWD/note.json" --as-of "$ended" --recovered-from "$session" > /dev/null
+}
+case "$FAKE_RECOVER" in
+  save)
+    add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
+    answer ;;
+  update)
+    add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
+    add "{\"id\":\"$FAKE_ID\",\"body\":\"The text of the recovery.\"}"
+    answer ;;
+  *) echo "API Error: the usage limit is reached" >&2; exit 1 ;;
+esac
