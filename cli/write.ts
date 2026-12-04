@@ -9,8 +9,8 @@ import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNo
 import { moveRepo } from "./repos.ts";
 import { type RepoInfo, commitAt } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
-import { pruneMemoryBackups } from "./session.ts";
-import { pruneVersions, saveReceipt } from "./versions.ts";
+import { pruneFolder, pruneMemoryBackups } from "./session.ts";
+import { pruneVersions, revertReceipt, saveReceipt } from "./versions.ts";
 import { clearStaleCache } from "./stale.ts";
 import { type Store, type StoredNote, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
@@ -38,6 +38,21 @@ export function afterWrite(store: Store, message: string): void {
  */
 export function logWrites(store: Store, op: WriteOp, ids: string[], neighbors: string[] = [], from?: string): void {
   logEvent(store, ids.map((note) => ({ ev: "write" as const, note, op, ...(from ? { from } : {}), ...(neighbors.length > 0 ? { neighbors } : {}) })));
+}
+
+/**
+ * `kb revert <id> <op>`: write back the exact bytes a note had before the change `op` that kb made
+ * by itself. `done` is true when the note has them already. The lock holds from the read of the
+ * file to the write, so no other kb write comes between. Refused when the note changed after kb
+ * wrote it. `message` is the text of the commit.
+ */
+export function revertChange(store: Store, id: string, op: string, message = `kb: revert ${id} to the text before ${op}`): { path: string; done: boolean } {
+  const result = store.withGitLock(() => revertReceipt(store, id, op));
+  if (result === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${id}. Try again.`);
+  if (result.done) return result;
+  afterWrite(store, message);
+  logWrites(store, "update", [id]);
+  return result;
 }
 
 /** Every note of the store, or only the active (false) or trashed (true) ones. */
@@ -111,9 +126,11 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * (Note.unconfirmed), with the session that wrote it. Under the git lock, from the read of the
  * file to the write, kb saves a receipt of the exact bytes before and after, and only then writes.
  * `op` names the receipt, which `kb revert` takes. When the receipt or the lock fails, nothing is written.
+ * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
+ * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
  * `confirm`: a person made the change, in the page, so it ends the mark.
  */
-export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false }: { auto?: { by?: string }; confirm?: boolean } = {}): { id: string; path: string; op?: string } {
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
   let written: { id: string; path: string; op?: string };
   if (!auto) {
     const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
@@ -121,9 +138,11 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
   } else {
     const held = store.withGitLock(() => {
       const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
+      if (unchanged && !changesContent(note, existing)) throw unchanged(existing.id);
       const before = readFileSync(existing.path);
       const after = Buffer.from(serializeNote(note), "utf8");
       const op = saveReceipt(store, note.id, before, after);
+      onReceipt?.(note.id, op);
       writeAtomic(existing.path, after);
       store.track(existing.path);
       return { id: note.id, path: existing.path, op };
@@ -136,6 +155,12 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
   logWrites(store, "update", [written.id], [], from);
   return written;
 }
+
+/** The fields of a note that hold what it says and when it loads. */
+export const CONTENT_FIELDS = ["title", "body", "kind", "anchors", "triggers", "promoted_to", "supersedes"] as const;
+
+/** The built note says something other than the stored note, or loads at other times. */
+const changesContent = (note: Note, existing: Note) => CONTENT_FIELDS.some((field) => JSON.stringify(note[field]) !== JSON.stringify(existing[field]));
 
 /** The note that an update makes: the given fields merged over the active note. Nothing is written. */
 function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false): { note: Note; existing: StoredNote } {
@@ -402,6 +427,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   try {
     pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
     pruneVersions(store, days, Date.parse(now)); // so do the old texts that `kb revert` takes
+    pruneFolder(store, "recovered", days, Date.parse(now)); // and the lists that `kb trash --recovered-from` takes back
   } catch {
     // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
   }

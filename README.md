@@ -142,7 +142,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     line of an older kb has no count. It says only that a session ended with no checkpoint.
   - `recover`: another session saved its knowledge, with the notes it wrote.
   - `forgotten`: its record was dropped with no recovery, and why: `short` (nothing to recover),
-    `user` (`kb unsaved --forget`), `aged` (7 days) or `gone` (no transcript). The line says if
+    `user` (`kb unsaved --forget`), `aged` (7 days, only a session not worth a recovery) or `gone`
+    (no transcript). The line says if
     the session was worth a recovery.
 
   `kb log` sums them in one line. A read writes nothing to the store, so it makes no commit and no sync. A check
@@ -186,7 +187,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   `kb status` says that older history is not available. The hook and `kb status` find the
   waiting items with one function and one rule of freshness. A stale count that only `kb status`
   could make, because the cache is old, is labeled as new since the digest line. Items that wait:
-  sessions that ended with no `/kb:save` (`/kb:recover`), a session that was compacted with
+  past sessions that kb could not recover by itself (`/kb:recover all`), a past session that
+  kb cannot save because its folder and repo are gone (`/kb:recover forget <session id>`), rules that a recovery
+  found (`/kb:recover rules`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
   moved from (`kb scope move`). One item kind is one entry in `KINDS` in `hooks/status.ts`.
@@ -306,14 +309,63 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
   adds. Apply writes the file and does not commit it. This is the only write `kb` makes inside a
   repo. A moved note is no longer injected.
-- **A missed checkpoint can be recovered.** Nothing can run before a session ends, but the
+- **A missed checkpoint is recovered by itself.** Nothing can run before a session ends, but the
   transcript stays on disk. So every session that ends with no checkpoint is recorded: after
   `/clear`, an exit, a logout, a switch to another session, and the end of a headless run. The
   record keeps the repo id, the directory and the main checkout of the repo of that moment,
-  because a finished run often loses its folder. `kb status` lists the sessions of this checkout
-  as one item, and a new session in that checkout counts it in the digest line once per day. A
-  headless run (`claude -p`, or a run of the Agent SDK) gets no line and does not use up the
-  day. Recovery runs only when you type `/kb:recover`.
+  because a finished run often loses its folder.
+  - The new start of a session that a person watches (startup or `/clear`) starts a detached
+    process and does not wait for it (`hooks/recover-run.ts`). The start reads only the marks and
+    asks git nothing about a past session, so a slow repo cannot hold it. The process measures the sessions that no
+    start measured yet, then recovers up to 2 that are worth it: those of this checkout first,
+    then those of other directories, the newest first. Each one is one headless Sonnet run
+    (`claude -p --setting-sources ""`, so no plugin and no kb hook loads in it) with the prompt of
+    `/kb:recover`. It may run `kb search`, `kb show`, `kb add` and `kb help`, and read and write
+    files in its own temp folder, which holds its conversation and a copy of the save skill.
+    Nothing else: it loads no MCP server, reads nothing outside that folder
+    (`blockReadsOutsideWorkingDirectories`), and keeps no transcript of its own
+    (`--no-session-persistence`). kb holds each command of the run to the same limits, whatever
+    the run passes: no other `kb` command, no `--repo` (kb knows the checkout of the old
+    session), no changed lines in `kb show`, and `kb add` only with `--recovered-from` that
+    session and a `--file` in the run's folder.
+  - The run gets less of the conversation than `/kb:recover` does. Its commits line is a count
+    with no subjects, its earlier notes are ids with no titles, and a failed call keeps its error
+    but not the call that then worked. In a test run, the note of a fix then said the port but
+    lost the name of the variable that set it.
+  - A machine starts at most `recoverPerDay` runs per day (local.json, 15 by default, local time).
+    A clock that goes back by up to 2 days still counts the runs of the days it left. A clock
+    that steps forward during a run can let one extra helper start on that day.
+    `0` turns the recovery by itself off, and `kb status` then lists the sessions for `/kb:recover`.
+    A measured run took 26 s and 11 turns: 3,200 output tokens and 371,000 input tokens, most of
+    them cached, or $0.17 at list price.
+  - A failed run (no network, a quota, an older Claude Code with no `--json-schema`) records its
+    error, and the session stays unsaved. After 2 failed runs on the same mark kb does not try it
+    again by itself: `kb status` lists it with the error, for `/kb:recover all`. When the session
+    runs and ends again, its new mark gets its own 2 runs. The runner makes a claim of the session
+    before it starts the helper. The runner stops its own helper after 10 minutes, and the helper
+    stops at its turn limit (40). No runner signals a process that it did not start. When a runner
+    dies, or the machine sleeps, its claim blocks a second helper for 60 minutes. Then a later
+    runner takes the claim over.
+  - Each write of a run is fenced. The claim holds a random token and the end time of the mark
+    that the runner read, and the runner gives the helper both. `kb add` in the run writes only
+    while the claim still holds that token and that end time, and the mark still has that end
+    time. So an old helper whose claim was taken over, or that read a session which then ran
+    again, writes nothing. A command with any of the variables of a run is a run, and a run that
+    lacks one of them writes nothing. Each note is verified at that end time, and kb drops any
+    time or check field that the run passes (`last_verified`, `verified_at_commit` and the like).
+    An update of a run must change the content of the note (title, body, kind, anchors,
+    triggers, `promoted_to` or `supersedes`). `kb trash` is not allowed in a run.
+  - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
+    session confirms it), has low confidence, and is verified at the time the old session ended.
+    Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the
+    digest line, and `kb trash --recovered-from <session>` in `kb status`. That command takes back
+    that recovery and nothing else: each note it made goes to the trash, and each note it updated
+    gets its old text back with `kb revert`, the newest first. A note it made goes to the trash
+    only while it holds the exact bytes the recovery wrote. kb keeps and names a note that you
+    edited or confirmed, or that a later write changed. A second run does only what is
+    left. The list of a recovery is in `.state/recovered/`, and it goes after `trashDays`.
+  - The run writes no instruction file. A rule that the old session stated waits in
+    `.state/recover-rules/`, and `kb status` lists it for `/kb:recover rules`, which asks you.
   - A checkpoint saves what came before it. When you type a prompt after it, in the same session
     or in a resume of it, the end of the session records it again, from the time of the
     checkpoint on. The end reads only the last 256 KB of the transcript for this. A later measure
@@ -364,7 +416,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     confidence. So `kb stale` sees the changes made since then. A note that somebody checked after
     that time stays as it is: the report lists what the old session adds under "Check by hand".
   - The subagent writes no instruction file. It lists each rule it found, and you say which still
-    hold. The session counts as saved only after that. Until then the line comes back. Each note
+    hold. The session counts as saved only after that. Each note
     of a recovery is recorded in the session (`kb add --recovered-from`), so a second
     `/kb:recover` adds no note twice. The log records the recovery and its notes.
   - The text of the old session is in `.state/recover/`, readable by you only. It goes when the
@@ -375,11 +427,13 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     characters, or 3 failed tool calls. Calls that the agent made at once and that fail count
     once. A slash command counts only for the arguments you typed
     after it, and a `/kb:recover` turn does not count, so a session that only recovered another
-    one is not reported. A record goes after 7 days.
+    one is not reported. A record that is not worth a recovery goes after 7 days. A record that is
+    worth one stays while its transcript does: Claude Code keeps it for `cleanupPeriodDays`, 30
+    days by default.
   - A session start never reads a transcript over 2 MB: such a session is reported as it is. The
     whole step has 300 ms. A session it could not measure in that time waits for a later start.
 
-  Nothing runs in the background. Before a compaction, a hook tells the summary what to keep.
+  Only the recovery runs in the background. Before a compaction, a hook tells the summary what to keep.
   When no checkpoint ran, `kb status` lists the session until it saves again.
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
@@ -424,7 +478,7 @@ Two files hold settings. kb writes no default into either one, so a new default 
 
 - `kb.config.json` syncs to every machine: `budgets`, `holdback`, `decayDays`, `expireDays`,
   `trashDays` and `autocommit`. Put in only the keys you change.
-- `local.json` stays on its machine: `sync` (true) and `globalInstructions`. Where it has no value,
+- `local.json` stays on its machine: `sync` (true), `globalInstructions` and `recoverPerDay` (15). Where it has no value,
   kb reads the key from `kb.config.json`, and where that has none, the default holds. A clone of a
   store has no `local.json`, so it syncs, and a clone you use for a test needs `"sync": false` in
   its `local.json`.
@@ -495,6 +549,7 @@ kb add --recovered-from <session-id>   also record the note in that unsaved sess
 kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
 kb trash <id> --auto         a trash the agent started by itself: no mark, listed with its kb restore
 kb revert <id> <op>          write back the exact bytes a note had before kb changed it by itself
+kb trash --recovered-from <session-id>   take back what a recovery of that session wrote
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...
 kb trash <id>...             kb restore <id>...
@@ -512,6 +567,8 @@ kb log [--session id] [--since days]      (what the log says of each note, or of
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
 kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks
 kb unsaved --all             those of every directory, with the count per project
+kb unsaved --rules           the rules that a recovery found, which wait for your yes
+kb unsaved --rules-done <session-id>   you answered for the rules of that session
 kb version                   the commit kb runs from, as kb <12-digit sha> (pre-release). Also kb --version
 ```
 
@@ -607,8 +664,9 @@ kb syncs every note to git, so it refuses new text that holds a secret: `kb add`
 and the text or rule of an audit Apply. It knows the shape of common tokens and keys (GitHub, AWS,
 Anthropic, OpenAI, Slack, Stripe, Google, Twilio, Azure, Shopify, Mailgun, Telegram, DigitalOcean
 and more), an authorization header or a Bearer or Basic value, a password in a URL, a password of
-8 or more characters with a digit or a sign given to `password`, and a long random value given to a
-name such as `API_KEY`. The error names the kind and the place, never the secret. Write a
+8 or more characters with a digit or a sign given to `password`, 4 to 12 digits next to `pin`,
+`password`, `token` or a word such as `one-time code`, and a long random value given to a name such
+as `API_KEY`. The error names the kind and the place, never the secret. Write a
 placeholder instead. The scan knows common shapes only: a secret in another shape gets through, so
 do not count on it as the only guard.
 
@@ -648,10 +706,13 @@ only to sync the store with its git remote. This is what it touches:
 - **It syncs** the store only, and only when the store has a git remote and `sync` is on: notes,
   the trash, `kb.config.json` and the roll-ups in `activity/`. `.state/` (the event log, the
   recover files, the memory copies, audit proposals) never leaves the machine.
-- **It runs headless** in two places. `kb audit` and the page's Audit button start `claude -p`
-  with a short list of kb commands and reads in the repo only. `scripts/move-auto-memory.sh`
-  starts `claude -p` for each memory folder, when you run it. Each is a Claude Code session, and
-  it talks to Anthropic as any session does.
+- **It runs headless** in three places. `kb audit` and the page's Audit button start `claude -p`
+  with a short list of kb commands and reads in the repo only. A session start recovers past
+  sessions in `claude -p --setting-sources ""`, which may run `kb search`, `kb show`, `kb add` and
+  `kb help`, read only its own temp folder and the save skill, and write only in that folder
+  (`recoverPerDay` 0 turns it off).
+  `scripts/move-auto-memory.sh` starts `claude -p` for each memory folder, when you run it. Each is
+  a Claude Code session, and it talks to Anthropic as any session does.
 - **It serves** a page on `127.0.0.1` only, with a token per start. A request with another
   Host header is refused, unless the name is in `KB_SERVE_HOSTS` (a comma list, where a name that
   starts with a dot takes that domain and all names under it). Set it only for a reverse proxy you trust.

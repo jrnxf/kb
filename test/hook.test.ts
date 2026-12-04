@@ -9,7 +9,7 @@ import { forgetUnsaved, isLive, privateDir, pruneMemoryBackups, isSaved, markSav
 import { MEMORY_ON_FIX, MEMORY_RULE } from "../hooks/auto-memory.ts";
 import { OUTPUT_CLOSE, OUTPUT_OPEN, TAIL_BYTES } from "../hooks/transcript.ts";
 import { BUDGET_MS, ELSEWHERE_FLOOR, MIN_FAILED, PARSE_LIMIT, lostSessions } from "../hooks/unsaved-notice.ts";
-import { ROOT, kb, logged, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { ROOT, kb, logged, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore, tempStore as newStore } from "./helpers.ts";
 
 const HOOK = join(ROOT, "hooks", "session-start.sh");
 
@@ -344,6 +344,8 @@ describe("SessionStart hook", () => {
   test("stays under the 10,000 character limit at the largest budget, with the digest line", () => {
     const store = tempStore();
     writeFileSync(join(store.home, "kb.config.json"), JSON.stringify({ budgets: { contextChars: 20000 } }));
+    // With the recovery by itself off, the unsaved sessions are one more item that waits.
+    machineConfig(store, { recoverPerDay: 0 });
     // More index lines than the largest budget takes, so the context is as long as it can get.
     for (let i = 0; i < 300; i++) putNote(store, { id: `big-${i}`, title: `A fact with a title that takes some room in the index, number ${i}` });
     const repo = tempRepo();
@@ -487,7 +489,6 @@ describe("plugin files", () => {
   test("the recover skill sweeps every directory only with a question above 5 sessions, and 10 sessions at most per run", () => {
     const recover = readFileSync(join(ROOT, "skills", "recover", "SKILL.md"), "utf8");
     const prompt = recover.split("\n").filter((line) => line.startsWith("> ")).join("\n");
-    expect(/^argument-hint: (.*)$/m.exec(recover)![1]).toBe('"[all [yes]] | forget [<session id>]"');
     // The short sessions go before the list, so the counts the user sees are sessions worth a recovery.
     expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeGreaterThan(0);
     expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeLessThan(recover.indexOf("- Without `all`: run `kb unsaved --json`."));
@@ -496,9 +497,8 @@ describe("plugin files", () => {
     expect(recover).toContain("More than 5 sessions are left: ask the user before you start, unless the arguments are `all yes`.");
     expect(recover).toContain("Handle at most 10 sessions in one run: the 10 that ended first");
     expect(recover).toContain("More than 10: say how many remain");
-    // A session that kb cannot write a note for is reported, and its mark stays until it ages out.
+    // A session that kb cannot write a note for is reported.
     expect(recover).toContain('Report each entry with `recoverable` `false` in one line: "not recoverable');
-    expect(recover).toContain("Leave it. Its record goes after 7 days.");
     // Each note gets the scope of the old session, never the scope of the directory the sweep runs in.
     expect(prompt).toContain('Write `"scope": "<scope>"` in each note that step 3 gives the scope `"repo"`. Never write `"scope": "repo"`.');
     expect(prompt).toContain("When the scope is `global`, the session ran outside any repo: save only a fact that holds in every repo.");
@@ -774,6 +774,12 @@ describe("scripts/move-auto-memory.sh", () => {
 });
 
 describe("session notices", () => {
+  // These tests are of the sessions that wait for /kb:recover: the recovery by itself is off.
+  const tempStore = () => {
+    const store = newStore();
+    machineConfig(store, { recoverPerDay: 0 });
+    return store;
+  };
   const END = join(ROOT, "hooks", "session-end.sh");
   const end = (home: string, body: object) =>
     Bun.spawnSync([END], { cwd: plain(), env: { ...process.env, KB_HOME: home }, stdin: Buffer.from(JSON.stringify(body)), stdout: "pipe", stderr: "pipe" });
@@ -1810,21 +1816,24 @@ describe("session notices", () => {
     expect(events("unsaved")).toHaveLength(3);
     expect(events("ended")).toHaveLength(7);
 
-    // The user forgets one, one ages out, and one is recovered.
+    // The user forgets one, one loses its transcript, and one is recovered.
     const now = { cwd: repo, env: { KB_SESSION: "c" } };
     expect(kb(store, ["unsaved", "--forget", "dropped", "--json"], now).json).toEqual({ session: "dropped", forgotten: true });
     const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000);
     utimesSync(join(store.home, ".state", "unsaved-old.json"), eightDaysAgo, eightDaysAgo);
+    // A session worth a recovery does not age out while Claude Code keeps its transcript.
+    expect(unsaved(store, repo)).toEqual(["old", "kept"]);
+    rmSync(join(transcripts, "old.jsonl"));
     expect(unsaved(store, repo)).toEqual(["kept"]);
     kb(store, ["saved", "kept"], now);
-    expect(events("forgotten").slice(2)).toEqual([{ ev: "forgotten", session: "dropped", scope, why: "user", worth: true, by: "c" }, { ev: "forgotten", session: "old", scope, why: "aged", worth: true }]);
+    expect(events("forgotten").slice(2)).toEqual([{ ev: "forgotten", session: "dropped", scope, why: "user", worth: true, by: "c" }, { ev: "forgotten", session: "old", scope, why: "gone", worth: true }]);
     expect(events("recover")).toEqual([{ ev: "recover", session: "kept", scope, by: "c", notes: [], reason: "prompt_input_exit" }]);
     // A second forget of the same session drops nothing, and logs nothing.
     expect(kb(store, ["unsaved", "--forget", "dropped", "--json"], now).json).toEqual({ session: "dropped", forgotten: false });
     expect(events("forgotten")).toHaveLength(4);
 
-    expect(kb(store, ["log", "--json"]).json).toMatchObject({ checkpoints: 1, ended: { all: 7, checkpointed: 1 }, unsaved: 3, recovered: 1, forgotten: { short: 1, user: 1, aged: 1, gone: 1, worth: 2 } });
-    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a checkpoint | 3 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 1 aged out, 1 no transcript), 2 of them worth a recovery\n");
+    expect(kb(store, ["log", "--json"]).json).toMatchObject({ checkpoints: 1, ended: { all: 7, checkpointed: 1 }, unsaved: 3, recovered: 1, forgotten: { short: 1, user: 1, aged: 0, gone: 2, worth: 2 } });
+    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a checkpoint | 3 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 2 no transcript), 2 of them worth a recovery\n");
   });
 
   test("a notice is shown also when no note is visible", () => {
