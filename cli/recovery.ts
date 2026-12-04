@@ -35,11 +35,18 @@ export const RECOVER_TOKEN_ENV = "KB_RECOVER_TOKEN";
 /** The end of the session in the mark that the runner read. Each write of the run is verified then. */
 export const RECOVER_ENDED_ENV = "KB_RECOVER_ENDED";
 
+/**
+ * A command runs inside an automatic recovery when any of the variables that its runner sets has a
+ * value. Not only RECOVER_ENV: a command that lost one of them must not take the path of a
+ * /kb:recover and skip the limits and the fence of a run. An incomplete set then writes nothing (runFence).
+ */
+export const inRecoveryRun = () => [RECOVER_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, RECOVER_ENDED_ENV].some((name) => Boolean(process.env[name]));
+
 /** What a `kb` command in a run may be: read notes, and write the notes of that one recovery. */
 const RUN_COMMANDS = ["add", "search", "show", "help", "--help", "-h"];
 
 /**
- * The limits of a `kb` command inside an automatic run (RECOVER_ENV set). Claude Code lets the run
+ * The limits of a `kb` command inside an automatic run (inRecoveryRun). Claude Code lets the run
  * call `kb search`, `kb show` and `kb add` only, and these limits hold whatever flags it passes:
  * - no other command, so the run trashes, reverts and syncs nothing;
  * - no `--repo`: kb takes the checkout of the old session from RECOVER_REPO_ENV, so the run names
@@ -50,8 +57,7 @@ const RUN_COMMANDS = ["add", "search", "show", "help", "--help", "-h"];
  * It sets the repo flag to that checkout.
  */
 export function checkRunCommand(command: string | undefined, flags: Map<string, unknown>): void {
-  const run = process.env[RECOVER_ENV];
-  if (!run) return;
+  if (!inRecoveryRun()) return;
   if (command === undefined || !RUN_COMMANDS.includes(command)) {
     throw new KbError(`${command ? `kb ${command}` : "kb with no command"} is not open to an automatic recovery. It runs \`kb search\`, \`kb show\` and \`kb add\` only.`);
   }
@@ -287,12 +293,13 @@ export const CLAIM_MS = 60 * 60_000;
  * The claim that one runner starts the helper of a session. The runner makes it with an exclusive
  * create before the spawn, and removes it when the helper ended. No process is looked up by it:
  * only its age makes it stale. The token is new for each claim, and the helper writes only while
- * the claim holds it.
+ * the claim holds it and the end of the mark that the runner read (runFence).
  */
 export interface Claim {
   session: string;
   created: string;
   token: string;
+  ended: string;
 }
 
 /**
@@ -341,13 +348,14 @@ export function inProgress(store: Store, session: string, now = Date.now()): boo
  * recovery lists, which each write of a run holds from its fence to its end: the old helper's
  * write is then done, and its next one is refused. Only the runner calls this, under its lock.
  */
-export function takeClaim(store: Store, session: string, now = Date.now()): string | null {
+export function takeClaim(store: Store, mark: MarkKey, now = Date.now()): string | null {
+  const { session, ended } = mark;
   const path = claimPath(store, session);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const token = randomBytes(16).toString("hex");
   const create = () => {
     try {
-      writeFileSync(path, `${JSON.stringify({ session, created: isoTime(now), token } satisfies Claim)}\n`, { flag: "wx" });
+      writeFileSync(path, `${JSON.stringify({ session, created: isoTime(now), token, ended } satisfies Claim)}\n`, { flag: "wx" });
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -384,11 +392,13 @@ export function dropClaim(store: Store, session: string, token: string): void {
  * to the end of the write, so a takeover never comes between the fence and the write.
  */
 export function runFence(store: Store, mark: UnsavedSession | null): string {
+  const run = process.env[RECOVER_ENV];
   const session = process.env[RECOVER_SESSION_ENV];
   const token = process.env[RECOVER_TOKEN_ENV];
   const ended = process.env[RECOVER_ENDED_ENV];
-  if (!session || !token || !ended) throw new KbError("an automatic recovery writes only with the claim of its runner, and this run has none.");
-  if (readClaim(store, session)?.token !== token) throw new KbError(`another runner took over the recovery of the session ${session}, so this run writes nothing.`);
+  if (!run || !session || !token || !ended) throw new KbError("an automatic recovery writes only with the run, the session, the claim token and the end time that its runner gives, and this run lacks one, so it writes nothing.");
+  const claim = readClaim(store, session);
+  if (claim?.token !== token || typeof claim.ended !== "string" || !sameTime(claim.ended, ended)) throw new KbError(`another runner took over the recovery of the session ${session}, so this run writes nothing.`);
   if (!mark || !sameTime(mark.ended, ended)) throw new KbError(`the mark of the session ${session} changed after this run read it (the session ran again, or a save took it), so this run writes nothing.`);
   return ended;
 }
@@ -398,6 +408,7 @@ export function runFence(store: Store, mark: UnsavedSession | null): string {
  * automatic run drops them from its input: its time is the end of the session (runFence).
  */
 export const CHECK_FIELDS = ["created", "last_verified", "verified_at_commit", "anchor_hashes", "confidence", "trashed_at", "conflict_of", "unconfirmed", "unconfirmed_by"] as const;
+
 
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
 export const givenUp = (store: Store, mark: MarkKey, now = Date.now()) => (readAttempts(store, mark)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, mark.session, now);

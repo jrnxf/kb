@@ -310,7 +310,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
   // The claim comes before the spawn, so a runner that dies at any point leaves it to block a second helper.
   let token: string | null;
   try {
-    token = takeClaim(store, mark.session, clock().getTime());
+    token = takeClaim(store, mark, clock().getTime());
   } catch (error) {
     // The lock of the recovery lists stayed busy: another kb command writes there now.
     if (!(error instanceof KbError)) throw error;

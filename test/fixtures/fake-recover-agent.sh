@@ -39,7 +39,7 @@ case "$FAKE_RECOVER" in
   beside)
     # A /kb:recover of the same session writes while this run works, then this run fails.
     printf '%s' "{\"title\":\"A note of a recovery by hand\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Written beside the run.\"}" > "$PWD/hand.json"
-    KB_RECOVER_RUN= kb add --file "$PWD/hand.json" --recovered-from "$session" > /dev/null
+    KB_RECOVER_RUN= KB_RECOVER_SESSION= KB_RECOVER_TOKEN= KB_RECOVER_ENDED= kb add --file "$PWD/hand.json" --recovered-from "$session" > /dev/null
     echo "API Error: the usage limit is reached" >&2; exit 1 ;;
   *) echo "API Error: the usage limit is reached" >&2; exit 1 ;;
 esac

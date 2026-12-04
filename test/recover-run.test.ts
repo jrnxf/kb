@@ -460,7 +460,7 @@ describe("the limits of a kb command in a run", () => {
       return path;
     };
     // The runner's claim, and the end of the mark that it read.
-    const token = takeClaim(store, "s1")!;
+    const token = takeClaim(store, { session: "s1", ended: "2026-01-05T10:00:00Z" })!;
     const env = { KB_RECOVER_RUN: "run1", KB_RECOVER_SESSION: "s1", KB_RECOVER_TOKEN: token, KB_RECOVER_ENDED: "2026-01-05T10:00:00Z", KB_RECOVER_DIR: dir, KB_RECOVER_REPO: repo };
     return { store, repo, id, dir, outside, note, env };
   }
@@ -535,7 +535,7 @@ describe("the limits of a kb command in a run", () => {
     const { store, dir, note, env } = setup();
     const before = store.notes().length;
     // The claim is stale an hour later, and the next runner takes it over.
-    expect(takeClaim(store, "s1", Date.now() + CLAIM_MS + 60_000)).toBeTruthy();
+    expect(takeClaim(store, { session: "s1", ended: "2026-01-05T10:00:00Z" }, Date.now() + CLAIM_MS + 60_000)).toBeTruthy();
     const refused = kb(store, ["add", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env });
     expect(refused.code).toBe(1);
     expect(refused.stdout + refused.stderr).toContain("another runner took over the recovery of the session s1");
@@ -570,6 +570,24 @@ describe("the limits of a kb command in a run", () => {
     const note = store.find("older")!;
     expect(note).toMatchObject({ body: "The advice of the session.", last_verified: "2026-01-05T10:00:00Z", confidence: "low", unconfirmed: true });
     expect(note.verified_at_commit).not.toBe("abc1234");
+  });
+
+  // A run fails closed: a lost or changed variable must not take the path of a /kb:recover or pass the fence.
+  test("kb add with a part of the variables of a run, or an end time that its claim does not hold, writes nothing", () => {
+    const { store, repo, dir, note, env } = setup();
+    const before = store.notes().length;
+    for (const run of [{ KB_RECOVER_RUN: "" }, { KB_RECOVER_RUN: "run1", KB_RECOVER_TOKEN: "" }]) {
+      const refused = kb(store, ["add", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env: { ...env, ...run } });
+      expect(refused.code).toBe(1);
+      expect(refused.stdout + refused.stderr).toContain("lacks one, so it writes nothing");
+    }
+    // The session ran again. Its token is still good, but the claim holds the end of the old mark.
+    lost(store, "s1", repo, "2026-02-01T10:00:00Z");
+    const newer = kb(store, ["add", "--file", note(dir), "--recovered-from", "s1"], { cwd: dir, env: { ...env, KB_RECOVER_ENDED: "2026-02-01T10:00:00Z" } });
+    expect(newer.code).toBe(1);
+    expect(newer.stdout + newer.stderr).toContain("another runner took over the recovery of the session s1");
+    expect(store.notes().length).toBe(before);
+    expect(readLedger(store, "s1")).toBeNull();
   });
 
   // A /kb:recover of the same session may write while the run works. The run must not claim that write as its own.

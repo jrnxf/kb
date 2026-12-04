@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -330,7 +330,7 @@ function addNote(store: Store, args: Args, text: string): Output {
   const mark = from === undefined ? null : unsavedSession(store, from);
   // An automatic run writes only while its runner holds the claim and the mark is the one it read.
   // Its time is the end in that mark: a later mark would give old text a newer time.
-  const fenced = process.env[RECOVER_ENV] ? runFence(store, mark) : undefined;
+  const fenced = inRecoveryRun() ? runFence(store, mark) : undefined;
   if (from !== undefined && !mark) throw new KbError(`no unsaved session ${from}. \`kb unsaved\` lists them.`);
   // A fact from an earlier time, such as a session recovered later, is verified then and not now.
   const given = args.flags.has("as-of") ? asOfTime(String(args.flags.get("as-of")), clock) : undefined;
@@ -577,7 +577,7 @@ function cmdShow(store: Store, args: Args): Output {
   let diff: ChangedLines = { text: "", unknown: [], late: false };
   // An automatic recovery run gets no lines of the repo: a diff can hold a secret, and the run is
   // there to save an old session, not to check notes against today's code.
-  if (!note.trashed && note.scope !== "global" && note.anchors.length > 0 && !process.env[RECOVER_ENV]) {
+  if (!note.trashed && note.scope !== "global" && note.anchors.length > 0 && !inRecoveryRun()) {
     const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store, { record: false });
     if (repo.root && repo.scope === note.scope) changed = changedSinceCheck(note, repo.root);
     if (repo.root && changed.length > 0) diff = changedLines(note, changed, repo.root, SHOW_DIFF_CHARS);
