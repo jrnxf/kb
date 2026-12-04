@@ -2,7 +2,8 @@
 // user states belongs there, not in kb. An audit moves rules into the file of its scope: the global
 // audit into the global file, a repo audit into the repo's own file.
 
-import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -92,9 +93,27 @@ export function checkWritable(file: InstructionsFile): void {
   }
 }
 
-/** Write in place, so the file keeps its mode and every link to it. */
+/** Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes. */
 export function writeInstructions(file: InstructionsFile, content: string): void {
-  writeFileSync(file.path, content);
+  replaceFile(file.path, content);
+}
+
+/**
+ * Write a file whole or not at all: the bytes go to a file next to it, which then takes its place.
+ * A crash leaves the old file. The new file keeps the old one's mode. `path` must be the file
+ * itself, not a link to it, or the link would become a plain file.
+ */
+export function replaceFile(path: string, content: string): void {
+  const mode = existsSync(path) ? statSync(path).mode & 0o7777 : undefined;
+  const temp = join(dirname(path), `.${basename(path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
+  try {
+    writeFileSync(temp, content, mode === undefined ? {} : { mode });
+    if (mode !== undefined) chmodSync(temp, mode);
+    renameSync(temp, path);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 export interface Insertion {
