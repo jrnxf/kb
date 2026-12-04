@@ -100,6 +100,8 @@ export interface Applied {
   auto?: true;
   /** The time of the Apply, as in its result. */
   at: string;
+  /** One more than every receipt that kb kept when it applied, in any scope: the order of Applies across scopes, which `at` cannot give within one second. */
+  seq?: number;
   /** Set before the Apply writes its first file, and cleared after its commit. An undo treats a pending receipt as any other. */
   pending?: true;
   notes: AppliedNote[];
@@ -479,6 +481,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   let id: string;
   do id = randomBytes(6).toString("hex");
   while (ids.has(id));
+  const seq = Math.max(0, ...Object.values(all).flatMap((each) => (each.receipts ?? []).map((applied) => applied.seq ?? 0))) + 1;
   const done = new Set<string>();
   const now = nowIso();
   // The agent read the code at the head of the audit, so the hashes are of the files at that commit, not of the files now.
@@ -645,7 +648,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   const receipts = (audit.receipts = [...(audit.receipts ?? [])]);
   const at = receipts.length;
   if (notes.length > 0 || rules) {
-    const applied: Applied = { id, at: result.at, ...(auto ? { auto: true as const } : {}), notes, ...(instructions ? { instructions: { ...instructions, written: true } } : {}) };
+    const applied: Applied = { id, at: result.at, seq, ...(auto ? { auto: true as const } : {}), notes, ...(instructions ? { instructions: { ...instructions, written: true } } : {}) };
     result.applyId = applied.id;
     // The receipt goes first, marked pending. A crash at any later point leaves each file as it was
     // or as the Apply leaves it, and `kb audit undo` puts it back from the receipt.

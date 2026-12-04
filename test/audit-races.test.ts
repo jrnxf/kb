@@ -1,12 +1,12 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
-import { tidyTrash, updateNote } from "../cli/write.ts";
+import { moveScope, tidyTrash, updateNote } from "../cli/write.ts";
 import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
 
 const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
@@ -59,13 +59,54 @@ describe("an audit page or an undo that is out of date", () => {
     const third = rewrite(store, "a", "one");
     expect(new Set([first, second, third]).size).toBe(3);
 
-    expect(() => undoAudit(store, null, first)).toThrow(new RegExp(`kb audit undo ${third}`));
+    expect(undoAudit(store, null, first)).toMatchObject({ undone: { notes: [], left: expect.stringContaining(`run kb audit undo ${third} first`) } });
     expect(store.find("a")!.body).toBe("one");
     expect(undoAudit(store, null, third).status).toBe("undone");
-    expect(() => undoAudit(store, null, first)).toThrow(new RegExp(`kb audit undo ${second}`));
+    expect(undoAudit(store, null, first)).toMatchObject({ undone: { left: expect.stringContaining(`run kb audit undo ${second} first`) } });
     expect(undoAudit(store, null, second).status).toBe("undone");
-    expect(undoAudit(store, null, first).status).toBe("undone");
+    expect(undoAudit(store, null, first)).toMatchObject({ undone: { notes: ["a"] } });
     expect(readFileSync(store.find("a")!.path)).toEqual(original);
+  });
+
+  test("an older undo waits only for the notes that a newer Apply changed too, and puts the others back", () => {
+    const { store } = setup();
+    const before = readFileSync(store.find("b")!.path);
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "one" }, { id: "b", action: "rewrite", why: "x", body: "new b" }] }, GLOBAL);
+    const first = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }, { id: "b", action: "rewrite" }] }).applyId!;
+    const second = rewrite(store, "a", "two");
+    const outcome = undoAudit(store, null, first);
+    expect(outcome).toMatchObject({ undone: { notes: ["b"], left: expect.stringContaining(`run kb audit undo ${second} first`) } });
+    expect(readFileSync(store.find("b")!.path)).toEqual(before);
+    expect(store.find("a")!.body).toBe("two");
+  });
+
+  test("an older undo waits for a newer Apply of the same note in another scope, after the note moved there and back", () => {
+    // A frozen clock: each rewrite writes the same time, so the note can come back with the exact bytes of the first Apply.
+    setSystemTime(new Date("2026-11-30T12:00:00Z"));
+    try {
+      const store = tempStore();
+      sh(store.home, "git", "init", "-q", "-b", "main");
+      const [one, two] = ["example.com/team/one", "example.com/team/two"];
+      putNote(store, { id: "a", scope: one, kind: "convention", body: "body of a" });
+      machineConfig(store, { sync: false });
+      const rewriteIn = (scope: string, body: string) => {
+        proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body }] }, { scope, root: null, head: null } as unknown as RepoInfo);
+        return applyAudit(store, scope, { picks: [{ id: "a", action: "rewrite" }] }).applyId!;
+      };
+      const first = rewriteIn(one, "one");
+      const firstAfter = readFileSync(store.find("a")!.path);
+      moveScope(store, one, two);
+      rewriteIn(two, "two");
+      const latest = rewriteIn(two, "one");
+      moveScope(store, two, one);
+      // The note has the bytes that the first Apply left, but the newest Apply wrote them.
+      expect(readFileSync(store.find("a")!.path)).toEqual(firstAfter);
+
+      expect(undoAudit(store, null, first)).toMatchObject({ undone: { notes: [], left: expect.stringContaining(`run kb audit undo ${latest} first`) } });
+      expect(readFileSync(store.find("a")!.path)).toEqual(firstAfter);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("two promotes of one rule, undone oldest first, take the rule out", () => {

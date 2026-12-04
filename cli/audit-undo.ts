@@ -23,7 +23,7 @@ import { afterWrite, logWrites, nowIso } from "./write.ts";
 export { StaleApplyError };
 
 /** The receipt once it is used: it keeps no note text, so the notes of the Apply do not stay in the audits file. */
-const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, ...(applied.auto ? { auto: true as const } : {}), notes: [], undone });
+const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, ...(applied.seq ? { seq: applied.seq } : {}), ...(applied.auto ? { auto: true as const } : {}), notes: [], undone });
 
 const inTrash = (state: NoteFile) => state.path.startsWith(`trash${sep}`);
 
@@ -72,13 +72,20 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   refuseGitBusy(store, `undo the Apply of ${scope}`);
   const receipts = audit.receipts!;
   const place = receipts.indexOf(applied);
-  // A newer Apply that is not taken back may have written a note of this one again, even to the
-  // bytes this one left. Its undo goes first: else this undo writes over it, and it cannot be taken back.
-  const mine = new Set(applied.notes.map((note) => note.id));
-  const newer = receipts.slice(place + 1).findLast((each) => !each.undone && each.notes.some((note) => mine.has(note.id)));
-  if (newer) {
-    const both = newer.notes.filter((note) => mine.has(note.id)).map((note) => note.id);
-    throw new KbError(`the newer Apply ${newer.id} changed ${both.join(", ")} too. Run kb audit undo ${newer.id} first, then undo ${applied.id}.`);
+  // A newer Apply that is not taken back may have written a note of this one again, even to the bytes this one left, also
+  // after a move to another scope. Its undo goes first: else this undo writes over it, and it cannot be taken back. Only those notes wait.
+  // For each note, the newest such Apply: its undo goes first.
+  const later = new Map<string, { other: Applied; scope: string }>();
+  for (const each of Object.values(all)) {
+    (each.receipts ?? []).forEach((other, i) => {
+      if (other.undone || other === applied) return;
+      if (!(each === audit ? i > place : newer(other, applied))) return;
+      for (const note of other.notes) {
+        const known = later.get(note.id);
+        // Receipts of one scope come oldest first.
+        if (!known || (known.scope === each.scope ? true : newer(other, known.other))) later.set(note.id, { other, scope: each.scope });
+      }
+    });
   }
 
   const byId = new Map<string, Place[]>();
@@ -109,7 +116,11 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   const open: AppliedNote[] = [];
   const steps = new Map<string, string>();
   for (const note of applied.notes) {
-    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
+    const first = later.get(note.id)?.other.id;
+    // A note that a newer Apply changed too waits for its undo, also when it looks as before this Apply: the newer
+    // Apply may have written these bytes back, and its undo then brings back the bytes that this one must take back.
+    const outcome: NoteOutcome =
+      first !== undefined ? { open: `the newer Apply ${first} changed it too`, step: `run kb audit undo ${first} first` } : undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if (!("open" in outcome)) rmSync(noLinkCopy(store, note.id), { force: true });
     if ("done" in outcome) {
       undone.notes.push(note.id);
@@ -156,6 +167,12 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   logWrites(store, "restore", restored);
   logWrites(store, "update", updated);
   return { status: "undone", scope, applied: applied.at, undone };
+}
+
+/** The receipt `other` was written after `mine`: by its sequence, or by its time for a receipt of an older kb. */
+function newer(other: Applied, mine: Applied): boolean {
+  if (other.seq !== undefined && mine.seq !== undefined) return other.seq > mine.seq;
+  return other.at > mine.at || (other.at === mine.at && other.seq !== undefined && mine.seq === undefined);
 }
 
 /** Where an undo on a file system with no hard links puts a note as before the Apply, for the user to move to its path. */
