@@ -409,6 +409,12 @@ export function runFence(store: Store, mark: UnsavedSession | null): string {
  */
 export const CHECK_FIELDS = ["created", "last_verified", "verified_at_commit", "anchor_hashes", "confidence", "trashed_at", "conflict_of", "unconfirmed", "unconfirmed_by"] as const;
 
+/** The fields of a note that hold what it says and when it loads. An update of a run must change one. */
+export const CONTENT_FIELDS = ["title", "body", "kind", "anchors", "triggers", "promoted_to", "supersedes"] as const;
+
+/** The update changes the value of a content field of the note. */
+export const changesContent = (input: Record<string, unknown>, note: object) =>
+  CONTENT_FIELDS.some((field) => field in input && JSON.stringify(input[field]) !== JSON.stringify((note as Record<string, unknown>)[field]));
 
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
 export const givenUp = (store: Store, mark: MarkKey, now = Date.now()) => (readAttempts(store, mark)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, mark.session, now);

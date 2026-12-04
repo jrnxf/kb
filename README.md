@@ -353,7 +353,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     again, writes nothing. A command with any of the variables of a run is a run, and a run that
     lacks one of them writes nothing. Each note is verified at that end time, and kb drops any
     time or check field that the run passes (`last_verified`, `verified_at_commit` and the like).
-    `kb trash` is not allowed in a run.
+    An update of a run must change the content of the note (title, body, kind, anchors or
+    triggers). `kb trash` is not allowed in a run.
   - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
     session confirms it), has low confidence, and is verified at the time the old session ended.
     Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the

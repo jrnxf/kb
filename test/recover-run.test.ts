@@ -564,7 +564,7 @@ describe("the limits of a kb command in a run", () => {
     };
     const only = update({ last_verified: "2026-06-01T00:00:00Z" });
     expect(only.code).toBe(1);
-    expect(only.stdout + only.stderr).toContain("so this update of older changes nothing");
+    expect(only.stdout + only.stderr).toContain("this update of older changes none");
     expect(store.find("older")!.last_verified).toBe("2026-01-01T00:00:00Z");
     expect(update({ body: "The advice of the session.", last_verified: "2026-06-01T00:00:00Z", verified_at_commit: "abc1234" }).code).toBe(0);
     const note = store.find("older")!;
@@ -587,6 +587,20 @@ describe("the limits of a kb command in a run", () => {
     expect(newer.code).toBe(1);
     expect(newer.stdout + newer.stderr).toContain("another runner took over the recovery of the session s1");
     expect(store.notes().length).toBe(before);
+    expect(readLedger(store, "s1")).toBeNull();
+  });
+
+  // An update with no new content would only mark a confirmed note unconfirmed again.
+  test("kb add in a run refuses an update that changes no content of the note", () => {
+    const { store, dir, env } = setup();
+    putNote(store, { id: "kept", body: "A confirmed fact." });
+    for (const fields of [{ new: true, last_verified: "2026-06-01T00:00:00Z" }, { body: "A confirmed fact.", scope: "global" }]) {
+      writeFileSync(join(dir, "update.json"), JSON.stringify({ id: "kept", ...fields }));
+      const refused = kb(store, ["add", "--file", join(dir, "update.json"), "--recovered-from", "s1"], { cwd: dir, env });
+      expect(refused.code).toBe(1);
+      expect(refused.stdout + refused.stderr).toContain("this update of kept changes none");
+    }
+    expect(store.find("kept")!.unconfirmed).toBeUndefined();
     expect(readLedger(store, "s1")).toBeNull();
   });
 

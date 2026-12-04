@@ -25,7 +25,7 @@ import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSince
 import { Store, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
-import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
+import { CHECK_FIELDS, RECOVER_ENV, changesContent, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
@@ -182,7 +182,8 @@ kb add reads: {"title", "kind", "body", "scope"?, "id"?, "anchors"?, "triggers"?
   With --recovered-from, a created or updated note is recorded in that unsaved session, so a second
   recovery of the session sees it. Its confidence is low, it is unconfirmed, and without --as-of it
   is verified at the end of the session. An automatic recovery refuses any other --as-of, and kb
-  drops the time and check fields it passes (last_verified, verified_at_commit and the like).
+  drops the time and check fields it passes (last_verified, verified_at_commit and the like). Its
+  update must change the content of the note (title, body, kind, anchors or triggers).
   Without "id", a note with the same title in the same scope
   is not overwritten: the result is {"status": "exists", "id"}.
   Without "id", kb also compares the words of the new note with the notes of its scope and the
@@ -340,12 +341,7 @@ function addNote(store: Store, args: Args, text: string): Output {
     throw new KbError(`an automatic recovery writes as of the end of the session, ${fenced}. Pass \`--as-of ${fenced}\` or no --as-of.`);
   }
   // Only kb says when a note was checked. A run's own time fields would undo the fence above.
-  if (fenced !== undefined) {
-    for (const field of CHECK_FIELDS) delete input[field];
-    if (typeof input.id === "string" && Object.keys(input).every((key) => key === "id")) {
-      throw new KbError(`an automatic recovery sets no time or check of a note (kb drops ${CHECK_FIELDS.join(", ")}), so this update of ${input.id} changes nothing.`);
-    }
-  }
+  if (fenced !== undefined) for (const field of CHECK_FIELDS) delete input[field];
   // A recovery records each write in the old session, so a second recovery does not add it again,
   // and in its list, so `kb trash --recovered-from` can take the whole recovery back. Both come
   // before the write, with the receipt of it: a command that stops after the write is on the list.
@@ -373,6 +369,10 @@ function addNote(store: Store, args: Args, text: string): Output {
     // The neighbor check names a global note for a repo draft. The draft's scope must not send the writer to the trash.
     if (input.scope !== undefined && resolveScopeInput(input.scope, repo.scope) !== existing.scope) {
       throw new KbError(`the note ${existing.id} has the scope "${existing.scope}", and an update keeps it. Remove "scope" from the input to update the note.`);
+    }
+    // An update of a run that changes no content would only mark the note unconfirmed again.
+    if (fenced !== undefined && !changesContent(input, existing)) {
+      throw new KbError(`an automatic recovery updates a note only to change its content (title, body, kind, anchors or triggers), and this update of ${existing.id} changes none (kb drops ${CHECK_FIELDS.join(", ")}). Nothing changed.`);
     }
     // The note was checked after that time. Old text must not go under the newer check, so nothing changes.
     if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) {
