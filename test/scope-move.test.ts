@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { proposeAudit } from "../cli/audit.ts";
 import { movedHint } from "../cli/context.ts";
 import type { Store } from "../cli/store.ts";
-import { kb, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
+import { MAIN, kb, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const OLD = "app";
 const NEW = "example.com/team/app";
@@ -84,18 +84,67 @@ describe("kb scope move", () => {
   });
 });
 
-describe("a session start in a repo with no notes", () => {
-  test("names a scope of the same repo name that has notes, and the move", () => {
+describe("kb status in a repo with no notes", () => {
+  test("lists a scope of the same repo name that has notes, with the move, until the move runs", () => {
     const store = setup();
     const dir = tempRepo({ remote: "https://example.com/team/app.git" });
-    const text = kb(store, ["context"], { cwd: dir }).stdout;
-    expect(text).toContain(`No note has the scope ${NEW}, but ${OLD} has 1 note and the same repo name.`);
-    expect(text).toContain(`\`kb scope move ${OLD} ${NEW} --dry-run\``);
-    // After the move the repo has its notes, and the line is gone.
+    const before = kb(store, ["status"], { cwd: dir }).stdout;
+    expect(before).toContain(`No note has the scope ${NEW}, but ${OLD} has 1 note and the same repo name.`);
+    expect(before).toContain(`do it: kb scope move ${OLD} ${NEW} --dry-run`);
+    // The context carries no sentence about it: the agent has nothing to say.
+    expect(kb(store, ["context"], { cwd: dir }).stdout).not.toContain("No note has the scope");
+    // The item does not go away by being shown. The move takes it away.
+    expect(kb(store, ["status"], { cwd: dir }).stdout).toContain("No note has the scope");
     kb(store, ["scope", "move", OLD, NEW]);
-    const after = kb(store, ["context"], { cwd: dir }).stdout;
+    const after = kb(store, ["status"], { cwd: dir }).stdout;
     expect(after).not.toContain("No note has the scope");
-    expect(after).toContain("warm-cache");
+    expect(kb(store, ["context"], { cwd: dir }).stdout).toContain("warm-cache");
+  });
+
+  test("a dismissed pair is not listed again, the dry run says it is a preview, and the notes stay", () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    expect(kb(store, ["scope", "move", OLD, NEW, "--dry-run"]).stdout).toStartWith("preview: would move");
+    expect(kb(store, ["status"], { cwd: dir }).stdout).toContain("(a preview that writes nothing). For another repo of the same name: kb scope dismiss");
+    expect(kb(store, ["scope", "dismiss", OLD]).stderr).toContain("usage: kb scope dismiss");
+    expect(kb(store, ["scope", "dismiss", OLD, NEW]).code).toBe(0);
+    expect(kb(store, ["status"], { cwd: dir }).stdout).not.toContain("No note has the scope");
+    expect(store.find("warm-cache")!.scope).toBe(OLD);
+    // The pair is the key: the same old scope for another new one is still listed.
+    const other = tempRepo({ remote: "https://example.com/fork/app.git" });
+    expect(kb(store, ["status"], { cwd: other }).stdout).toContain("No note has the scope example.com/fork/app");
+  });
+
+  test("kb scope dismiss writes, so it has no --dry-run, and it checks both ids before it writes anything", () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const shown = () => kb(store, ["status"], { cwd: dir }).stdout.includes("No note has the scope");
+    // A preview flag that writes would break its word.
+    expect(kb(store, ["scope", "dismiss", OLD, NEW, "--dry-run"]).code).not.toBe(0);
+    expect(shown()).toBe(true);
+    // The same checks as a move: "global" has no repo id, the ids differ, the new one is a repo id, the old one has notes.
+    for (const [from, to, why] of [["global", "global", "has no repo id"], [OLD, "global", "cannot make notes global"], [OLD, OLD, "is the scope already"], [OLD, "Not A Repo", "is not a repo id"], ["nobody/none", NEW, "no notes have the scope"]]) {
+      const r = kb(store, ["scope", "dismiss", from!, to!]);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toContain(why!);
+    }
+    expect(shown()).toBe(true);
+    // No store: the command does not make one.
+    const none = join(tempDir(), "no-store");
+    expect(kb(none, ["scope", "dismiss", OLD, NEW]).code).not.toBe(0);
+    expect(existsSync(none)).toBe(false);
+  });
+
+  test("dismissals that run together are all kept", async () => {
+    const store = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const olds = [OLD, ...Array.from({ length: 12 }, (_, i) => `example.com/org${i}/app`)];
+    for (const [i, scope] of olds.entries()) if (scope !== OLD) putNote(store, { id: `n${i}`, scope });
+    // The item names one old scope at a time, so it is gone only when every pair is dismissed.
+    const runs = olds.map((from) => Bun.spawn([process.execPath, MAIN, "scope", "dismiss", from, NEW], { env: { ...process.env, KB_HOME: store.home }, stdout: "pipe", stderr: "pipe" }));
+    expect(await Promise.all(runs.map((run) => run.exited))).toEqual(olds.map(() => 0));
+    const status = kb(store, ["status"], { cwd: dir }).stdout;
+    expect(status).not.toContain("No note has the scope");
   });
 
   test("says nothing when the repo has notes, or no scope has its name", () => {
@@ -104,7 +153,7 @@ describe("a session start in a repo with no notes", () => {
     expect(movedHint(notes, OLD)).toBeNull();
     expect(movedHint(notes, "example.com/team/api")).toBeNull();
     expect(movedHint(notes, "global")).toBeNull();
-    expect(movedHint(notes, "example.com/fork/web")?.text).toContain("example.com/team/web has 1 note");
+    expect(movedHint(notes, "example.com/fork/web")).toEqual({ from: "example.com/team/web", notes: 1, also: [] });
   });
 });
 
@@ -157,14 +206,7 @@ describe("the moved hint, direction and stop", () => {
     const there = tempRepo();
     mkdirSync(store.statePath("."), { recursive: true });
     writeFileSync(store.statePath("repos.json"), JSON.stringify({ [OLD]: there }));
-    expect(kb(store, ["context"], { cwd: here }).stdout).not.toContain("No note has the scope");
-  });
-
-  test("shows once for a pair of scopes", () => {
-    const store = setup();
-    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
-    expect(kb(store, ["context"], { cwd: dir }).stdout).toContain("No note has the scope");
-    expect(kb(store, ["context"], { cwd: dir }).stdout).not.toContain("No note has the scope");
+    expect(kb(store, ["status"], { cwd: here }).stdout).not.toContain("No note has the scope");
   });
 
   test("does not count a promoted note", () => {

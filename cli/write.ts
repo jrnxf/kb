@@ -259,6 +259,18 @@ export interface ScopeMove {
   trashed: string[];
 }
 
+/** The notes of the old scope, active and in the trash, when the pair of scopes can be a move. Throws when it cannot. */
+export function checkMove(store: Store, from: string, to: string): { active: StoredNote[]; trashed: StoredNote[] } {
+  if (from === "global") throw new KbError("\"global\" has no repo id to move. Move a repo's notes with `kb scope move <old repo id> <new repo id>`.");
+  if (to === "global") throw new KbError("`kb scope move` needs a repo id as the new scope, and cannot make notes global. Save a global note with `kb add` and \"scope\": \"global\", then trash the old one.");
+  if (!isValidScope(to)) throw new KbError(`"${to}" is not a repo id. A repo id is host/owner/name, as \`kb scope\` prints it.`);
+  if (from === to) throw new KbError(`${from} is the scope already`);
+  const active = store.notes().filter((n) => n.scope === from);
+  const trashed = store.notes({ trashed: true }).filter((n) => n.scope === from);
+  if (active.length + trashed.length === 0) throw new KbError(`no notes have the scope "${from}". Pass the exact repo id, as \`kb list\` shows it.`);
+  return { active, trashed };
+}
+
 /**
  * Give every note of one scope, active and in the trash, another scope, in one commit. For a repo
  * whose id changed: it got a remote, or the remote moved. Every target is checked before the first
@@ -268,13 +280,7 @@ export interface ScopeMove {
  * nothing is written.
  */
 export function moveScope(store: Store, from: string, to: string, dryRun = false): ScopeMove {
-  if (from === "global") throw new KbError("\"global\" has no repo id to move. Move a repo's notes with `kb scope move <old repo id> <new repo id>`.");
-  if (to === "global") throw new KbError("`kb scope move` needs a repo id as the new scope, and cannot make notes global. Save a global note with `kb add` and \"scope\": \"global\", then trash the old one.");
-  if (!isValidScope(to)) throw new KbError(`"${to}" is not a repo id. A repo id is host/owner/name, as \`kb scope\` prints it.`);
-  if (from === to) throw new KbError(`${from} is the scope already`);
-  const active = store.notes().filter((n) => n.scope === from);
-  const trashed = store.notes({ trashed: true }).filter((n) => n.scope === from);
-  if (active.length + trashed.length === 0) throw new KbError(`no notes have the scope "${from}". Pass the exact repo id, as \`kb list\` shows it.`);
+  const { active, trashed } = checkMove(store, from, to);
   for (const note of [...active, ...trashed]) {
     for (const inTrash of [false, true]) {
       if (existsSync(store.notePath({ scope: to, id: note.id }, inTrash))) throw new KbError(`cannot move ${note.id}: ${to} has a note with that id${inTrash ? " in the trash" : ""}. Nothing moved.`);

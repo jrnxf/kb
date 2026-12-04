@@ -1,8 +1,8 @@
-// The SessionStart lines about sessions that ended with no checkpoint, and the measure that says
-// which of them are worth a recovery. Kept out of session-start.ts, so that file only gathers the notices.
+// The measure that says which sessions that ended with no checkpoint are worth a recovery, and the
+// count of them. Kept out of status.ts, so that file only gathers the items.
 
 import { statSync } from "node:fs";
-import { type SessionSize, type UnsavedSession, allUnsaved, claimedToday, endedHere, firstToday, forgetUnsaved, recordWorth } from "../cli/session.ts";
+import { type SessionSize, type UnsavedSession, allUnsaved, endedHere, forgetUnsaved, recordWorth } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { worthRecovering } from "./transcript.ts";
 
@@ -25,10 +25,8 @@ const worth = (size: SessionSize) => (size.prompts >= MIN_PROMPTS && size.chars 
 export const PARSE_LIMIT = 2 * 1024 * 1024;
 /** The time the whole step may take. The SessionStart hook has 5 seconds for all its work. */
 export const BUDGET_MS = 300;
-/** Sessions in other directories get a line from this count on. Fewer are not worth a sentence in every project. */
+/** Sessions in other directories are listed from this count on. Fewer are not worth a line in every project. */
 export const ELSEWHERE_FLOOR = 5;
-/** The name under which the line about other directories is claimed, once per day on this machine. */
-const ELSEWHERE = "kb: sessions in other directories";
 
 /**
  * If a session is worth recovering, or null when this start cannot say. The first time a session
@@ -79,64 +77,34 @@ export function settle(store: Store, entries: UnsavedSession[], inTime: () => bo
   return result;
 }
 
-/** What a session start knows of itself. The clock and the day are there for the tests. */
-export interface Start {
-  /** The id of the session that starts. It is live, so it is never one of the sessions to recover. */
-  session?: string;
-  /** A person reads the first reply. False for a headless run, where a sentence for the user reaches nobody. */
-  attended?: boolean;
-  /** A new session, not a /clear in a session that runs. Only a new session gets the line about other directories. */
-  startup?: boolean;
-  now?: () => number;
-  today?: Date;
+/** The sessions that ended with no checkpoint and are worth a recovery, here and in other directories. */
+export interface Lost {
+  here: number;
+  /** 0 when `elsewhere` was not asked for, or the time ran out before it was measured. */
+  elsewhere: number;
 }
 
 /**
- * At most two lines, or null: one for the sessions of this directory or checkout that /kb:recover
- * can save, and one for the sessions of other directories.
+ * How many sessions /kb:recover can save: those of this directory or checkout, and, when asked,
+ * those of other directories. The sessions here are measured first, and the others get the time
+ * that is left. `session` is the session that runs: it is live, so it is never one to recover.
+ * A caller that does not need the other directories leaves `elsewhere` off, so no transcript of
+ * another directory is read. `entries` are the marks the caller read already.
  *
- * The first comes at each new start until /kb:recover saves them or the user forgets them. It asks
- * the agent to tell the user once per day and checkout: a script or a second window that starts
- * many sessions must not get the same sentence in each.
- *
- * The second comes at most once per day on this machine, only at the start of a new session, and
- * only from `ELSEWHERE_FLOOR` sessions on.
- *
- * A line asks the agent to speak only when `attended` says that a person reads the first reply.
- * A start with nobody there gets the short line for the agent, and takes no claim of the day, so
- * the next start with a person still tells them.
- *
- * Never throws, and never takes much longer than `BUDGET_MS`. The sessions here are measured
- * first, and the others get the time that is left. The sessions of other directories are measured
- * only when their line can come: at a start that is not attended, or later on a day that has its
- * line, no transcript of another directory is read.
+ * Never throws, and never takes much longer than `budget`. A store that cannot be read gives 0.
  */
-export function unsavedNotice(store: Store, cwd: string, root: string | null, { session, attended = true, startup = attended, now = () => performance.now(), today = new Date() }: Start = {}): string | null {
+export function lostSessions(store: Store, cwd: string, root: string | null, { session, elsewhere = false, budget = BUDGET_MS, now = () => performance.now(), entries }: { session?: string; elsewhere?: boolean; budget?: number; now?: () => number; entries?: UnsavedSession[] } = {}): Lost {
+  const lost: Lost = { here: 0, elsewhere: 0 };
   try {
     const start = now();
-    const inTime = () => now() - start < BUDGET_MS;
-    const all = allUnsaved(store).filter((entry) => entry.session !== session);
+    const inTime = () => now() - start < budget;
+    // `entries`: marks that the caller read once for every kind, so each session is sorted once.
+    const all = (entries ?? allUnsaved(store)).filter((entry) => entry.session !== session);
     const here = endedHere(cwd, root);
-    const lost = settle(store, all.filter(here), inTime).worth;
-    const lines: string[] = [];
-    if (lost > 0) {
-      const one = lost === 1;
-      const what = one ? "An earlier session here" : `${lost} earlier sessions here`;
-      lines.push(
-        attended && firstToday(store, root ?? cwd, today)
-          ? `${what} ended with no /kb:save. Tell the user in one line, in your first reply, that /kb:recover saves ${one ? "its" : "their"} knowledge or forgets ${one ? "it" : "them"}.`
-          : `${what} ${one ? "has" : "have"} unsaved knowledge. The user can run /kb:recover.`,
-      );
-    }
-    if (attended && startup && !claimedToday(store, ELSEWHERE, today)) {
-      const elsewhere = settle(store, all.filter((entry) => !here(entry)), inTime).worth;
-      if (elsewhere >= ELSEWHERE_FLOOR && firstToday(store, ELSEWHERE, today)) {
-        lines.push(`${elsewhere} sessions in other directories ended with no /kb:save. Tell the user in one line, in your first reply, that /kb:recover all saves their knowledge.`);
-      }
-    }
-    return lines.length > 0 ? lines.join("\n") : null;
+    lost.here = settle(store, all.filter(here), inTime).worth;
+    if (elsewhere) lost.elsewhere = settle(store, all.filter((entry) => !here(entry)), inTime).worth;
   } catch {
-    // A store that cannot be read or written gives no line. The session still gets its notes.
-    return null;
+    // A store that cannot be read or written gives no count. The session still gets its notes.
   }
+  return lost;
 }

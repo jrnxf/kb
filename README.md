@@ -36,10 +36,12 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Scope** is `global` or a repo id. The repo id is the normalised origin remote
   (`github.com/owner/name`), so SSH clones, HTTPS clones and worktrees share one scope.
   A repo with no remote uses its directory name. When a repo gets a remote, or its remote moves,
-  its id changes and its notes stay under the old id. A session start in a repo with no notes
-  says so when another scope has the same repo name. `kb scope move <old> <new>` then gives
+  its id changes and its notes stay under the old id. When a repo has no notes and another scope
+  has the same repo name, `kb status` lists the move. `kb scope move <old> <new>` then gives
   every note of the old scope, also in the trash, the new id in one commit. It refuses to
-  overwrite a note, and `--dry-run` shows what would move.
+  overwrite a note, and `--dry-run` is a preview that writes nothing. The item ends when the move
+  runs, when the repo gets its first note, or when you run `kb scope dismiss <old> <new>` for a
+  repo that only shares the name.
 - **At session start** a hook injects `kb context` for `global` and the current repo. The task is
   not known yet, so no gotcha, convention, decision or how-to gets its body there. Such a note
   loads at its trigger, at a path, or with `kb show`. A session start gives four parts:
@@ -118,7 +120,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Context stays small.** Budgets in `kb.config.json`: `contextChars` (8000, clamped under the
   10,000 character hook cap, with the save rule on top) and `briefChars` (1500, the part of it that
   the briefs may take). The characters are the one limit of the index. When the index does not
-  fit, lines drop from the bottom, and the session start says how many notes of the repo and how
+  fit, lines drop from the bottom, and `kb status` says how many notes of the repo and how
   many global notes reach no session. The
   repo's own notes rank first, by kind (open-work, gotcha, convention, decision, how-to), then last
   activity on any machine, then last verified. Global notes come after them: open work first, then
@@ -164,6 +166,29 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   a dotfiles repo that links it gets the change. A
   repo rule goes into the repo's `CLAUDE.md` or `AGENTS.md` after you say yes. Nothing is
   committed for you.
+- **One line, and `kb status` for the rest.** Hook output reaches the agent only, so kb never asks
+  the agent for a sentence in its first reply. A session start gives the agent facts, and the
+  work that only you can do is recorded as an item. A new session (a first start or a /clear)
+  gets at most one line about kb, for example `kb: 2 things wait for you (kb status)`. The agent
+  may pass that one line on, and nothing more. The part that waits for you comes at most once
+  per day and checkout (a link to a directory is that directory). The part that kb did by itself
+  comes at every new session, once: each start takes the log from the end of the last start of
+  the same checkout, so two starts never count one action, and a start in another checkout
+  leaves the window alone. A start counts an action for good only when its output is written.
+  A start that was killed first, that had no time left to wait for the lock (the hook has 5
+  seconds), or whose line had no room for the action, gives it back, and the next start of the
+  checkout counts it. A headless run, a subagent, a resume, a compaction and a fork get no
+  line, use up no day and leave the window alone. `kb status` lists everything: what kb did in
+  the window of the session (with `--session`, for 7 days, then it says the window expired) or
+  in the newest window of the checkout, and what waits for you, each with the one command that
+  does it or takes it back. A log that was cut starts the window at the start of its file, and
+  `kb status` says that older history is not available. The hook and `kb status` find the
+  waiting items with one function and one rule of freshness. A stale count that only `kb status`
+  could make, because the cache is old, is labeled as new since the digest line. Items that wait:
+  sessions that ended with no `/kb:save` (`/kb:recover`), a session that was compacted with
+  unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
+  (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
+  moved from (`kb scope move`). One item kind is one entry in `KINDS` in `hooks/status.ts`.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
@@ -242,10 +267,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   merge, as many as free the characters that the hidden lines need, and leaves gotchas and
   conventions for you to name, because a rule that works leaves no trace in the log. An audit
   covers one scope. So when a repo hides only global notes, and those do not fit outside a repo
-  either, `kb budget` and the session start name no repo note: they say to run `/kb:audit`
+  either, `kb budget` and `kb status` name no repo note: they say to run `/kb:audit`
   outside any repo.
-  A session start says so in one
-  line when more than 5 notes are candidates.
+  `kb status` lists the stale notes as one item when more than 5 notes are candidates.
 - **Rules move to an instruction file.** A rule you stated belongs where every session loads it
   whole. The audit card offers to move it: a repo audit moves a repo rule to the repo's `CLAUDE.md`
   (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, and it creates
@@ -256,18 +280,16 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   transcript stays on disk. So every session that ends with no checkpoint is recorded: after
   `/clear`, an exit, a logout, a switch to another session, and the end of a headless run. The
   record keeps the repo id, the directory and the main checkout of the repo of that moment,
-  because a finished run often loses its folder. A new session in that checkout says in one line
-  that `/kb:recover` saves it. The
-  agent tells you once per day and checkout. Other starts in that day only let the agent know, so
-  a script or a second window does not get the same sentence each time. A headless run
-  (`claude -p`, or a run of the Agent SDK) gets only the short line for the agent, and does not
-  use up the sentence of the day. Recovery runs only when you type `/kb:recover`.
+  because a finished run often loses its folder. `kb status` lists the sessions of this checkout
+  as one item, and a new session in that checkout counts it in the digest line once per day. A
+  headless run (`claude -p`, or a run of the Agent SDK) gets no line and does not use up the
+  day. Recovery runs only when you type `/kb:recover`.
   - A checkpoint saves what came before it. When you type a prompt after it, in the same session
     or in a resume of it, the end of the session records it again, from the time of the
     checkpoint on. The end reads only the last 256 KB of the transcript for this. A later measure
     and `/kb:recover` read only the part after the checkpoint.
   - A session that you resume is live again. Its record goes at its start, so no other session
-    recovers it while it works, and its next end records it again. `kb unsaved` and the line
+    recovers it while it works, and its next end records it again. `kb unsaved` and `kb status`
     never name the session that asks. A recovery marks a session with the end time that it
     read. When the session ran again in that time, the mark is refused, and the session stays
     for a second recovery.
@@ -303,8 +325,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     its repo, or from the checkout that kb saw last. A start in a worktree remembers the main
     checkout, not the worktree. With no checkout and no note of
     that repo, the session is reported as not recoverable. `kb unsaved --all` lists them all.
-    From 5 sessions in other directories on, an interactive start says so once per day. Only
-    that start measures the sessions of other directories.
+    From 5 sessions in other directories on, `kb status` lists them as one item, and the digest
+    line counts it once per day. Only that start, and `kb status`, measure the sessions of other
+    directories.
   - The report starts with "Recovered" and the date and directory of the old session. It says
     nothing about the session you are in, which still needs its own `/kb:save`.
   - A recovered note is verified at the time the old session ended (`kb add --as-of`), with low
@@ -326,8 +349,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   - A session start never reads a transcript over 2 MB: such a session is reported as it is. The
     whole step has 300 ms. A session it could not measure in that time waits for a later start.
 
-  Nothing runs in the background. Before a compaction, a hook tells the summary what to keep, and
-  the next start says once that no checkpoint ran.
+  Nothing runs in the background. Before a compaction, a hook tells the summary what to keep.
+  When no checkpoint ran, `kb status` lists the session until it saves again.
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
   on this machine and pushes nowhere. The event log stays on its
@@ -422,7 +445,7 @@ characters.
 
 ## Hooks
 
-- `SessionStart` (startup, resume, clear, compact, fork) prints `kb context`, the save rule and the notices.
+- `SessionStart` (startup, resume, clear, compact, fork) prints `kb context`, the save rule and at most one digest line.
 - `PreToolUse` on Bash, Edit, Write and NotebookEdit loads the notes of a `cmd` or a `stop` trigger, and the notes on a path.
 - `PostToolUseFailure` loads the notes of an `err` trigger. Claude Code sends the output of a failed call only there.
 - `PostToolUse` on Read loads the notes on the file.
@@ -446,10 +469,12 @@ kb trash|restore|delete|empty-trash --scope <repo id>   a whole project
 kb stale [--repo .]          kb verify <id>...
 kb budget [--repo .]         what a session start gives of each note, and what reaches no session
 kb scope [--repo .]          kb serve     (local page: read, edit and trash notes)
-kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id
+kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id (--dry-run is a preview)
+kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
 kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time>]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)
+kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
 kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks
 kb unsaved --all             those of every directory, with the count per project
 kb version                   the commit kb runs from, as kb <12-digit sha> (pre-release). Also kb --version
@@ -634,9 +659,8 @@ Then two settings in `~/.claude/settings.json`:
 ```
 
 - `autoMemoryEnabled` turns off Claude Code's auto memory. It is a second store with the same job,
-  and its system prompt tells the agent to save preferences there. While it is on, the first start
-  of each session asks the agent to tell you, and every session start tells the agent to save
-  nothing there. With it off, that rule is not sent. `/kb:save` empties it: rules go to
+  and its system prompt tells the agent to save preferences there. While it is on, `kb status`
+  lists it, and every session start tells the agent to save nothing there. With it off, that rule is not sent. `/kb:save` empties it: rules go to
   instruction files, and facts go to kb. Before it removes a memory file, it keeps a copy that only you can
   read in `.state/memory-backup/<day>/` of the store, and the report says where. A copy goes with the trash:
   the next kb command clears the copies that are older than `trashDays` (30). `scripts/move-auto-memory.sh` also saves every memory folder to a tar file
