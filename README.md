@@ -204,8 +204,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
   No person read a note that `kb add --auto` wrote, so kb marks it `unconfirmed: true` in its front
   matter. `kb trash --auto` sets no mark: it only lists the move with its `kb restore` undo, so a
-  restore brings the note back as it was. An unconfirmed note stays out of the session-start index and briefs. It loads at its trigger or
-  anchored file and in a search. `kb verdict helped <id>` or `kb verify <id>` confirms it. Each
+  restore brings the note back as it was. An unconfirmed note stays out of the session-start index
+  and briefs. It loads at its trigger or anchored file and in a search. `kb verdict helped <id>` or
+  `kb verify <id>` confirms it. Each
   such write shows in `kb status` with one command that takes it back: `kb trash <id>` for a new
   note, `kb restore <id>` for a trashed one, and `kb revert <id> <version>` for an update. A revert
   writes back the text from before the change, and is refused when the note changed after kb
