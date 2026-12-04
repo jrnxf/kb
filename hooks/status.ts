@@ -184,9 +184,9 @@ const scopeMove: Kind = {
 };
 
 /**
- * What kb did by itself in the window of a start, as the `did` lines of the log say it. No kb
- * action writes one yet. An action that does must give a whole command that takes it back and
- * loses no older version of a note: a line with a cut command ("...") is not shown.
+ * What kb did by itself in the window of a start, as the `did` lines of the log say it. Each line
+ * gives a whole command that takes the action back and loses no older version of a note: a line
+ * with a cut command ("...") is not shown.
  */
 const did: Kind = {
   id: "did",
@@ -248,6 +248,6 @@ export function renderStatus(items: Item[], since: string | null, { notes = [], 
   };
   const done = expired
     ? ["The window of this session has expired, so kb cannot list what it did since that start."]
-    : section("did", `Done by kb since the session start at ${since ?? "an unknown time"}`, since ? "kb did nothing by itself since the session start." : "kb has no earlier session start to count from.");
+    : section("did", since ? `Done by kb since the session start at ${since}` : "Done by kb by itself in the last week", since ? "kb did nothing by itself since the session start." : "kb has no earlier session start to count from.");
   return [...section("wait", "Waiting for you", "Nothing waits for you."), "", ...done, ...notes.map((note) => `Note: ${note}`)].join("\n");
 }
