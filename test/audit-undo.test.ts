@@ -700,6 +700,25 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "a" }] } });
   });
 
+  test("a restored file that another writer replaces before the trash copy goes keeps the trash copy", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const b = readAudit(store, "global")!.applied!.notes.find((note) => note.id === "b")!;
+    const active = join(store.home, b.before.path);
+    const theirs = "a file of another writer\n";
+    // Right after the link puts the note at its path, another writer puts its own file there.
+    const linkSync = ((from: fs.PathLike, to: fs.PathLike) => {
+      realFs.linkSync(from, to);
+      if (to === active) realFs.writeFileSync(active, theirs);
+    }) as typeof fs.linkSync;
+
+    const outcome = withFs({ linkSync }, () => undoAudit(store, "global"));
+    expect(readFileSync(active, "utf8")).toBe(theirs);
+    expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
+    expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining(b.after.path) }] } });
+    expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
+  });
+
   test("on a file system with no hard links, the note stays in the trash and the receipt waits", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });
@@ -714,9 +733,11 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(readFileSync(join(store.home, b.after.path), "utf8")).toBe(textOf(b.after));
     expect(outcome).toMatchObject({ undone: { kept: [{ id: "b", open: true, why: expect.stringContaining("no hard links") }] } });
     expect(readAudit(store, "global")!.applied!.notes.map((note) => note.id)).toEqual(["b"]);
-    expect(readAudit(store, "global")!.applied!.left).toBe("restore b by hand with kb restore b, then run kb audit undo again.");
+    const left = readAudit(store, "global")!.applied!.left!;
+    expect(left).toBe(`put b back with mv -n ${store.statePath("undo-b.md")} ${active}, then run kb audit undo again.`);
 
-    expect(kb(store, ["restore", "b"]).code).toBe(0);
+    // The user runs the step as the receipt gives it. The copy has the receipt's bytes, so the next undo closes the receipt.
+    sh(store.home, "sh", "-c", left.slice(left.indexOf("mv -n "), left.indexOf(", then")));
     expect(undoAudit(store, "global")).toMatchObject({ undone: { notes: ["b"], kept: [] } });
     expect(readFileSync(active, "utf8")).toBe(textOf(b.before));
     expect(kb(store, ["audit", "undo"]).stdout).toContain("nothing to undo");

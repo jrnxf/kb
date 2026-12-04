@@ -41,8 +41,11 @@ interface Seen {
   is: "B" | "A" | "O";
 }
 
-/** What the undo did to one note. `open` is a state the undo cannot settle: the receipt stays for the next undo. */
-type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string; noLinks?: true };
+/**
+ * What the undo did to one note. `open` is a state the undo cannot settle: the receipt stays for the
+ * next undo. `step` is what the user does first, when it is more than to settle the files of the id.
+ */
+type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string; step?: string };
 
 export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
   return underLock(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
@@ -84,9 +87,10 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   };
 
   const open: AppliedNote[] = [];
-  const noLinks: string[] = [];
+  const steps = new Map<string, string>();
   for (const note of applied.notes) {
     const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
+    if (!("open" in outcome)) rmSync(noLinkCopy(store, note.id), { force: true });
     if ("done" in outcome) {
       undone.notes.push(note.id);
       if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
@@ -94,7 +98,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
     else {
       undone.kept.push({ id: note.id, why: outcome.open, open: true });
       open.push(note);
-      if (outcome.noLinks) noLinks.push(note.id);
+      if (outcome.step) steps.set(note.id, outcome.step);
     }
   }
 
@@ -115,12 +119,13 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (wrote) afterWrite(store, `kb: undo the apply of the audit of ${scope}\n\nkb-undo: ${applied.id}`);
   if (open.length > 0 || rulesLeft) {
     // The receipt stays, with only what is left, and a new Apply waits for it.
-    const steps = [
-      ...(noLinks.length > 0 ? [`restore ${noLinks.join(", ")} by hand with kb restore ${noLinks.join(" ")}`] : []),
-      ...(open.length > noLinks.length ? [`settle the files of ${open.filter((note) => !noLinks.includes(note.id)).map((note) => note.id).join(", ")} so each id has one file`] : []),
+    const settle = open.filter((note) => !steps.has(note.id));
+    const left = [
+      ...steps.values(),
+      ...(settle.length > 0 ? [`settle the files of ${settle.map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
-    undone.left = `${steps.join(", and ")}, then run kb audit undo again.`;
+    undone.left = `${left.join(", and ")}, then run kb audit undo again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
     audit.applied = { ...applied, notes: open, instructions, left: undone.left };
   } else {
@@ -132,6 +137,9 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   logWrites(store, "update", updated);
   return { status: "undone", scope, applied: applied.at, undone };
 }
+
+/** Where an undo on a file system with no hard links puts a note as before the Apply, for the user to move to its path. */
+const noLinkCopy = (store: Store, id: string) => store.statePath(`undo-${id}.md`);
 
 /** The writes of an undo. `create` writes the whole file in one step, only where no file is. */
 interface Writes {
@@ -179,12 +187,21 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
     // The Apply moved it. The file before goes back first, then the file after goes: a crash between the two leaves both, never neither.
     const to = join(store.home, note.before.path);
     // Another file is at the path. It is not this undo's, so neither goes, and the receipt waits.
-    if (existsSync(to)) return { open: `${note.before.path} is taken by another file, so it and ${where(one)} both stay` };
+    const taken = { step: `move ${shortPath(to)} out of the way, since it takes the path of ${note.id}` };
+    if (existsSync(to)) return { open: `${note.before.path} is taken by another file, so it and ${where(one)} both stay`, ...taken };
     if (!still(one)) return { kept: moved };
     // A file may appear at the target after the check: the restore never writes over it.
     const made = create(to, before);
-    if (made === "taken") return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay` };
-    if (made === "no-links") return { open: `this file system has no hard links, so ${where(one)} stays in the trash. Restore it by hand with kb restore ${note.id}, then run kb audit undo again`, noLinks: true };
+    if (made === "taken") return { open: `${note.before.path} appeared while the undo ran, so it and ${where(one)} both stay`, ...taken };
+    if (made === "no-links") {
+      // The file has the exact bytes of the receipt, so the next undo sees the note as before the Apply: the trash copy has a
+      // trash date, and kb restore writes the note again. A move in the store's own file system puts the whole file there in one step.
+      const copy = noLinkCopy(store, note.id);
+      writeAtomic(copy, before);
+      return { open: `this file system has no hard links, so ${where(one)} stays in the trash`, step: `put ${note.id} back with mv -n ${shortPath(copy)} ${shortPath(to)}` };
+    }
+    // Another writer may replace the restored file before the trash copy goes: then the trash copy is the only copy of the note.
+    if (read(to)?.equals(before) !== true) return { open: `${note.before.path} changed while the undo ran, so it and ${where(one)} both stay` };
     // A writer may change the copy that goes while the restore runs: then both copies stay, for the next undo.
     if (!still(one)) return { open: `${where(one)} changed while the undo ran, so it and ${note.before.path} both stay` };
     remove(one.file.path);
