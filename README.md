@@ -606,7 +606,8 @@ only to sync the store with its git remote. This is what it touches:
   end, before compaction, and around tool calls. They read the hook input and the store.
 - **It writes** notes, the trash and `.state/` in the store. The audit page's Apply writes rules
   into instruction files: the repo's `CLAUDE.md` or `AGENTS.md` (it creates `CLAUDE.md` when
-  the repo has none), or the global file. `/kb:save` edits instruction files too, and removes auto
+  the repo has none), or the global file. `kb audit undo` takes those rules out again, and removes
+  a file the Apply created when nothing else is in it. `/kb:save` edits instruction files too, and removes auto
   memory files after a private copy (see Install). `kb-transcript` writes what an unsaved session
   said to a private file in `.state/recover/`. kb commits nothing to your repo.
 - **It syncs** the store only, and only when the store has a git remote and `sync` is on: notes,
