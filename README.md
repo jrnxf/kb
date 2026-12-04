@@ -472,7 +472,7 @@ kb scope [--repo .]          kb serve     (local page: read, edit and trash note
 kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id (--dry-run is a preview)
 kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
-kb audit undo [--repo .]    take back the last Apply of the scope, rules in instruction files too
+kb audit undo [--repo .]     take back the last Apply of the scope, rules in instruction files too
 kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time>]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
