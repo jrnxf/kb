@@ -221,7 +221,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   writes nothing. Any other bytes are a later change, and the revert is refused. kb compares bytes,
   not decoded text, and the receipt keeps them in base64. The receipts are kept per machine and
   clear with the trash. A known limit: an update without `--auto` writes before it takes the store
-  lock, so a hand edit can land between the compare and the write of a revert.
+  lock, and a hand edit takes no lock. So a `kb add` without `--auto`, or a hand edit, can land
+  between the compare and the write of a revert.
 - **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
   kb commands and the save skill. A shell line counts as kb only when each part between `&&`,

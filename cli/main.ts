@@ -688,7 +688,9 @@ function cmdMove(store: Store, args: Args, toTrash: boolean): Output {
   // A part of an id moved a note: name the note, so a word that matched more than meant is seen.
   const matched = given.filter((g) => g.word !== g.id);
   const names = given.map((g) => (g.word === g.id ? g.id : `${g.id} (matched ${g.word})`));
-  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}) }, text: [`${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}`, ...undo].join("\n") };
+  const undos = undo.filter((line) => line.startsWith("undo: ")).map((line) => line.slice("undo: ".length));
+  const warnings = undo.filter((line) => line.startsWith("warning: ")).map((line) => line.slice("warning: ".length));
+  return { json: { [toTrash ? "trashed" : "restored"]: moved, ...(matched.length > 0 ? { matched: Object.fromEntries(matched.map((g) => [g.word, g.id])) } : {}), ...(undos.length > 0 ? { undo: undos } : {}), ...(warnings.length > 0 ? { warnings } : {}) }, text: [`${toTrash ? "moved to the trash:" : "restored"} ${names.join(", ")}`, ...undo].join("\n") };
 }
 
 function cmdEmptyTrash(store: Store, args: Args): Output {
