@@ -95,6 +95,7 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   const open: AppliedNote[] = [];
   for (const note of applied.notes) {
     const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create, claim });
+    if (!("open" in outcome) && audit.applied!.notes.some((one) => one.id === note.id && one.restoring !== undefined)) claim(note.id, undefined);
     if ("done" in outcome) {
       undone.notes.push(note.id);
       if (outcome.done === "back") (inTrash(note.after) && !inTrash(note.before) ? restored : updated).push(note.id);
