@@ -809,7 +809,7 @@ On a second machine, clone that repo before the first note: `git clone <your-pri
 
 ```bash
 bun install --cwd web && bun run --cwd web playwright install chromium-headless-shell
-bun test && bun run test:mod && bun run typecheck && claude plugin validate .
+bun run test && bun run test:mod && bun run typecheck && claude plugin validate .
 ```
 
 `test/keys.test.ts` presses the page's keys in a headless Chromium, at desktop and phone width.

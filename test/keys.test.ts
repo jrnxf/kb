@@ -26,7 +26,7 @@ async function open(width: number): Promise<{ page: Page; store: Store; served: 
   for (const id of ["one", "two", "three"]) putNote(store, { id, title: `Note ${id}`, body: LONG });
   const served = serve(store, { port: 0 });
   const page = await browser.newPage({ viewport: { width, height: 800 } });
-  // Fail inside Bun's 5 s test timeout, so one broken key does not break the next test.
+  // Fail well inside Bun's test time limit, so one broken key does not break the next test.
   page.setDefaultTimeout(3000);
   blocked = await watchPolicy(page);
   await page.goto(served.link);

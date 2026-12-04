@@ -418,25 +418,38 @@ describe("an anchor loads its note when a tool call names the file", () => {
     ]);
   });
 
-  test("a shell command that names the path: relative, absolute, under a folder, after a cd", () => {
+  // The tests below share this setup. One test for all the commands took about 2 s alone and over 5 s on a busy machine.
+  const shellFixture = () => {
     const { store, repo } = fixture();
     putNote(store, { id: "cents", scope: SCOPE, kind: "decision", anchors: ["src/pay.ts"] });
     putNote(store, { id: "docs-rule", scope: SCOPE, kind: "decision", anchors: ["docs/"] });
     let n = 0;
     /** The ids a command loads, each time for a new session. */
     const named = (command: string, cwd = repo) => [...(bash(store.home, cwd, command, { session: `c${n++}` }).context ?? "").matchAll(/^- (\S+)/gm)].map((m) => m[1]);
+    return { store, repo, named };
+  };
+
+  test("a shell command that names the path, relative or absolute, loads the note on the file", () => {
+    const { store, repo, named } = shellFixture();
     expect(bash(store.home, repo, "sed -n 1,20p src/pay.ts", { session: "first" }).context).toBe("kb has notes on files that this command names. Read the ones that apply with `kb show <id>`:\n- cents [decision] Title of cents");
     expect(named(`cat ${repo}/src/pay.ts | head -3`)).toEqual(["cents"]);
     expect(named("git diff HEAD~1 -- ./src/pay.ts docs/a.md")).toEqual(["cents", "docs-rule"]);
     expect(named("git show HEAD:src/pay.ts")).toEqual(["cents"]);
     expect(named("echo x >> src/pay.ts")).toEqual(["cents"]);
+  });
+
+  test("a shell command that names a folder, or runs after a cd, loads the notes under it", () => {
+    const { repo, named } = shellFixture();
     expect(named("ls docs/")).toEqual(["docs-rule"]);
     expect(named("ls ./docs")).toEqual(["docs-rule"]);
     expect(named("cd src && ls ../docs")).toEqual(["docs-rule"]);
     expect(named("wc -l 'docs/a.md'")).toEqual(["docs-rule"]);
     expect(named("cat src/pay.ts", plain())).toEqual([]);
     expect(named(`cd ${repo} && cat src/pay.ts`, plain())).toEqual(["cents"]);
-    // The path of the anchor is inside a longer name, or under another folder: it is another file.
+  });
+
+  test("a path inside a longer name, or under another folder, is another file, and the body of a heredoc is data", () => {
+    const { named } = shellFixture();
     for (const command of ["cat src/pay.tsx", "cat src/pay.ts.bak", "cat vendor/src/pay.ts", "cat mydocs/a.md", "cat docs.md", "echo src/pay", "cat /home/user/other/src/pay.ts"]) expect(named(command)).toEqual([]);
     // The body of a heredoc is data: a note that is written must not load the notes on the files it names.
     expect(named("kb add --json <<'KB_NOTE'\n{\"anchors\": [\"src/pay.ts\"]}\nKB_NOTE")).toEqual([]);
