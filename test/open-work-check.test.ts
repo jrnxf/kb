@@ -60,13 +60,20 @@ describe("the check of old open work at a session start", () => {
     expect(asked(start(store.home, repo))).toEqual(["old"]);
   });
 
-  test("a start that no person watches gets no line and marks no note", () => {
-    const { store, repo } = seeded();
-    for (const options of [{ entrypoint: "sdk-cli" }, { agent: "a1" }, { source: "resume" }, { source: "compact" }, { source: "fork" }]) {
-      expect({ options, asked: asked(start(store.home, repo, options)) }).toEqual({ options, asked: [] });
-    }
-    expect(asked(start(store.home, repo))).toEqual(["old"]);
-  });
+  // Each quiet start has a twin on the same store that gets the line: the note is due, so only the one difference keeps it quiet.
+  for (const [name, options] of [
+    ["a headless run", { entrypoint: "sdk-cli" }],
+    ["a subagent", { agent: "a1" }],
+    ["a resume", { source: "resume" }],
+    ["a compaction", { source: "compact" }],
+    ["a fork", { source: "fork" }],
+  ] as const) {
+    test(`${name} gets no line and marks no note, which a new start of a person then gets`, () => {
+      const { store, repo } = seeded();
+      expect(asked(start(store.home, repo, options))).toEqual([]);
+      expect(asked(start(store.home, repo))).toEqual(["old"]);
+    });
+  }
 
   test("a line with no room in the output leaves its note due", () => {
     const { store } = seeded();
