@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import type { RepoInfo } from "../cli/scope.ts";
+import { KINDS, type Look } from "../hooks/status.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { deleteNotes, moveScope, tidyTrash, updateNote } from "../cli/write.ts";
 import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
@@ -91,10 +92,14 @@ describe("an audit page or an undo that is out of date", () => {
     proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "one" }, { id: "b", action: "rewrite", why: "x", body: "new b" }] }, GLOBAL);
     const first = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }, { id: "b", action: "rewrite" }] }).applyId!;
     const second = rewrite(store, "a", "two");
+    // A newer Apply of another note: kb status must not send the user to its undo.
+    rewrite(store, "c", "new c");
     const outcome = undoAudit(store, null, first);
     expect(outcome).toMatchObject({ undone: { notes: ["b"], left: expect.stringContaining(`run kb audit undo ${second} first`) } });
     expect(readFileSync(store.find("b")!.path)).toEqual(before);
     expect(store.find("a")!.body).toBe("two");
+    const blocked = KINDS.find((kind) => kind.id === "audit-blocked")!.find({ store, repo: GLOBAL } as unknown as Look);
+    expect(blocked).toEqual([expect.objectContaining({ what: expect.stringContaining(`run kb audit undo ${second} first`), command: `kb audit undo ${second}` })]);
   });
 
   test("an older undo waits for a newer Apply of the same note in another scope, after the note moved there and back", () => {

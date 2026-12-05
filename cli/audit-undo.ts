@@ -115,8 +115,11 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
 
   const open: AppliedNote[] = [];
   const steps = new Map<string, string>();
+  // The newer Apply whose undo the user runs first, when one holds a note of this Apply.
+  let before: string | undefined;
   for (const note of applied.notes) {
     const first = later.get(note.id)?.other.id;
+    before ??= first;
     // A note that a newer Apply changed too waits for its undo, also when it looks as before this Apply: the newer
     // Apply may have written these bytes back, and its undo then brings back the bytes that this one must take back.
     const outcome: NoteOutcome =
@@ -159,7 +162,7 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
     ];
     undone.left = `${left.join(", and ")}, then run kb audit undo ${applied.id} again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
-    receipts[place] = { ...applied, notes: open, instructions, left: undone.left };
+    receipts[place] = { ...applied, notes: open, instructions, left: undone.left, next: `kb audit undo ${before ?? applied.id}` };
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
     receipts[place] = used(applied, undone);

@@ -6,7 +6,7 @@
 //
 // An item is a fact for the user. No item is a sentence that the agent is asked to say.
 
-import { blockedBy, lastReceipt, openAudits, readAudit } from "../cli/audit.ts";
+import { blocker, openAudits, readAudit } from "../cli/audit.ts";
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
 import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
@@ -192,10 +192,8 @@ const auditBlocked: Kind = {
   id: "audit-blocked",
   part: "wait",
   find({ store, repo }) {
-    const audit = readAudit(store, repo.scope ?? "global");
-    const why = blockedBy(audit);
-    const id = lastReceipt(audit)?.id;
-    return why && id ? [{ kind: "audit-blocked", part: "wait", what: why, command: `kb audit undo ${id}` }] : [];
+    const blocked = blocker(readAudit(store, repo.scope ?? "global"));
+    return blocked ? [{ kind: "audit-blocked", part: "wait", what: blocked.why, command: blocked.command }] : [];
   },
 };
 

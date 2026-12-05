@@ -117,6 +117,8 @@ export interface Applied {
   undone?: AuditUndone;
   /** Set by an undo that could not finish: what the user must do before the next undo finishes it. A new Apply waits for it. */
   left?: string;
+  /** Set with `left`: the command the user runs first, the undo of a newer Apply or this undo again. */
+  next?: string;
 }
 
 const FILE = "audits.json";
@@ -220,10 +222,13 @@ export function findReceipt(all: Record<string, Audit>, id: string): { audit: Au
  * Why no new Apply of the scope may start: an Apply that stopped half way, or an undo that could
  * not finish. A new Apply on top would mix its receipt with the open one.
  */
-export function blockedBy(audit: Audit | undefined): string | undefined {
+export const blockedBy = (audit: Audit | undefined): string | undefined => blocker(audit)?.why;
+
+/** What blocks the scope, with the command that the user runs first: one receipt gives both. */
+export function blocker(audit: Audit | undefined): { why: string; command: string } | undefined {
   for (const each of audit?.receipts ?? []) {
-    if (each.left) return `the undo of the Apply ${each.id} of ${audit!.scope} is not finished: ${each.left}`;
-    if (each.pending) return `the Apply ${each.id} of ${audit!.scope} stopped half way. Run kb audit undo ${each.id} first, then Apply again.`;
+    if (each.left) return { why: `the undo of the Apply ${each.id} of ${audit!.scope} is not finished: ${each.left}`, command: each.next ?? `kb audit undo ${each.id}` };
+    if (each.pending) return { why: `the Apply ${each.id} of ${audit!.scope} stopped half way. Run kb audit undo ${each.id} first, then Apply again.`, command: `kb audit undo ${each.id}` };
   }
   return undefined;
 }
