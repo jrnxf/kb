@@ -62,5 +62,10 @@ case "$FAKE_AUDIT" in
   # Ends with code 0 and no proposal, as a run that was denied its tools does.
   silent) answer 'I could not write the proposal file.' ;;
   slow) sleep 30 ;;
+  # Kills the shell that started it, and goes on alone.
+  orphan)
+    echo "$$" > "$FAKE_OUT/pid"
+    kill -9 "$PPID"
+    exec sleep 30 ;;
   *) echo "boom"; exit 3 ;;
 esac

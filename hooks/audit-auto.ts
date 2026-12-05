@@ -14,7 +14,8 @@
 // One runner per machine: a lock folder (takeLock). The run's token goes with its proposal, so the
 // runner applies only its own, and the proposal is saved only while the audit of the scope is as it
 // was when the run started (cli/main.ts autoPropose). No process signals a process that it did not
-// start: the runner ends its own agent after RUN_MS, and the agent ends by itself at MAX_TURNS.
+// start: the runner ends its own agent after RUN_MS, and what is left of its process group when its
+// shell ends. The agent also ends by itself at MAX_TURNS.
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -231,9 +232,10 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
         });
       });
       running = null;
+      // At each end, not only at the time limit: a shell that died alone leaves its agent, with no limit.
+      endAgent(run.child);
       const log = run.state.log;
       if (!ended) {
-        endAgent(run.child);
         // The shell did not write the exit code, nor remove the run folder: the runner does both.
         writeFileSync(`${log}.exit`, "137\n");
         if (run.dir) rmSync(run.dir, { recursive: true, force: true });
