@@ -123,6 +123,54 @@ describe("an audit page or an undo that is out of date", () => {
     expect(readFileSync(file, "utf8")).toBe(RULES);
   });
 
+  test("two scopes that promote one rule into two files: each undo takes the rule out of its own file", () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    const [one, two] = ["example.com/team/one", "example.com/team/two"];
+    const roots = [tempDir(), tempDir()];
+    for (const root of roots) writeFileSync(join(root, "CLAUDE.md"), RULES);
+    putNote(store, { id: "x", scope: one, kind: "convention", body: "body of x" });
+    putNote(store, { id: "y", scope: two, kind: "convention", body: "body of y" });
+    const promote = (scope: string, root: string, id: string) => {
+      proposeAudit(store, { items: [{ id, action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }] }, { scope, root, head: null } as unknown as RepoInfo);
+      return applyAudit(store, scope, { picks: [{ id, action: "promote" }] }).applyId!;
+    };
+    const first = promote(one, roots[0]!, "x");
+    const second = promote(two, roots[1]!, "y");
+    // y is marked as moved to a CLAUDE.md, but to the other one: the first file does not hold its rule.
+    undoAudit(store, null, first);
+    expect(readFileSync(join(roots[0]!, "CLAUDE.md"), "utf8")).toBe(RULES);
+    undoAudit(store, null, second);
+    expect(readFileSync(join(roots[1]!, "CLAUDE.md"), "utf8")).toBe(RULES);
+  });
+
+  test("a promote that stopped after it marked its note, of a rule that an earlier Apply added to the same file, takes the rule out at its undo", () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    const root = tempDir();
+    writeFileSync(join(root, "CLAUDE.md"), RULES);
+    putNote(store, { id: "x", scope: "example.com/team/one", kind: "convention", body: "body of x" });
+    putNote(store, { id: "y", scope: "example.com/team/two", kind: "convention", body: "body of y" });
+    const promote = (scope: string, id: string) => {
+      proposeAudit(store, { items: [{ id, action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }] }, { scope, root, head: null } as unknown as RepoInfo);
+      return applyAudit(store, scope, { picks: [{ id, action: "promote" }] }).applyId!;
+    };
+    const first = promote("example.com/team/one", "x");
+    const second = promote("example.com/team/two", "y");
+    // The second Apply stopped after it marked y: its receipt is still pending. Its rule is the first Apply's, which kb wrote.
+    const path = store.statePath("audits.json");
+    const all = JSON.parse(readFileSync(path, "utf8"));
+    const receipt = all["example.com/team/two"].receipts[0];
+    all["example.com/team/two"].receipts[0] = { ...receipt, pending: true, instructions: { ...receipt.instructions, written: undefined } };
+    writeFileSync(path, JSON.stringify(all));
+    undoAudit(store, null, first);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toContain("- Keep sentences short.");
+    undoAudit(store, null, second);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toBe(RULES);
+  });
+
   test("a pending Apply older than the trash keeps notes keeps its receipt and its trash file", () => {
     const { store } = setup();
     const before = readFileSync(store.find("b")!.path);

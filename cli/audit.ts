@@ -608,8 +608,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     // promote too. This receipt gets a copy of its splice, so the undo of the last Apply that needs it takes it out.
     const earlier = Object.values(all)
       .flatMap((each) => each.receipts ?? [])
-      .filter((applied) => !applied.undone && applied.instructions?.written && applied.instructions.path === file.path)
-      .flatMap((applied) => applied.instructions!.splices);
+      .filter((applied) => !applied.undone && applied.instructions?.path === file.path)
+      .flatMap((applied) => applied.instructions!.splices.filter((splice) => applied.instructions!.written || splice.carried));
     const carried: Splice[] = [];
     for (const { rule, item, written } of promotes) {
       if (hasRule(content, rule!)) {
@@ -618,7 +618,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
           const ids = written.map((note) => note.id);
           const same = from && carried.find((splice) => splice.inserted === from.inserted);
           if (same) same.notes = [...new Set([...(same.notes ?? []), ...ids])];
-          else if (from) carried.push({ ...from, notes: ids });
+          // kb wrote it, so the copy is kb's from the start: also in a receipt that an Apply left pending.
+          else if (from) carried.push({ ...from, notes: ids, carried: true });
           continue;
         }
         const holders = splices.filter((splice) => hasRule(splice.inserted.join(""), rule!));

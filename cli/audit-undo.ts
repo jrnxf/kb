@@ -272,18 +272,33 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   const elsewhere = resolvesTo(rules.path);
   if (elsewhere !== rules.path) throw new KbError(`it leads to ${elsewhere === undefined ? "nothing" : shortPath(elsewhere)} now, not to the file that the Apply wrote`);
   const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
-  // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
+  // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's. A carried
+  // rule is kb's all the same: an earlier Apply wrote it.
   if (applied.pending && !rules.written) {
-    const there = rules.splices.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
-    return { report: { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) }, stayed: [] };
+    const fresh = rules.splices.filter((splice) => !splice.carried);
+    const there = fresh.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
+    const unmarked = { gone: fresh.length - there, ...(there > 0 ? { unmarked: there } : {}) };
+    if (fresh.length === rules.splices.length) return { report: { file: rules.name, removed: 0, kept: 0, ...unmarked }, stayed: [] };
+    const carried = undoRules(store, { ...applied, pending: undefined }, { ...rules, splices: rules.splices.filter((splice) => splice.carried) }, open);
+    return { report: { ...carried.report, gone: carried.report.gone + unmarked.gone, ...(there > 0 ? { unmarked: there } : {}) }, stayed: carried.stayed };
   }
   // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
   // A note in the trash counts too: a restore brings it back still marked as moved.
   const marked = [...store.notes(), ...store.notes({ trashed: true })].filter((note) => note.promoted_to);
   const promoted = new Set(marked.map((note) => note.id));
-  // The receipt names only the notes of this Apply. Any note marked as moved to a file of this name
-  // needs its rule too, from any scope and any Apply: a removal must leave each of its lines in the file.
-  const needs: Need[] = marked.filter((note) => note.promoted_to === basename(rules.name) && note.promoted_rule).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
+  // The receipt names only the notes of this Apply. Any note marked as moved to this file needs its rule
+  // too, from any scope and any Apply: a removal must leave each of its lines in the file. The receipts
+  // of this machine say to which file a note's rule went. A note that none names (an Apply that is
+  // gone, or another machine's) counts for every file of its name.
+  const files = new Map<string, Set<string>>();
+  for (const audit of Object.values(readAll(store))) {
+    for (const each of audit.receipts ?? []) {
+      if (each.undone || !each.instructions) continue;
+      for (const id of each.instructions.splices.flatMap((splice) => splice.notes ?? [])) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
+    }
+  }
+  const here = (id: string) => files.get(id)?.has(rules.path) ?? true;
+  const needs: Need[] = marked.filter((note) => note.promoted_to === basename(rules.name) && note.promoted_rule && here(note.id)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
   const held = rules.splices.filter((splice) => holds(splice).length > 0);
   const settled = held.filter((splice) => holds(splice).some((id) => !open.some((note) => note.id === id)));

@@ -267,6 +267,8 @@ export interface Splice {
   rule?: string[];
   /** The notes that the rule holds: they are marked as moved to the file. The rule stays while one of them does. */
   notes?: string[];
+  /** A copy of the splice of an earlier Apply, which kb wrote: this Apply found the rule in the file and wrote nothing. */
+  carried?: true;
 }
 
 /** The lines of a text, each with its line end, so the lines joined again are the text. */
