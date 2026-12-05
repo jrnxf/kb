@@ -182,7 +182,7 @@ export class NewerNoteError extends KbError {
 /** The note changed after the writer read it, so kb changed nothing. The page answers 409. */
 export class ChangedNoteError extends KbError {
   constructor(readonly id: string) {
-    super(`${id} changed after this page loaded it. Reload to see the newer text, then make your change again. Nothing was saved.`);
+    super(`${id} changed after this page loaded it. Copy your change, press Esc to see the newer text, then edit again. Nothing was saved.`);
   }
 }
 

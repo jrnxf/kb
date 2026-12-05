@@ -165,7 +165,7 @@ describe("kb serve", () => {
     updateNote(store, { id: "a", body: "the newer body from the CLI" }, { scope: null, head: null });
     const saved = await call("PUT", "/api/notes/a", { rev: shown.rev, title: "New title", kind: shown.kind, confidence: shown.confidence, body: shown.body });
     expect(saved.status).toBe(409);
-    expect(saved.json.error).toContain("Reload to see the newer text");
+    expect(saved.json.error).toContain("press Esc to see the newer text");
     expect(store.find("a")).toMatchObject({ title: "Old title", body: "the newer body from the CLI" });
     // A save without the revision of the note is refused too.
     expect((await call("PUT", "/api/notes/a", { title: "New title" })).status).toBe(400);

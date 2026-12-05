@@ -226,8 +226,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   clear with the trash. Every `kb` command that writes a note holds the store lock from its first
   read to its last write and commit. A hand edit takes no lock, so only a hand edit can land
   between the compare and the write of a revert. A save in `kb serve` sends the revision of the note
-  that its form opened with, and kb refuses the save when the note changed since then: reload the
-  page to see the newer text. `kb verify` refuses a note that changed while it ran, so it never
+  that its form opened with, and kb refuses the save when the note changed since then: copy your change,
+  press Esc to see the newer text, then edit again. `kb verify` refuses a note that changed while it ran, so it never
   records a check of a text that it did not read.
 - **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
