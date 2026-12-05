@@ -196,6 +196,12 @@ describe("the weekly audit", () => {
     expect(bytes(store, "a")).toEqual(before);
     expect(store.find("a")!.trashed).toBeFalsy();
     expect(kb(store, ["show", "a"], { env: run }).code).toBe(0);
+    // A read clears no trash: a note whose time in the trash is up stays for the next command of the user.
+    putNote(store, { id: "old", trashed_at: daysAgo(400) }, true);
+    expect(kb(store, ["list", "--json"], { env: run }).code).toBe(0);
+    expect(store.find("old")?.trashed).toBe(true);
+    kb(store, ["list", "--json"]);
+    expect(store.find("old")).toBeUndefined();
   });
 
   test("a run that ends with no proposal and no line of a run that found nothing failed", async () => {

@@ -1283,8 +1283,9 @@ async function main(): Promise<number> {
     // In the weekly audit run, `kb audit propose` is the agent's only write.
     checkWeeklyCommand(command, args.positional);
     const store = new Store();
-    // A note whose time in the trash is up is gone before any command reads the store.
-    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {
+    // A note whose time in the trash is up is gone before any command reads the store. Not in the weekly run: its
+    // commands read the store, and its one write is its proposal, so no step of its commands deletes a note or a receipt.
+    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help") && !process.env[TOKEN_ENV]) {
       // Housekeeping must never stop the command, above all a restore or a delete.
       try {
         tidyTrash(store);
