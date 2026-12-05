@@ -1682,7 +1682,8 @@ describe("session notices", () => {
     test("kb unsaved and the notice never list the session that asks", () => {
       const store = tempStore();
       const repo = tempRepo();
-      for (const session of ["self", "old"]) recordUnsaved(store, { session, transcript: transcript(session), cwd: repo, ended: new Date().toISOString() });
+      // The list is in the order of the end times, so the two must differ: two calls can get the same millisecond.
+      for (const [age, session] of ["self", "old"].entries()) recordUnsaved(store, { session, transcript: transcript(session), cwd: repo, ended: new Date(Date.now() - 2000 + age * 1000).toISOString() });
       const listed = (args: string[], env: Record<string, string>) => kb(store, ["unsaved", "--json", ...args], { cwd: repo, env }).json.map((entry: { session: string }) => entry.session);
       expect(listed([], {})).toEqual(["self", "old"]);
       // The id comes from the flag, from KB_SESSION, or from the variable that Claude Code sets.
