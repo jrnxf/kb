@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { judgments, lastActivity } from "../cli/log.ts";
@@ -417,6 +417,28 @@ describe("kb sync", () => {
     expect(a.find("other")!.body).not.toContain("A line that A added.");
     expect(a.find("same")).toMatchObject({ trashed: true });
     expect(a.find("same")!.body).toContain("A line that A added.");
+  });
+
+  test("a change to a deleted note never goes into its replacement, when a later commit rewrote the replacement", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    syncNow(a);
+    // The first commit holds the delete and the like note, which git reads as a rename.
+    rmSync(b.find("same")!.path!);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    b.commit("delete and replace", { all: true });
+    // The second leaves so little of the like note that the two ends show no rename.
+    // The last lines stay, so that A's line, added after them, would merge with no conflict.
+    const later = [...lines("Later text").split("\n").slice(0, 32), ...lines("The original line").split("\n").slice(32)];
+    putNote(b, { id: "other", title: "Title of same", body: later.join("\n") });
+    b.commit("rewrite", { all: true });
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(b.find("other")!.body).toBe(later.join("\n"));
+    expect(b.find("same")).toMatchObject({ trashed: true });
+    expect(b.find("same")!.body).toContain("A line that A added.");
   });
 
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
