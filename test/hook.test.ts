@@ -455,7 +455,7 @@ describe("plugin files", () => {
     for (const name of ["save", "note"]) {
       // A shell has no CLAUDE_PROJECT_DIR: Claude Code writes the folder into the skill text. Without it, a `cd` picks the repo.
       expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json');
-      for (const field of ["repo.target.path", "outside", "ignored", "tracked"]) expect(skill(name), `${name}: ${field}`).toContain(field);
+      for (const field of ["repo.target.path", "outside", "ignored", "tracked", "repo.linkedWorktree"]) expect(skill(name), `${name}: ${field}`).toContain(field);
       expect(/^allowed-tools: .*$/m.exec(skill(name))?.[0], name).not.toContain("git");
     }
     // The clear skill reads the save skill from disk, where no placeholder is filled in.

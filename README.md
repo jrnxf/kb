@@ -169,9 +169,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   exists, or the one that file only imports. An audit moves rules into the same file. The agent
   writes a rule you state at once, with no question, and says one line, such as
   `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. The line says when git ignores or
-  does not track the file,. A file that links out of
+  does not track the file, and names the checkout in a linked worktree. A file that links out of
   the repo is not written. A rule that the file holds already is not written again. kb never
-  commits or stages the file.
+  commits or stages the file, and the agent leaves it out of its later commits unless you say so.
   A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
 - **One line, and `kb status` for the rest.** Hook output reaches the agent only, so kb never asks
   the agent for a sentence in its first reply. A session start gives the agent facts, and the

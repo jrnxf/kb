@@ -94,11 +94,12 @@ kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json
 
 A rule about the user or how they work everywhere goes to the global file, `global.path`. A rule about this repo only goes to `repo.target.path`. kb chooses that file, so write no other one. With no `repo`, or with `repo.target.error`, or when `repo.target.outside` is true (a link that leads out of the repo), write no repo rule.
 Read the whole file. When it says the rule already, write nothing. Else change a rule that says something close, or add one short line at the end of the section that fits.
-Write a rule that the user stated in this session at once, with no question. Never commit or stage the change: the user reads it, then commits it or drops it.
+Write a rule that the user stated in this session at once, with no question. Never commit or stage the change: the user reads it, then commits it or drops it. When you commit later, stage files by name and leave this file out, unless the user says to commit it.
 If a kb note holds the same rule and a file holds it now, run `kb trash <id>`.
 
 For the rules that went to a repo file, the part of the line or of the report is `wrote 1 rule to AGENTS.md (not committed, see git diff)`, or `wrote 2 rules to AGENTS.md (...)`. Take the name from `repo.target.file`.
 
+- `repo.linkedWorktree` is true: name the checkout too, as `AGENTS.md in <repo.root>`.
 - The end depends on `repo.target`. `ignored` true: `(not committed, git ignores this file)`. Else `tracked` false: `(not committed, git does not track this file)`. Else `(not committed, see git diff)`.
 - `outside` true: `wrote no rule: AGENTS.md leads outside the repo, to <repo.target.path>: <the rule>`.
 

@@ -39,7 +39,7 @@ Never write a secret, token, password or credential.
 
 Write the line at once, with no question, in the global file and in a repo file.
 
-Never commit or stage the change. A repo file is shared with everyone who works in the repo, so the user reads the line, then commits it or drops it.
+Never commit or stage the change. A repo file is shared with everyone who works in the repo, so the user reads the line, then commits it or drops it. When you commit later, stage files by name and leave this file out, unless the user says to commit it.
 
 ## 3. Clear old notes
 
@@ -54,5 +54,6 @@ For the global file, say that it now holds the rule.
 
 For a repo file, the line is `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. Take the name from `repo.target.file`.
 
+- `repo.linkedWorktree` is true: name the checkout too, as `AGENTS.md in <repo.root>`.
 - The end depends on `repo.target`. `ignored` true: `(not committed, git ignores this file)`. Else `tracked` false: `(not committed, git does not track this file)`. Else `(not committed, see git diff)`.
 - `outside` true: `kb: wrote no rule: AGENTS.md leads outside the repo, to <repo.target.path>. The rule: <the line>`
