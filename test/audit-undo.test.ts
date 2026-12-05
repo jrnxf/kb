@@ -5,6 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from "node:path";
 import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, lastReceipt, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
+import { rememberRepo } from "../cli/repos.ts";
 import { tidyTrash } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
@@ -686,6 +687,68 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(store.find("r")!.promoted_to).toBe("CLAUDE.md");
     expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["r"] }] } } });
+  });
+
+  test("a rule that a note moved to a link to the file on another machine stays", () => {
+    const { store } = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const file = join(dir, "AGENTS.md");
+    writeFileSync(file, "# Agents\n");
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: dir, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    // The other machine promoted s through the link. Its note syncs to this machine, and its receipt does not.
+    symlinkSync("AGENTS.md", join(dir, "CLAUDE.md"));
+    putNote(store, { id: "s", scope, kind: "convention", body: "body of s", promoted_to: "CLAUDE.md", promoted_rule: ["- Keep sentences short."] });
+
+    const outcome = undoAudit(store, scope);
+    expect(store.find("r")!.promoted_to).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
+  test("a rule that a note moved through a link in a linked worktree stays, also after an audit of the main checkout", () => {
+    const { store } = setup();
+    const main = tempRepo({ remote: "https://example.com/team/app.git" });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", worktree);
+    const file = join(tempDir(), "rules.md");
+    writeFileSync(file, "# Agents\n");
+    symlinkSync(file, join(worktree, "AGENTS.md"));
+    const scope = "example.com/team/app";
+    rememberRepo(store, scope, main);
+    for (const id of ["r", "t"]) putNote(store, { id, scope, kind: "convention", body: `body of ${id}` });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: worktree, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    const applied = lastReceipt(readAudit(store, scope))!.id;
+    symlinkSync(file, join(worktree, "CLAUDE.md"));
+    putNote(store, { id: "s", scope, kind: "convention", body: "body of s", promoted_to: "CLAUDE.md", promoted_rule: ["- Keep sentences short."] });
+    // Neither the newer audit nor the record of the repo names the worktree.
+    proposeAudit(store, { items: [{ id: "t", action: "keep", why: "x" }] }, { scope, root: main, head: "abc1234" });
+
+    const outcome = undoAudit(store, scope, applied);
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
+  test("a rule that a note records under another case of the link's name stays", () => {
+    const { store } = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const file = join(dir, "AGENTS.md");
+    writeFileSync(file, "# Agents\n");
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: dir, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    symlinkSync("AGENTS.md", join(dir, "CLAUDE.md"));
+    // A file system that ignores case finds CLAUDE.md under claude.md. On any other one, a link stands in.
+    if (!existsSync(join(dir, "claude.md"))) symlinkSync("CLAUDE.md", join(dir, "claude.md"));
+    putNote(store, { id: "s", scope, kind: "convention", body: "body of s", promoted_to: "claude.md", promoted_rule: ["- Keep sentences short."] });
+
+    const outcome = undoAudit(store, scope);
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
   });
 
   test("the last copy of a line that another promoted note needs stays, also inside a longer rule of the Apply", () => {
