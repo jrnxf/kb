@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { judgments, lastActivity } from "../cli/log.ts";
@@ -440,6 +440,26 @@ describe("kb sync", () => {
     expect(b.find("same")).toMatchObject({ trashed: true });
     expect(b.find("same")!.body).toContain("A line that A added.");
   });
+
+  for (const held of ["only copy", null]) {
+    test(`a sync that cannot write the trash copy changes no file that git lacks, with ${held ? "a file" : "no file"} in its place`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: "original" });
+      syncNow(a);
+      syncNow(b);
+      putNote(a, { id: "same", body: "edited on A" });
+      syncNow(a);
+      expect(kb(b, ["delete", "same"]).code).toBe(0);
+      // Git ignores the place, so it holds the only copy of what is there, and takes no new file.
+      writeFileSync(join(b.home, ".git/info/exclude"), "trash/global/same.md\n");
+      const place = join(b.home, "trash/global/same.md");
+      mkdirSync(join(b.home, "trash/global"), { recursive: true });
+      if (held) writeFileSync(place, held);
+      expect(syncNow(b).status).not.toBe("ok");
+      expect(existsSync(place) ? readFileSync(place, "utf8") : null).toBe(held);
+      expect(sh(b.home, "git", "status", "--porcelain")).toBe("");
+    });
+  }
 
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();

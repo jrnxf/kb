@@ -1,6 +1,6 @@
 // Sync between machines through the store's git remote. Never blocks a session.
 
-import { readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { idsWithHistory, rollUp } from "./log.ts";
 import { type Note, parseNote, serializeNote } from "./note.ts";
@@ -115,6 +115,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
       const rebase = store.withGitLock(() => rebaseOnto(store, `${remote}/${branch}`, now));
       // A write that holds the lock for a long time is not a conflict: nothing is wrong, and the next sync tries again.
       if (!rebase) return { status: "busy", detail: "a write holds the store's git lock" };
+      if ("blocked" in rebase) return fail("error", `a file that git does not track is at ${short(store)}/${rebase.blocked}, where this sync must write a note. Move it away, then run \`kb sync\`.`);
       if ("files" in rebase) {
         const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
         return { ...result, files: rebase.files };
@@ -208,19 +209,30 @@ interface Plan {
  * names what conflicts. Several local commits that changed one note conflict once for each, so on
  * the first conflict they replay as one commit, and the note gets one decision and one copy.
  */
-function rebaseOnto(store: Store, upstream: string, now: Date): { merged: MergedNote[]; deleted: string[] } | { files: string[] } {
+type Rebased = { merged: MergedNote[]; deleted: string[] } | { files: string[] } | { blocked: string };
+
+function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const before = run(store, "rev-parse", "HEAD").out;
   const base = run(store, "merge-base", "HEAD", upstream).out;
   const moves = base ? deletedAndMoved(store, base, before, upstream) : [];
+  // Looked at before anything changes. The conflict path looks again for each file that it writes.
+  const held = moves.map(counterpart).find((path) => occupied(store, path));
+  if (held) return { blocked: held };
   let squashed = false;
+  // The files that the resolver wrote where there was none. A failed sync must leave none behind.
+  const made: string[] = [];
+  const removeMade = () => {
+    for (const path of made) if (occupied(store, path)) rmSync(join(store.home, path), { force: true });
+  };
   const undo = () => {
     run(store, "rebase", "--abort");
     // The squash is the one change to undo: it left the tree as it was.
     if (squashed) run(store, "reset", "-q", "--soft", before);
+    removeMade();
   };
   // A delete and a move to another scope can replay with no conflict, and the note is then live
   // again under the new scope. The delete stays: the note goes to the trash, in a commit of its own.
-  const finish = (merged: MergedNote[], deleted: string[]) => {
+  const finish = (merged: MergedNote[], deleted: string[]): Rebased => {
     const live = moves.flatMap((path) => {
       const note = readNote(join(store.home, path));
       return note ? [{ path, note }] : [];
@@ -229,12 +241,13 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     const paths = live.flatMap(({ path }) => [path, counterpart(path)]);
     const ids = live.map(({ note }) => note.id);
     const done =
-      live.every(({ path, note }) => apply(store, deletePlan(path, note, now, false), now, new Set()) !== null) &&
+      live.every(({ path, note }) => "copy" in (apply(store, deletePlan(path, note, now, false), now, new Set(), made) ?? {})) &&
       run(store, ...identity(store), "commit", "-q", "-m", deletedSubject(ids), "--", ...paths).ok;
     if (done) return { merged, deleted: [...deleted, ...ids] };
     // A live note must not reach the remote: take the rebase back.
     run(store, "reset", "-q", "--", ...paths);
     run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
+    removeMade();
     run(store, "reset", "-q", "--keep", before);
     return { files: live.map(({ path }) => path) };
   };
@@ -271,11 +284,12 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     const merged: MergedNote[] = [];
     const deleted: string[] = [];
     for (const plan of plans as Plan[]) {
-      const copy = apply(store, plan, now, taken);
-      if (copy === null) {
+      const applied = apply(store, plan, now, taken, made);
+      if (!applied || "blocked" in applied) {
         undo();
-        return { files };
+        return applied ?? { files };
       }
+      const { copy } = applied;
       if (copy) merged.push({ id: plan.kept.id, copy, kept: plan.localWins ? "this machine" : "the remote" });
       if (plan.deleted) deleted.push(plan.kept.id);
     }
@@ -458,32 +472,39 @@ function readNote(path: string): Note | null {
   }
 }
 
+/** True when a file is at `path` and git does not have it: that file may be the only copy of its text. */
+const occupied = (store: Store, path: string) => existsSync(join(store.home, path)) && !run(store, "ls-files", "--error-unmatch", "--", `:(literal)${path}`).ok;
+
 /**
- * Write what the plan says, and stage it. Returns the id of the copy in the trash, "" when the
- * plan made none, or null when git refuses.
+ * Write what the plan says, and stage it. `copy` is the id of the copy in the trash, or "" when the
+ * plan made none. `blocked` is a place that holds a file git does not have: then nothing is written.
+ * Null when git refuses. Each file that is new goes into `made`.
  */
-function apply(store: Store, plan: Plan, now: Date, taken: Set<string>): string | null {
-  const keptPath = join(store.home, plan.keptPath);
-  writeAtomic(keptPath, serializeNote(plan.kept));
-  store.track(keptPath);
-  const staged = [plan.keptPath];
+function apply(store: Store, plan: Plan, now: Date, taken: Set<string>, made: string[]): { copy: string } | { blocked: string } | null {
   let copy = "";
+  const writes: [string, Note][] = [[plan.keptPath, plan.kept]];
   if (plan.other) {
     copy = `${plan.kept.id}-conflict`;
     for (let n = 2; taken.has(copy); n++) copy = `${plan.kept.id}-conflict-${n}`;
     taken.add(copy);
-    const copyPath = store.notePath({ scope: plan.other.scope, id: copy }, true);
-    writeAtomic(copyPath, serializeNote({ ...withoutTime(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }));
-    // The rebase commits both files. Tracking them keeps a later commit from missing them.
-    store.track(copyPath);
-    staged.push(relative(store.home, copyPath));
+    const copyPath = relative(store.home, store.notePath({ scope: plan.other.scope, id: copy }, true));
+    writes.push([copyPath, { ...withoutTime(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }]);
+  }
+  const blocked = writes.map(([path]) => path).find((path) => occupied(store, path));
+  if (blocked) return { blocked };
+  for (const [path, note] of writes) {
+    const full = join(store.home, path);
+    if (!existsSync(full)) made.push(path);
+    writeAtomic(full, serializeNote(note));
+    // The rebase commits the file. Tracking it keeps a later commit from missing it.
+    store.track(full);
   }
   if (plan.remove) {
     store.track(join(store.home, plan.remove));
     if (!run(store, "rm", "-q", "--cached", "--", plan.remove).ok) return null;
     rmSync(join(store.home, plan.remove), { force: true });
   }
-  return run(store, "add", "--", ...staged).ok ? copy : null;
+  return run(store, "add", "--", ...writes.map(([path]) => path)).ok ? { copy } : null;
 }
 
 /** Set to stop kickSync, so a writer that nobody watches (the audit agent) never pushes the store. */
