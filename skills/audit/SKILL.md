@@ -87,7 +87,7 @@ Never write the instructions file yourself. Apply writes it, at the end of the s
 
 ## 3. Propose in the page, then stop
 
-The user decides in the `kb serve` page, one card per note. Write the proposal as JSON to a file in your scratchpad directory with the Write tool, one item per candidate. A write there needs no permission:
+The user decides in the `kb serve` page, one card per note. Write the proposal as JSON to a file in your scratchpad directory, or in the folder that the prompt names, with the Write tool, one item per candidate. A write there needs no permission:
 
 ```json
 { "items": [

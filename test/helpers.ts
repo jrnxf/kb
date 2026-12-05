@@ -18,9 +18,10 @@ const testHome = realpathSync(mkdtempSync(join(tmpdir(), "kb-home-")));
 process.env.HOME = testHome;
 process.on("exit", () => rmSync(testHome, { recursive: true, force: true }));
 
-// A session start in a test may start the recovery by itself. It must never run the real claude:
-// that costs money and reads test transcripts with a model. A test of the run sets its own stand-in.
+// A session start in a test may start the recovery or the weekly audit by itself. It must never run
+// the real claude: that costs money and reads test notes with a model. A test of a run sets its own stand-in.
 process.env.KB_RECOVER_AGENT = "/usr/bin/false";
+process.env.KB_AUDIT_AGENT = "/usr/bin/false";
 
 // The session of the developer or the agent that runs the tests must not reach the event log of a test.
 delete process.env.KB_SESSION;

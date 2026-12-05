@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tidyTrash } from "../cli/write.ts";
+import { emptyTrash, moveNotes, tidyTrash } from "../cli/write.ts";
 import { Store, withLock } from "../cli/store.ts";
 import { syncNow } from "../cli/sync.ts";
 import { kb, putNote, sh, tempDir, tempStore } from "./helpers.ts";
@@ -144,6 +144,53 @@ describe("the lock", () => {
     writeFileSync(join(store.statePath("git-lock"), "owner"), `${process.pid} live`);
     expect(syncNow(store).status).toBe("busy");
     expect(store.syncError()).toBeNull();
+  });
+
+  test("the trash clears no note that went back and into the trash again while it waited for the lock", () => {
+    const store = tempStore();
+    putNote(store, { id: "old", trashed_at: "2026-01-01T00:00:00Z" }, true);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "init");
+    // Another kb process restores the note and trashes it again, after this one found it expired.
+    const other = new Store(store.home);
+    const lock = store.withGitLock.bind(store);
+    let ran = false;
+    store.withGitLock = <T>(fn: () => T) => {
+      if (!ran) {
+        ran = true;
+        moveNotes(other, ["old"], false);
+        moveNotes(other, ["old"], true);
+      }
+      return lock(fn);
+    };
+    expect(tidyTrash(store)).toEqual([]);
+    expect(store.find("old")?.trashed).toBe(true);
+  });
+
+  test("the trash stamp of a note moved there by hand does not bring back a note that another command deleted", () => {
+    const store = tempStore();
+    const note = putNote(store, { id: "by-hand" }, true);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "hand move");
+    // Another kb process empties the trash right after this one read it.
+    const other = new Store(store.home);
+    other.gitLockWaitMs = 50;
+    const notes = store.notes.bind(store);
+    let deleted: boolean | undefined;
+    store.notes = ((options) => {
+      const found = notes(options);
+      if (deleted === undefined && options?.trashed) {
+        try {
+          deleted = emptyTrash(other).includes("by-hand");
+        } catch {
+          deleted = false;
+        }
+      }
+      return found;
+    }) as Store["notes"];
+    tidyTrash(store);
+    expect(deleted).toBeDefined();
+    expect(existsSync(store.notePath(note, true))).toBe(!deleted);
   });
 
   test("the trash stamp of a note moved there by hand is committed", () => {

@@ -46,8 +46,10 @@ export interface AuditRunState {
   log: string;
   status: "running" | "proposed" | "nothing" | "failed";
   cards?: number;
-  /** The last lines the agent wrote, when it ended with no proposal. */
+  /** What the agent said last, when it ended with no proposal. */
   said?: string;
+  /** Set for the weekly run that a session start began. */
+  auto?: true;
   /** What starting an audit costs, for the user to read. Only the answer to a start has it. */
   notice?: string;
 }
@@ -120,6 +122,8 @@ export interface AuditPromote {
   present?: boolean;
   /** The agent's text alone, for the edit box. */
   rule: string;
+  /** A hash of the file as the preview read it. Apply refuses when the file changed since, also at the same path. */
+  hash: string;
 }
 
 export interface AuditResult {
@@ -135,7 +139,11 @@ export interface AuditResult {
   requests: { id: string; request: string }[];
   /** Notes whose rule moved to an instruction file. An audit applied by an older kb has no list. */
   promoted?: string[];
-  /** The id of this Apply. The page sends it with an undo, so a page that shows an older Apply cannot take back a newer one. */
+  /** Cards that the Apply left: a note on the card left the store or changed after the proposal, so its text no longer fits. */
+  skipped?: { id: string; why: string }[];
+  /** Picks that kb finished only in part: a note changed after kb wrote another note of the pick. Each line names the notes and the undo. */
+  stopped?: string[];
+  /** The id of this Apply. The page sends it with an undo, so the undo takes back this Apply and no other. */
   applyId?: string;
   /** True while `kb audit undo` can take this Apply back: the page shows its Undo button. */
   undoable?: boolean;
@@ -167,6 +175,8 @@ export type UndoOutcome = { status: "undone"; scope: string; applied: string; un
 export interface AuditData {
   scope: string;
   created: string;
+  /** The revision of the proposal. Apply sends it back, so a page of an older proposal applies nothing. */
+  rev: string;
   cards: AuditCard[];
   /**
    * The session index as it is now. hidden counts the notes that reach no session and that this
@@ -191,6 +201,10 @@ export interface AuditPick {
   request?: string;
   /** For promote: the user's own text for the rule. */
   rule?: string;
+  /** For promote: the path of the instruction file that the card showed. Apply refuses when the rule would go to another file. */
+  file?: string;
+  /** For promote: the hash of that file as the card showed it. Apply refuses when the file has other text now. */
+  fileHash?: string;
 }
 
 /** The result as named groups of note ids, in a fixed order. The CLI and the page both print it this way. */

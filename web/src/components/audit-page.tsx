@@ -19,7 +19,8 @@ import { Banner, Dot } from "./bits";
 /** What the card shows instead of its keys: a box for the user's text, or for what is wrong. */
 type Mode = null | "edit" | "ask";
 
-const storageKey = (data: AuditData) => `kb-audit:${data.scope}:${data.created}`;
+// By the revision of the proposal: two proposals can share a second, and the picks of one must not reach the other.
+const storageKey = (data: AuditData) => `kb-audit:${data.scope}:${data.rev}`;
 
 /** What survives a reload: each card's pick and whether the user has seen it, by note id. */
 /** A keep the user picks on the card itself says they looked, so the note records the check. A group keep does not. */
@@ -73,7 +74,8 @@ export function AuditPage({ scope }: { scope: string }) {
       ) : data.cards.length === 0 ? (
         <p className="min-h-0 flex-1 overflow-y-auto p-8 text-sm text-muted-foreground">Every note in this audit changed since the agent proposed it. Run /kb:audit again.</p>
       ) : (
-        <Deck data={data} />
+        // A new proposal gets a new deck: the picks of the old one are by card place, so they must not carry over.
+        <Deck key={data.rev} data={data} />
       )}
       <Toaster theme={resolved} position="bottom-center" />
     </div>
@@ -133,7 +135,7 @@ function Deck({ data }: { data: AuditData }) {
   const [pos, setPos] = useState(0);
   const [mode, setMode] = useState<Mode>(null);
   const applyPicks = useMutation({
-    mutationFn: (picks: Pick[]) => api.applyAudit(data.scope, toPicks(data.cards, picks)),
+    mutationFn: (picks: Pick[]) => api.applyAudit(data.scope, data.rev, toPicks(data.cards, picks)),
     onSuccess: (result) => {
       try {
         sessionStorage.removeItem(storageKey(data));
@@ -724,7 +726,7 @@ function End({ data, picks, left, applying, error, onApply }: { data: AuditData;
 
 function Result({ result, scope }: { result: AuditResult; scope: string }) {
   const rows = resultGroups(result, "←");
-  // Undo takes back the last Apply of the scope, also one that an automatic run made. The audit and the notes reload after it.
+  // Undo takes back this Apply, also one that the weekly run made. The audit and the notes reload after it.
   const undo = useMutation({
     mutationFn: () => api.undoAudit(scope, result.applyId!),
     onSuccess: () => Promise.all([queryClient.invalidateQueries({ queryKey: auditQuery(scope).queryKey }), reloadPage()]),
@@ -779,6 +781,27 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
               </div>
             ))}
         </dl>
+        {result.skipped && result.skipped.length > 0 && (
+          <div className="mt-3 text-[12.5px] text-muted-foreground">
+            Left {result.skipped.length} {result.skipped.length === 1 ? "card" : "cards"}, since the note changed or left the store after the proposal:
+            <ul className="mt-1 grid gap-0.5">
+              {result.skipped.map(({ id, why }) => (
+                <li key={id} className="break-words">
+                  <code className="font-mono">{id}</code>: {why}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {result.stopped && result.stopped.length > 0 && (
+          <ul className="mt-3 grid gap-1 text-[12.5px] text-muted-foreground">
+            {result.stopped.map((line) => (
+              <li key={line} className="break-words">
+                {line}
+              </li>
+            ))}
+          </ul>
+        )}
         {result.requests.length > 0 && (
           <div className="mt-4 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
             <b className="font-semibold">Tell the agent it is applied.</b> It reads the result with <code>kb audit</code> and rewrites the {result.requests.length === 1 ? "note" : `${result.requests.length} notes`} you sent back:

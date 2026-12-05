@@ -93,4 +93,5 @@ export const startAudit = (scope: string) => call<AuditRunState>("POST", "/api/a
 /** Take back the last Apply of the scope. `text` is the message to show. */
 // The id of the Apply that the page shows, so a page that is out of date cannot take back a newer Apply.
 export const undoAudit = (scope: string, applyId: string) => call<UndoOutcome & { text: string }>("POST", "/api/audit/undo", { scope, applyId });
-export const applyAudit = (scope: string, picks: AuditPick[]) => call<AuditResult>("POST", "/api/audit/apply", { scope, picks });
+// The revision of the proposal that the page shows: a page of an older proposal applies nothing.
+export const applyAudit = (scope: string, rev: string, picks: AuditPick[]) => call<AuditResult>("POST", "/api/audit/apply", { scope, rev, picks });
