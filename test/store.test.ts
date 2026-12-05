@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tidyTrash } from "../cli/write.ts";
+import { moveNotes, tidyTrash } from "../cli/write.ts";
 import { Store, withLock } from "../cli/store.ts";
 import { syncNow } from "../cli/sync.ts";
 import { kb, putNote, sh, tempDir, tempStore } from "./helpers.ts";
@@ -144,6 +144,27 @@ describe("the lock", () => {
     writeFileSync(join(store.statePath("git-lock"), "owner"), `${process.pid} live`);
     expect(syncNow(store).status).toBe("busy");
     expect(store.syncError()).toBeNull();
+  });
+
+  test("the trash clears no note that went back and into the trash again while it waited for the lock", () => {
+    const store = tempStore();
+    putNote(store, { id: "old", trashed_at: "2026-01-01T00:00:00Z" }, true);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "init");
+    // Another kb process restores the note and trashes it again, after this one found it expired.
+    const other = new Store(store.home);
+    const lock = store.withGitLock.bind(store);
+    let ran = false;
+    store.withGitLock = <T>(fn: () => T) => {
+      if (!ran) {
+        ran = true;
+        moveNotes(other, ["old"], false);
+        moveNotes(other, ["old"], true);
+      }
+      return lock(fn);
+    };
+    expect(tidyTrash(store)).toEqual([]);
+    expect(store.find("old")?.trashed).toBe(true);
   });
 
   test("the trash stamp of a note moved there by hand is committed", () => {

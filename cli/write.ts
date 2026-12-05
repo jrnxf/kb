@@ -479,12 +479,13 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   if (expired.length > 0) {
     // A note that an unfinished Apply or undo needs stays until an undo finishes it. The check and the delete hold the
     // lock that an Apply holds from its receipt to its last write, so no Apply starts to need a note in between.
-    cleared =
-      store.withGitLock(() => {
-        const held = heldInTrash(store);
-        const going = expired.filter((note) => !held.has(note.id));
-        return removeNotes(store, () => going, (notes) => `kb: clear ${notes.length} from the trash after ${days} days: ${notes.map((n) => n.id).join(" ")}`);
-      }) ?? [];
+    // Under the lock kb reads the trash again: a note restored and trashed again since has a new time there.
+    const ids = new Set(expired.map((note) => note.id));
+    const going = () => {
+      const held = heldInTrash(store);
+      return store.notes({ trashed: true }).filter((note) => ids.has(note.id) && !held.has(note.id) && !note.conflict_of && note.trashed_at && clearsAt(note.trashed_at, days) <= now);
+    };
+    cleared = store.withGitLock(() => removeNotes(store, going, (notes) => `kb: clear ${notes.length} from the trash after ${days} days: ${notes.map((n) => n.id).join(" ")}`)) ?? [];
   }
   if (cleared.length === 0 && stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
   try {
