@@ -17,7 +17,6 @@ import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
 import { ATTEMPTS, CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession, worthSize } from "./session.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
-import { RECOVER_TMP, removeLeftDir } from "./temp.ts";
 import { isoTime, moveNotes, nowIso, revertChange } from "./write.ts";
 
 /**
@@ -301,8 +300,6 @@ export interface Claim {
   created: string;
   token: string;
   ended: string;
-  /** The temp folder of the run. A runner that takes a stale claim over removes it. */
-  dir?: string;
 }
 
 /**
@@ -369,22 +366,8 @@ export function takeClaim(store: Store, mark: MarkKey, now = Date.now()): string
   if (inProgress(store, session, now)) return null;
   return withLedgerLock(store, () => {
     if (inProgress(store, session, now)) return null;
-    // The runner of this claim ended with no cleanup: its folder still holds a conversation.
-    removeLeftDir(readClaim(store, session)?.dir, RECOVER_TMP);
     rmSync(path, { force: true });
     return create() ? token : null;
-  });
-}
-
-/**
- * Put the temp folder of the run on its claim, before anything is in the folder. So a runner that
- * dies at any later point leaves its path, and the runner that takes the claim over removes it.
- */
-export function recordClaimDir(store: Store, session: string, token: string, dir: string): void {
-  withLedgerLock(store, () => {
-    const claim = readClaim(store, session);
-    if (claim?.token !== token) throw new KbError("another runner took over the claim of the session");
-    writeAtomic(claimPath(store, session), `${JSON.stringify({ ...claim, dir } satisfies Claim)}\n`);
   });
 }
 

@@ -372,9 +372,11 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     before it starts the helper. The runner stops its own helper after 10 minutes, and the helper
     stops at its turn limit (40). No runner signals a process that it did not start. When a runner
     dies, or the machine sleeps, its claim blocks a second helper for 60 minutes. Then a later
-    runner takes the claim over. The claim names the temp folder of the run, which holds the masked
-    conversation. The runner that takes the claim over removes that folder, when it is still a real
-    folder of yours, directly in the system temp folder, with the name prefix `kb-recover-`.
+    runner takes the claim over.
+  - A runner that dies leaves the temp folder of its run, which holds the masked conversation. Each
+    run folder has a record in `.state/run-folders/` with the process group of its helper. A later
+    runner removes the folder only after that group has ended, and only when it is still a real
+    folder of yours, directly in the system temp folder, with the name prefix of a run.
   - Each write of a run is fenced. The claim holds a random token and the end time of the mark
     that the runner read, and the runner gives the helper both. `kb add` in the run writes only
     while the claim still holds that token and that end time, and the mark still has that end

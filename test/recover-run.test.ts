@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger, recordClaimDir, takeClaim } from "../cli/recovery.ts";
+import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
+import { RUN_FOLDERS, sweepFolders } from "../cli/temp.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -141,19 +142,23 @@ describe("the automatic recovery", () => {
     try {
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toMatchObject({ session: "s1" });
-      // The dead runner left its folder with the conversation, and its path on the claim.
-      const left = readClaim(store, "s1")!.dir!;
+      // The dead runner left its folder with the conversation. Its helper still runs in it.
+      const left = readFileSync(`${pids}.cwd`, "utf8").trim();
       expect(existsSync(join(left, "conversation.md"))).toBe(true);
       process.env.FAKE_RECOVER = "save";
       // Past the 10 minutes of a run, the claim still blocks, and the helper runs on.
       for (const minutes of [0, 11]) expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + minutes * 60_000) })).toEqual([]);
       expect(runs(agent)).toBe(true);
-      expect(existsSync(left)).toBe(true);
       // A stale claim is taken over. The old helper ends by its own limits, not by this runner.
       const [done] = await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + CLAIM_MS + 60_000) });
       expect(done).toMatchObject({ session: "s1", saved: true });
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toBeNull();
+      // The takeover says nothing of the old helper: its folder stays while it runs.
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
+      process.kill(agent, "SIGKILL");
+      for (let i = 0; i < 200 && runs(agent); i++) await Bun.sleep(25);
+      await runRecovery(store, { cwd: dir, by: "now" });
       expect(existsSync(left)).toBe(false);
     } finally {
       try {
@@ -166,8 +171,8 @@ describe("the automatic recovery", () => {
     }
   }, 30_000);
 
-  // The claim is a file. A takeover removes a folder by the path in it, so a wrong path must remove nothing.
-  test("a takeover removes only a real folder of a run in the temp folder, and follows no link out of it", () => {
+  // A record is a file. A later run removes a folder by the path in it, so a wrong path must remove nothing.
+  test("a later run removes only a real folder of a run in the temp folder, and follows no link out of it", () => {
     const store = tempStore();
     const base = tempDir();
     const system = join(base, "tmp");
@@ -180,15 +185,15 @@ describe("the automatic recovery", () => {
     writeFileSync(join(kept, "file"), "text");
     symlinkSync(kept, link);
     symlinkSync(kept, join(mine, "out"));
+    const dead = Bun.spawnSync(["true"]).pid;
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/${i}.json`), JSON.stringify({ dir, group: dead }));
+    }
     const before = process.env.TMPDIR;
     process.env.TMPDIR = system;
     try {
-      for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
-        const mark = { session: `s${i}`, ended: "2026-01-05T10:00:00Z" };
-        const token = takeClaim(store, mark, Date.now())!;
-        recordClaimDir(store, mark.session, token, dir);
-        expect(takeClaim(store, mark, Date.now() + CLAIM_MS + 60_000)).toBeTruthy();
-      }
+      sweepFolders(store);
     } finally {
       before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
     }

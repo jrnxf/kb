@@ -326,7 +326,7 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   // The shell removes the run folder when the agent ends. A run whose processes all ended with no
   // cleanup leaves it. While one process of its group lives, the folder stays.
   const last = readJson<Run>(store, RUNS)[scope];
-  if (last?.dir && !alive(-last.pid)) removeLeftDir(last.dir, AUDIT_TMP);
+  if (last?.dir && !alive(-last.pid)) removeLeftDir(last.dir);
   if (scope !== "global" && !root) throw new KbError(`kb does not know where ${scope} is checked out`);
   const started = nowIso();
   const stamp = started.replace(/[^0-9]/g, "");
