@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { judgments, readLog, summarize } from "../cli/log.ts";
-import { CLAIM_MS, loadedNotes, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim } from "../cli/recovery.ts";
+import { CLAIM_MS, loadedNotes, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim, undoRecovery } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
@@ -456,6 +456,19 @@ describe("the verdicts of a recovery", () => {
     }
     const mark = { session: "s1", transcript: "", cwd: "", since: "2026-01-05T09:00:00.500Z", ended: "2026-01-05T10:00:00.250Z" };
     expect(loadedNotes(store, mark, "global").map((n) => n.id)).toEqual(["at-checkpoint", "at-end"]);
+  });
+
+  // `kb log` shows the note as unjudged after the undo, so a later recovery must be able to judge it.
+  test("a note whose verdict was taken back can be judged again", () => {
+    const store = tempStore();
+    putNote(store, { id: "noted" });
+    logAt(store, "2026-01-05T09:00:00Z", { ev: "show", session: "s1", note: "noted", why: "task" });
+    const mark = { session: "s1", transcript: "", cwd: "", ended: "2026-01-05T10:00:00Z" };
+    const listed = () => loadedNotes(store, mark, "global").map((n) => n.id);
+    recordRecoveryVerdicts(store, mark, "run-1", "global", [{ id: "noted", verdict: "wrong" }]);
+    expect(listed()).toEqual([]);
+    undoRecovery(store, "s1");
+    expect(listed()).toEqual(["noted"]);
   });
 });
 

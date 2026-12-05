@@ -445,6 +445,9 @@ function finalVerdicts(events: Logged[]): { note: string; verdict: Verdict; t: s
   return [...last.values()];
 }
 
+/** The notes that have a verdict that counts in these events, as a summary of them counts it. */
+export const judgedNotes = (events: Logged[]): Set<string> => new Set(finalVerdicts(events).map((v) => v.note));
+
 /**
  * True for an `unsaved` line that says the session is worth a recovery: it has what a measure
  * found. An older kb wrote the line with no measure, at each /clear with no checkpoint.

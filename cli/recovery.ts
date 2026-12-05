@@ -11,7 +11,7 @@
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { type Verdict, logEvent, readLog } from "./log.ts";
+import { type Verdict, judgedNotes, logEvent, readLog } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
@@ -190,7 +190,7 @@ const judgeable = (store: Store, scope: string) => new Map(store.notes().filter(
  */
 export function loadedNotes(store: Store, mark: UnsavedSession, scope: string): { id: string; title: string }[] {
   const events = readLog(store, { session: mark.session });
-  const judged = new Set(events.flatMap((e) => (e.ev === "verdict" ? [e.note] : [])));
+  const judged = judgedNotes(events);
   // The log has whole seconds, and a mark may have more. An event in the second of an edge counts.
   const second = (time: string) => Math.floor(Date.parse(time) / 1000);
   const from = mark.since ? second(mark.since) : 0;
