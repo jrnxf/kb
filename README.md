@@ -392,7 +392,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     gets its old text back with `kb revert`, the newest first. A note it made goes to the trash
     only while it holds the exact bytes the recovery wrote. kb keeps and names a note that you
     edited or confirmed, or that a later write changed. A second run does only what is
-    left. A verdict that is taken back keeps one trace: a `helped` still counts as a use of the
+    left. The other machines drop a verdict with the next sync. A verdict that is taken back keeps one trace: a `helped` still counts as a use of the
     note on the day the old session ended. The list of a recovery is in `.state/recovered/`, and it goes after `trashDays`.
   - The run also judges the notes that loaded in the old session. The runner takes them from the
     log, as `/kb:save` would see them: a body or a brief at a start, a `kb show` for a task and a

@@ -828,6 +828,21 @@ export function foldOldCounters(store: Store): void {
   }
 }
 
+/** The day of the last roll-up. */
+const rolledUp = (store: Store) => join(logDir(store), "rolled-up");
+
+/**
+ * Make the roll-up due again on the same day: a verdict was taken back, and the other machines
+ * hold it until this machine writes its roll-up again. It never throws.
+ */
+export function rollUpAgain(store: Store): void {
+  try {
+    rmSync(rolledUp(store), { force: true });
+  } catch {
+    // the roll-up of the next day takes it back
+  }
+}
+
 /**
  * The daily care of the log, at most once per day: write the roll-up of this machine to
  * activity/<machine>.json, when it changed, and remove the monthly files older than LOG_MONTHS.
@@ -841,7 +856,7 @@ export function rollUp(store: Store, now: Date = new Date()): boolean {
     // No log: nothing to roll up and nothing to remove.
     if (logFiles(store).length === 0) return false;
     const day = stamp(now).slice(0, 10);
-    const mark = join(logDir(store), "rolled-up");
+    const mark = rolledUp(store);
     try {
       if (readFileSync(mark, "utf8").trim() === day) return false;
     } catch {

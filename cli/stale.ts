@@ -4,7 +4,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
-import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent } from "./log.ts";
+import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent, rollUpAgain } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
 import { resolveRepo } from "./scope.ts";
 import { git, type Store, type StoredNote, writeAtomic } from "./store.ts";
@@ -239,6 +239,7 @@ export function cachedStaleCount(store: Store, scope: string | null, head: strin
 export function recordVerdicts(store: Store, events: Extract<LogEvent, { ev: "verdict" | "unverdict" }>[], at?: Date): boolean {
   if (!logEvent(store, events, at)) return false;
   clearStaleCache(store);
+  if (events.some((e) => e.ev === "unverdict")) rollUpAgain(store);
   return true;
 }
 
