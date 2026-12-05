@@ -211,6 +211,8 @@ describe("kb audit undo", () => {
     ["a null note", (r: any) => (r.notes = [null])],
     ["a note with no file before it", (r: any) => delete r.notes[0].before],
     ["splices that are no list", (r: any) => (r.instructions = { name: "CLAUDE.md", path: "/x", splices: null })],
+    ["note bytes that are not base64", (r: any) => (r.notes[0].before.bytes = "!!!")],
+    ["note bytes that are empty", (r: any) => (r.notes[0].before.bytes = "")],
   ])("a pending receipt with %s reads as no receipt, so the trash and an undo go on", (_, damage) => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });

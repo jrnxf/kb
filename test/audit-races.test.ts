@@ -344,4 +344,69 @@ describe("an edit while an Apply writes", () => {
     expect(result.skipped).toEqual([{ id: "c", why: expect.stringContaining("changed while") }]);
     expect(lastReceipt(readAudit(store, "global"))!.notes.map((note) => note.id)).toEqual(["a", "b"]);
   });
+
+  test("an edit after the Apply checked a note's revision stays, and the Apply skips that note", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "the audit's body of a" }, { id: "b", action: "trash", why: "x" }] }, GLOBAL);
+    const notePath = store.notePath.bind(store);
+    let edited = false;
+    // The plan of b runs after the plan of a checked a's revision: the user saves an edit of a then.
+    store.notePath = ((note, trashed) => {
+      if (!edited && note.id === "b" && trashed) {
+        edited = true;
+        writeFileSync(store.find("a")!.path, readFileSync(store.find("a")!.path, "utf8").replace("body of a", "the user's edit of a"));
+      }
+      return notePath(note, trashed);
+    }) as Store["notePath"];
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }, { id: "b", action: "trash" }] });
+    expect(edited).toBe(true);
+    expect(store.find("a")!.body).toBe("the user's edit of a");
+    expect(result.rewritten).toEqual([]);
+    expect(result.trashed).toEqual(["b"]);
+    expect(result.skipped).toEqual([{ id: "a", why: expect.stringContaining("changed while") }]);
+  });
+
+  test("a promote that creates CLAUDE.md leaves a CLAUDE.md that the user made after the plan, and changes nothing", () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    const scope = "example.com/team/app";
+    const root = tempRepo();
+    const head = sh(root, "git", "rev-parse", "HEAD");
+    putNote(store, { id: "v", scope, kind: "convention", body: "body of v" });
+    putNote(store, { id: "w", scope, kind: "convention", body: "body of w" });
+    proposeAudit(store, { items: [{ id: "v", action: "promote", why: "x", rule: "- Keep sentences short." }, { id: "w", action: "trash", why: "x" }] }, { scope, root, head } as unknown as RepoInfo);
+    const mine = "# The user's own rules\n";
+    const notePath = store.notePath.bind(store);
+    // The plan of v found no CLAUDE.md. The user makes one while the plan of w runs.
+    store.notePath = ((note, trashed) => {
+      if (note.id === "w" && trashed) writeFileSync(join(root, "CLAUDE.md"), mine);
+      return notePath(note, trashed);
+    }) as Store["notePath"];
+    expect(() => applyAudit(store, scope, { picks: [{ id: "v", action: "promote" }, { id: "w", action: "trash" }] })).toThrow(/changed while kb applied/);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toBe(mine);
+    expect(store.find("v")!.promoted_to).toBeUndefined();
+    expect(store.find("w")!.trashed).toBe(false);
+    expect(lastReceipt(readAudit(store, scope))).toBeUndefined();
+  });
+
+  test("a merge whose partner the user edits after the note that keeps it all was written takes that write back", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b"], why: "x", body: "the merged body of a and b" }] }, GLOBAL);
+    const before = readFileSync(store.find("a")!.path, "utf8");
+    const track = store.track.bind(store);
+    store.track = (path: string) => {
+      track(path);
+      // a is written: the user saves an edit of b before the Apply moves it to the trash.
+      if (path === store.notePath(store.find("a")!) && !readFileSync(store.find("b")!.path, "utf8").includes("the user's edit")) {
+        writeFileSync(store.find("b")!.path, readFileSync(store.find("b")!.path, "utf8").replace("body of b", "the user's edit of b"));
+      }
+    };
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "merge" }] });
+    expect(readFileSync(store.find("a")!.path, "utf8")).toBe(before);
+    expect(store.find("b")!.body).toBe("the user's edit of b");
+    expect(store.find("b")!.trashed).toBe(false);
+    expect(result.merged).toEqual([]);
+    expect(result.skipped).toEqual([{ id: "b", why: expect.stringContaining("changed while") }]);
+  });
 });

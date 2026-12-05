@@ -3,7 +3,7 @@
 // audit into the global file, a repo audit into the repo's own file.
 
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -95,9 +95,34 @@ export function checkWritable(file: InstructionsFile): void {
   }
 }
 
-/** Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes. */
-export function writeInstructions(file: InstructionsFile, content: string): void {
-  replaceFile(file.path, content);
+/**
+ * Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes.
+ * A file that kb creates is written only where no file is: false when one is there now.
+ */
+export function writeInstructions(file: InstructionsFile, content: string): boolean {
+  if (!file.create) {
+    replaceFile(file.path, content);
+    return true;
+  }
+  // The whole text goes to a file next to it, which a hard link then puts at the path. The link fails where a file is.
+  const temp = join(dirname(file.path), `.${basename(file.path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
+  writeFileSync(temp, content, { flag: "wx" });
+  try {
+    linkSync(temp, file.path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    // A file system with no hard links still creates only where no file is.
+    try {
+      writeFileSync(file.path, content, { flag: "wx" });
+      return true;
+    } catch (again) {
+      if ((again as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw again;
+    }
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 /**

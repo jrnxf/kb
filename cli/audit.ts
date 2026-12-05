@@ -6,7 +6,7 @@
 // the audit file for the agent's next run.
 
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { AnchorHashes } from "./anchors.ts";
 import { budgetOf } from "./context.ts";
@@ -150,7 +150,18 @@ const readRaw = (store: Store): Record<string, Stored> => {
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
-const isFile = (value: unknown): value is NoteFile => isObject(value) && typeof value.path === "string" && typeof value.bytes === "string";
+/** Note bytes that decode as they were written: strict base64 of UTF-8 text that is not empty. A note file is never empty. */
+const isNoteBytes = (bytes: string): boolean => {
+  const decoded = Buffer.from(bytes, "base64");
+  if (decoded.length === 0 || decoded.toString("base64") !== bytes) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(decoded);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const isFile = (value: unknown): value is NoteFile => isObject(value) && typeof value.path === "string" && typeof value.bytes === "string" && isNoteBytes(value.bytes);
 const isSplice = (value: unknown): value is Splice =>
   isObject(value) && isStrings(value.inserted) && [value.rule, value.notes].every((each) => each === undefined || isStrings(each)) && [value.above, value.below].every((each) => each === undefined || typeof each === "string");
 
@@ -246,6 +257,16 @@ export function refuseGitBusy(store: Store, what: string): void {
   // git gives the path from the store, or a full path in a linked worktree.
   const busy = OPERATIONS.find((name) => existsSync(resolve(store.home, git(store.home, "rev-parse", "--git-path", name).out)));
   if (busy) throw new KbError(`cannot ${what}: git has an operation in progress in the store (${busy}). Finish or abort it, then try again.`);
+}
+
+/** True when anything is at `path`, also a link that leads nowhere. */
+function present(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** True when the file at `path` holds these base64 bytes. A file that is gone holds none. */
@@ -695,8 +716,9 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
   // The pick of each changed note, so a note that changes under the Apply stops the rest of its pick too.
   const pickOf = new Map<AppliedNote, (typeof plan)[number]>();
   let current: (typeof plan)[number];
+  // The bytes before are the text that the plan parsed and checked, not a new read: an edit since then must fail the check before the write.
   const add = (was: StoredNote, after: NoteFile) => {
-    const before = { path: rel(was.path), bytes: readFileSync(was.path).toString("base64") };
+    const before = { path: rel(was.path), bytes: Buffer.from(noteText(was)).toString("base64") };
     if (before.path !== after.path || before.bytes !== after.bytes) {
       const each = { id: was.id, before, after };
       notes.push(each);
@@ -796,13 +818,15 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     writeAll(store, all);
     if (rules) {
       // The file must still be the text the rules went into. Else the Apply stops before its first write, and takes its receipt back.
-      if (readInstructions(rules.file) !== rules.original) {
+      // A file the plan creates must still be missing: a file the user made since is theirs, and the create writes only where no file is.
+      const stale = () => {
         receipts.splice(at, 1);
         if (receipts.length === 0) delete audit.receipts;
         writeAll(store, all);
-        throw new StaleApplyError(`${shortPath(rules.file.path)} changed while kb applied the audit of ${scope}. Nothing changed. Reload the page, and pick again.`);
-      }
-      writeInstructions(rules.file, rules.content);
+        return new StaleApplyError(`${shortPath(rules.file.path)} changed while kb applied the audit of ${scope}. Nothing changed. Reload the page, and pick again.`);
+      };
+      if (rules.file.create ? present(rules.file.path) : readInstructions(rules.file) !== rules.original) throw stale();
+      if (!writeInstructions(rules.file, rules.content)) throw stale();
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);
@@ -811,15 +835,37 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     // Right before each write the note must still be the file the plan read. Else its change stays,
     // and so does every other note of its pick: a merge trashes no note when the note that keeps it all changed.
     const stopped = new Set<(typeof plan)[number]>();
+    const checked = new Set<(typeof plan)[number]>();
     const changed: string[] = [];
     const wrote: AppliedNote[] = [];
     for (const each of notes) {
       const { before, after } = each;
       const pick = pickOf.get(each)!;
       if (stopped.has(pick)) continue;
+      // The first note of a pick checks every note of it, so a merge never writes the note that keeps it all while a partner it trashes changed.
+      if (!checked.has(pick)) {
+        checked.add(pick);
+        const moved = notes.filter((one) => pickOf.get(one) === pick && !sameBytes(join(store.home, one.before.path), one.before.bytes));
+        if (moved.length > 0) {
+          stopped.add(pick);
+          changed.push(...moved.map((one) => one.id));
+          continue;
+        }
+      }
+      // A note can still change between the check of its pick and its own write. Then the pick stops, and its notes written so far go back.
       if (!sameBytes(join(store.home, before.path), before.bytes)) {
         stopped.add(pick);
         changed.push(each.id);
+        for (const one of wrote.filter((one) => pickOf.get(one) === pick)) {
+          if (!sameBytes(join(store.home, one.after.path), one.after.bytes)) continue;
+          writeAtomic(join(store.home, one.before.path), bytesOf(one.before));
+          store.track(join(store.home, one.before.path));
+          if (one.before.path !== one.after.path) {
+            rmSync(join(store.home, one.after.path), { force: true });
+            store.track(join(store.home, one.after.path));
+          }
+          wrote.splice(wrote.indexOf(one), 1);
+        }
         continue;
       }
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
