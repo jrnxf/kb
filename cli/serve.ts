@@ -14,7 +14,7 @@ import { KbError } from "./note.ts";
 import { pageData, storeVersion } from "./page.ts";
 import { repoRoot } from "./repos.ts";
 import { type Store, writeAtomic } from "./store.ts";
-import { ChangedNoteError, deleteNotes, emptyTrash, moveNotes, requireNote, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { ChangedNoteError, deleteTrashed, emptyTrash, moveNotes, requireNote, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 export const DEFAULT_PORT = 4810;
 
@@ -154,9 +154,8 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     return json({ id, trashed: action === "trash" });
   }
   if (request.method === "DELETE" && !action) {
-    // The page deletes only from the trash. An active note goes to the trash first.
-    if (!requireNote(store, id).trashed) return json({ error: `${id} is not in the trash` }, 400);
-    return json({ deleted: deleteNotes(store, [id]) });
+    // The page deletes only from the trash. An active note goes to the trash first. The check holds the lock with the delete.
+    return json({ deleted: deleteTrashed(store, id) });
   }
   if (request.method === "PUT" && !action) {
     const edit = await body(request);

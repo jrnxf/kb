@@ -383,6 +383,19 @@ export function deleteNotes(store: Store, ids: string[]): string[] {
   );
 }
 
+/** Remove one note for good, only while it is in the trash. The check runs in the same hold of the lock as the removal. */
+export function deleteTrashed(store: Store, id: string): string[] {
+  return removeNotes(
+    store,
+    () => {
+      const note = requireNote(store, id);
+      if (!note.trashed) throw new KbError(`${id} is not in the trash`);
+      return [note];
+    },
+    () => `kb: delete ${id}`,
+  );
+}
+
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
   return removeNotes(

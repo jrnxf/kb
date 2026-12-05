@@ -6,7 +6,7 @@ import { type Served, linkToRunning, pagePolicy, serve } from "../cli/serve.ts";
 import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
-import { updateNote } from "../cli/write.ts";
+import { moveNotes, updateNote } from "../cli/write.ts";
 import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempStore, watchPolicy } from "./helpers.ts";
 
 /** The JSON that a `kb serve --json` child prints. A child that exits first fails the test with what it wrote to stderr. */
@@ -169,6 +169,24 @@ describe("kb serve", () => {
     expect(store.find("a")).toMatchObject({ title: "Old title", body: "the newer body from the CLI" });
     // A save without the revision of the note is refused too.
     expect((await call("PUT", "/api/notes/a", { title: "New title" })).status).toBe(400);
+  });
+
+  test("a delete from the trash keeps a note that a restore took out of the trash before the delete got the lock", async () => {
+    const store = tempStore();
+    putNote(store, { id: "a", trashed_at: daysAgo(1) }, true);
+    const other = new Store(store.home);
+    const { call } = start(store);
+    const withGitLock = store.withGitLock.bind(store);
+    let once = false;
+    store.withGitLock = (fn) => {
+      if (!once) {
+        once = true;
+        moveNotes(other, ["a"], false);
+      }
+      return withGitLock(fn);
+    };
+    expect((await call("DELETE", "/api/notes/a")).status).toBe(400);
+    expect(store.find("a")?.trashed).toBe(false);
   });
 
   test("trash and restore move the note and keep it", async () => {
