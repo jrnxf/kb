@@ -65,6 +65,8 @@ export interface Audit {
   auto?: string;
   /** Random, one for each proposal. The page sends it with Apply, so a page of an older proposal cannot apply this one. */
   rev?: string;
+  /** Set on the cards that the weekly run left for the user: its trash, merge and promote cards. */
+  weekly?: true;
 }
 
 /** The page asked for an Apply or an undo that no longer fits the audit of the scope. The server answers 409. */
@@ -489,17 +491,21 @@ export function applyAudit(store: Store, scope: string, input: unknown): AuditRe
   return underLock(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
 }
 
+/** The actions that the weekly run applies by itself. A trash, a merge and a promote wait for the user (AUTO_WAITS). */
+export const AUTO_APPLIES: readonly AuditAction[] = ["keep", "rewrite"];
+const AUTO_WAITS: readonly AuditAction[] = ["trash", "merge", "promote"];
+
 /**
- * The automatic Apply of the weekly run: it takes each card that one undo can take back (a rewrite,
- * a merge, a trash, a keep), and leaves the promote cards open for the user, as a proposal of their
- * own. It applies only the proposal of the run with this token. A rewrite or a merge marks the note
- * (Note.rewritten_by_audit) and keeps a mark of a note that no person read.
+ * The automatic Apply of the weekly run: it takes each keep and rewrite, and leaves the trash, merge
+ * and promote cards open for the user, as a proposal of their own. It applies only the proposal of
+ * the run with this token. A rewrite marks the note (Note.rewritten_by_audit) and keeps a mark of a
+ * note that no person read.
  */
 export function applyAuto(store: Store, scope: string, token: string): AuditResult {
   return underLock(store, `apply the audit of ${scope}`, () => {
     const audit = readAll(store)[scope];
     if (audit?.auto !== token || audit.result) throw new KbError(`the audit of ${scope} changed after the automatic run proposed it`);
-    const picks = audit.items.filter((item) => item.action !== "promote").map((item) => ({ id: item.id, action: item.action }));
+    const picks = audit.items.filter((item) => AUTO_APPLIES.includes(item.action)).map((item) => ({ id: item.id, action: item.action }));
     return applyLocked(store, scope, { picks }, token);
   });
 }
@@ -722,10 +728,10 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     receipts[at] = applied;
   }
   if (receipts.length === 0) delete audit.receipts;
-  // The promote cards that the automatic Apply left wait for the user, as an open proposal.
-  const waiting = auto ? audit.items.filter((item) => item.action === "promote" && live(item, activeNotes(store))) : [];
+  // The cards that the automatic Apply left wait for the user, as an open proposal.
+  const waiting = auto ? audit.items.filter((item) => AUTO_WAITS.includes(item.action) && live(item, activeNotes(store))) : [];
   if (waiting.length > 0) {
-    all[scope] = { scope, root: audit.root, head: audit.head, created: audit.created, rev: newRev(), items: waiting, ...(audit.receipts ? { receipts: audit.receipts } : {}) };
+    all[scope] = { scope, root: audit.root, head: audit.head, created: audit.created, rev: newRev(), items: waiting, weekly: true, ...(audit.receipts ? { receipts: audit.receipts } : {}) };
   } else {
     audit.result = result;
   }

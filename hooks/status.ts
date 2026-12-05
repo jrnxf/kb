@@ -171,7 +171,7 @@ const recoverRules: Kind = {
   },
 };
 
-/** The cards of an audit of this scope that wait for the user's picks: a proposal of the user, or the promote cards that the weekly run left. */
+/** The cards of an audit of this scope that wait for the user's picks: a proposal of the user, or the trash, merge and promote cards that the weekly run left. */
 const auditOpen: Kind = {
   id: "audit-open",
   part: "wait",
@@ -180,8 +180,9 @@ const auditOpen: Kind = {
     const audit = readAudit(store, scope);
     if (!audit || audit.result || !openAudits(store).includes(scope)) return [];
     const n = audit.items.length;
-    const rules = audit.items.every((item) => item.action === "promote");
-    const what = rules ? `${count(n, "rule")} from the weekly audit ${n === 1 ? "waits" : "wait"} for your yes before kb moves ${n === 1 ? "it" : "them"} to an instruction file.` : `The audit of ${scope} has ${count(n, "card")} that ${n === 1 ? "waits" : "wait"} for your picks.`;
+    const of = (action: string) => audit.items.filter((item) => item.action === action).length;
+    const kinds = [["trash", "trash", "trashes"], ["merge", "merge", "merges"], ["promote", "rule", "rules"]].flatMap(([action, word, words]) => (of(action!) > 0 ? [count(of(action!), word!, words)] : []));
+    const what = audit.weekly ? `${count(n, "card")} from the weekly audit ${n === 1 ? "waits" : "wait"} for your yes: ${kinds.join(", ")}.` : `The audit of ${scope} has ${count(n, "card")} that ${n === 1 ? "waits" : "wait"} for your picks.`;
     return [{ kind: "audit-open", part: "wait", what, command: "kb audit (it prints the page link)" }];
   },
 };

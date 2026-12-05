@@ -1,8 +1,9 @@
 // The weekly audit that a session start runs by itself. The SessionStart hook starts this file in a
 // detached process and does not wait for it (startAutoAudit). It runs the audit agent of one scope
-// (cli/audit-run.ts), then applies each card that one undo takes back: a rewrite, a merge, a trash
-// and a keep. A promote waits for the user, because it writes a shared instruction file. The Apply
-// writes the same receipt as a page Apply, and one `did` line names `kb audit undo <apply-id>`.
+// (cli/audit-run.ts), then applies each rewrite and keep. A trash, a merge and a promote wait for
+// the user on the audit page: a trash or a merge takes a note out of the index, and a promote writes
+// a shared instruction file. The Apply writes the same receipt as a page Apply, and one `did` line
+// names `kb audit undo <apply-id>`.
 //
 // When it runs: at most once per `auditEveryDays` (local.json, 7 by default, 0 turns it off) per
 // scope and machine, counted from the last weekly run, proposal or Apply of the scope. Only when the

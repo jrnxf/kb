@@ -105,7 +105,7 @@ export function rank(notes: StoredNote[], active: Map<string, string>): StoredNo
  * after "...". The full title is added only when the id does not come from it: a rewritten
  * title, an id with a number suffix, or a title with a word that has no ASCII form. `changed`
  * adds the word to the kind: an anchored file of the note changed after its last check. A note
- * that the automatic audit rewrote or merged (Note.rewritten_by_audit) says so, until a person checks it.
+ * that the automatic audit rewrote (Note.rewritten_by_audit) says so, until a person checks it.
  */
 export function indexLine(note: StoredNote, changed = false): string {
   const head = `- ${note.id} [${note.kind}${changed ? ", changed" : ""}${note.rewritten_by_audit ? ", rewritten by kb" : ""}]`;

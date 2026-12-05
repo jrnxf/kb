@@ -100,8 +100,8 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          page link. Outside any repo, it audits the global notes. A
                                          session start also runs it once a week by itself
                                          (auditEveryDays in local.json, 0 turns it off): it applies
-                                         each rewrite, merge, trash and keep, and leaves a promote
-                                         for you. The did line names the undo
+                                         each rewrite and keep, and leaves each trash, merge and
+                                         promote for you. The did line names the undo
   kb audit propose --file <path> [--repo .]
                                          save /kb:audit's proposal for the page, from the JSON in a
                                          file. Without --file, the JSON comes from stdin

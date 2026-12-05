@@ -163,9 +163,9 @@ export function auditPrompt(dir: string, auto = false): string {
     ? [
         "You run headless: a kb session start started you for the weekly audit, and no user is in this session. Never ask a question, and never start kb serve.",
         `You have no scratchpad directory. Write the proposal to \`${file}\` with the Write tool, and pass that path to \`kb audit propose --file\`. You may write in \`${dir}\` and nowhere else.`,
-        "Do steps 1 to 3 only. Skip step 4 and the page: kb applies each rewrite, merge, trash and keep of your proposal by itself, and one `kb audit undo` takes them all back. A promote waits for the user.",
-        "So propose a rewrite, a merge or a trash only when you checked it against the code or a source. When you cannot tell, propose keep.",
-        "No user sees the cards before kb applies them, so nobody picks keep for an `expired` note that still holds. Propose trash for an expired note only when its fact is gone or its work is done. When it still holds, propose keep with `checked`, which resets its clock.",
+        "Do steps 1 to 3 only. Skip step 4 and the page: kb applies each rewrite and keep of your proposal by itself, and one `kb audit undo` takes them all back. A trash, a merge and a promote wait for the user on the audit page.",
+        "No user sees a rewrite before kb applies it, so propose a rewrite only when you checked it against the code or a source. When you cannot tell, propose keep.",
+        "Propose trash for an expired note only when its fact is gone or its work is done. When it still holds, propose keep with `checked`, which resets its clock, so the user gets no card for it.",
       ]
     : [
         "You run headless: `kb audit` started you, and no user is in this session. Never ask a question, and never start kb serve.",

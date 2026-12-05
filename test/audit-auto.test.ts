@@ -18,12 +18,13 @@ const ITEMS = [
   { id: "b", action: "trash", why: "PR #12 is merged." },
   { id: "c", action: "promote", why: "The user stated it.", rule: "- Keep sentences short.", section: "Style" },
   { id: "d", action: "keep", checked: true, why: "I read cli/serve.ts." },
+  { id: "e", action: "merge", merge: ["f"], why: "Both say the same.", body: "the merged body of e and f" },
 ];
 
 function setup() {
   const store = tempStore();
   sh(store.home, "git", "init", "-q", "-b", "main");
-  for (const id of ["a", "b", "c", "d"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
+  for (const id of ["a", "b", "c", "d", "e", "f"]) putNote(store, { id, kind: "convention", body: `body of ${id}` });
   const file = join(tempDir(), "CLAUDE.md");
   writeFileSync(file, RULES);
   machineConfig(store, { globalInstructions: file, sync: false });
@@ -47,39 +48,37 @@ async function weekly(store: Store, fake: string, extra: Record<string, string> 
 }
 
 describe("the weekly audit", () => {
-  test("applies the picks that one undo takes back, leaves the promote, says what it did, and one undo by id takes it all back", async () => {
+  test("applies only the keeps and rewrites, leaves the trash, merge and promote for the user, says what it did, and one undo by id takes it all back", async () => {
     const { store, file } = setup();
-    const before = Object.fromEntries(["a", "b", "c", "d"].map((id) => [id, bytes(store, id)]));
+    const before = Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((id) => [id, bytes(store, id)]));
     const outcome = await weekly(store, "propose");
     expect(outcome).toMatchObject({ scope: "global", status: "applied", cost: 0.25 });
     const id = outcome.applyId!;
 
-    // The rewrite stays in the index, with the mark of the run. The trash is done.
+    // The rewrite stays in the index, with the mark of the run.
     expect(store.find("a")).toMatchObject({ body: "the new body of a", rewritten_by_audit: id });
     expect(store.find("a")!.unconfirmed).toBeUndefined();
     expect(kb(store, ["context"]).stdout).toMatch(/- a \[convention, rewritten by kb\]/);
-    expect(store.find("b")!.trashed).toBe(true);
-    // A promote writes a shared file: it waits for the user as an open card, and the file is as it was.
+    // A trash, a merge and a promote wait for the user as open cards, and their notes and the file are as they were.
+    for (const each of ["b", "c", "e", "f"]) expect(bytes(store, each), each).toEqual(before[each]!);
     expect(readFileSync(file, "utf8")).toBe(RULES);
-    expect(store.find("c")!.promoted_to).toBeUndefined();
     expect(openAudits(store)).toEqual(["global"]);
-    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["c"]);
+    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["b", "c", "e"]);
     expect(lastReceipt(readAudit(store, "global"))).toMatchObject({ id, auto: true });
     // One line of what it did, with the undo.
     expect(logged(store).filter((event) => event.ev === "did")).toEqual([
-      { ev: "did", kind: "audit", op: id, what: "The weekly audit of global rewrote 1 note, trashed 1 note, checked 1 note.", command: `kb audit undo ${id}` },
+      { ev: "did", kind: "audit", op: id, what: "The weekly audit of global rewrote 1 note, checked 1 note.", command: `kb audit undo ${id}` },
     ]);
     const status = kb(store, ["status"]).stdout;
-    expect(status).toContain("1 rule from the weekly audit waits for your yes");
+    expect(status).toContain("3 cards from the weekly audit wait for your yes: 1 trash, 1 merge, 1 rule.");
     expect(sh(store.home, "git", "log", "-1", "--format=%B")).toContain(`kb-apply: ${id}`);
 
     // The id takes the run back from any directory, also from a repo of another scope.
     const undo = kb(store, ["audit", "undo", id], { cwd: tempRepo({ remote: "https://example.com/team/other.git" }) });
     expect(undo.code).toBe(0);
-    for (const each of ["a", "b", "d"]) expect(bytes(store, each)).toEqual(before[each]!);
-    expect(store.find("b")!.trashed).toBeFalsy();
-    // The promote card still waits.
-    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["c"]);
+    for (const each of ["a", "d"]) expect(bytes(store, each)).toEqual(before[each]!);
+    // The cards still wait.
+    expect(readAudit(store, "global")!.items.map((item) => item.id)).toEqual(["b", "c", "e"]);
   });
 
   test("a helped verdict, kb verify and a keep in the page clear the mark, and a note that was unconfirmed stays so", async () => {
@@ -159,7 +158,7 @@ describe("the weekly audit", () => {
     const outcome = await weekly(store, "peek", { FAKE_NOTE: store.find("a")!.path, FAKE_PEEK: "a", FAKE_EDIT: JSON.stringify({ id: "a", body: "a text the agent read" }) });
     expect(outcome.status).toBe("applied");
     expect(bytes(store, "a")).toEqual(before);
-    expect(store.find("b")!.trashed).toBe(true);
+    expect(outcome.applyId).toBeTruthy();
   });
 
   test("a note that the user edits while the run reads it keeps the edit", async () => {
@@ -167,7 +166,7 @@ describe("the weekly audit", () => {
     const outcome = await weekly(store, "edit", { FAKE_EDIT: JSON.stringify({ id: "a", body: "the user's edit of a" }) });
     expect(outcome.status).toBe("applied");
     expect(store.find("a")!.body).toBe("the user's edit of a");
-    expect(store.find("b")!.trashed).toBe(true);
+    expect(outcome.applyId).toBeTruthy();
   });
 
   test("a proposal that the user saves after the run is found due keeps its place", async () => {

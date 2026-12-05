@@ -303,21 +303,22 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   either, `kb budget` and `kb status` name no repo note: they say to run `/kb:audit`
   outside any repo.
   With the weekly audit off, `kb status` lists the stale notes as one item when more than 5 notes are candidates.
-- **The audit runs by itself once a week.** kb acts by itself when one command takes the action back,
-  and says what it did in one line. It asks only for a rule in a shared file.
+- **The audit runs by itself once a week.** kb rewrites and checks notes by itself, says what it did
+  in one line, and one command takes it back. It asks before it trashes or merges a note, or moves a
+  rule to a shared file.
   - The new start of a session that a person watches starts a detached runner and does not wait for it
     (`hooks/audit-auto.ts`). It starts when the scope has a stale note or a hidden one, and this machine
     had no weekly run, proposal or Apply of that scope in `auditEveryDays` days (local.json, 7 by
     default, `0` turns it off). The repo's scope comes first, then the global notes, also at a start in
     a repo. A machine starts at most 3 runs per day.
   - The runner starts the same agent as `kb audit`, on `auditModel` (Opus by default), for steps 1 to 3
-    of the audit skill. Then kb applies the rewrites, merges, trashes and keeps as one Apply, with
-    one receipt and one commit (`kb: apply the weekly audit of <scope>`). `kb status` shows one line of
-    what it did, with `kb audit undo <apply-id>`, which takes the whole run back. A promote writes a
-    shared file, so it stays a card, and `kb status` lists it until you pick in the page. No person
-    sees the cards first, so the run trashes an `expired` note only when its fact is gone or its work
-    is done. When it still holds, the run keeps it and records the check.
-  - A note that the run rewrote or merged stays in the index, marked `rewritten_by_audit: <apply-id>`,
+    of the audit skill. Then kb applies the rewrites and keeps as one Apply, with one receipt and
+    one commit (`kb: apply the weekly audit of <scope>`). `kb status` shows one line of what it did,
+    with `kb audit undo <apply-id>`, which takes the whole run back. A trash, a merge and a promote
+    stay cards: `kb status` gives one line with their count, and `kb audit` prints the page link,
+    until you pick in the page. The run proposes trash for an `expired` note only when its fact is
+    gone or its work is done. When it still holds, the run keeps it and records the check.
+  - A note that the run rewrote stays in the index, marked `rewritten_by_audit: <apply-id>`,
     and its index line says "rewritten by kb". A helped verdict, `kb verify`, an edit in `kb serve`
     and a keep in the page clear the mark. A note that was unconfirmed stays unconfirmed.
   - The run waits while an Apply of the scope waits for an undo. It saves its cards only while the
