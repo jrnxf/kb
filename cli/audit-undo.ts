@@ -17,7 +17,7 @@ import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyEr
 import { type Need, REPO_FILES, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, type StoredNote, tilde, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, git, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -294,8 +294,10 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
       for (const id of ids) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
     }
   }
-  // The links are looked for next to the file, in the checkout of the audit and in the checkout of each marked note.
-  const roots = [dirname(rules.path), root, ...new Set(marked.map((note) => repoRoot(store, note.scope)))];
+  // The links are looked for next to the file, in the checkout of the audit, in the checkout of each marked note, and in
+  // the linked worktrees of each: a newer audit or the record of a repo may name another checkout than the one of a move.
+  const checkouts = new Set([dirname(rules.path), root, ...marked.map((note) => repoRoot(store, note.scope))]);
+  const roots = [...new Set([...checkouts].flatMap((checkout) => (checkout ? worktreesOf(checkout) : [])))];
   const names = [basename(rules.name), basename(rules.path), ...linksTo(store, rules.path, roots)];
   const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? names.includes(note.promoted_to!);
   const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
@@ -323,9 +325,16 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
  * the name it was promoted through, such as CLAUDE.md for a link to AGENTS.md, and only the machine that moved it has a
  * receipt with the path.
  */
-function linksTo(store: Store, path: string, roots: (string | null | undefined)[]): string[] {
-  const files = [tilde(store.config().globalInstructions), ...roots.flatMap((root) => (root ? REPO_FILES.map((name) => join(root, name)) : []))];
+function linksTo(store: Store, path: string, roots: string[]): string[] {
+  const files = [tilde(store.config().globalInstructions), ...roots.flatMap((root) => REPO_FILES.map((name) => join(root, name)))];
   return files.filter((file) => resolvesTo(file) === path).map((file) => basename(file));
+}
+
+/** `root` and, when it is in a git repo, the main checkout and every linked worktree of that repo. */
+function worktreesOf(root: string): string[] {
+  const listed = git(root, "worktree", "list", "--porcelain");
+  const lines = listed.ok ? listed.out.split("\n") : [];
+  return [root, ...lines.filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))];
 }
 
 /** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
