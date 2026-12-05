@@ -45,7 +45,8 @@ interface Run {
 
 export function readJson<T>(store: Store, name: string): Record<string, T> {
   try {
-    return JSON.parse(readFileSync(store.statePath(name), "utf8")) as Record<string, T>;
+    const raw: unknown = JSON.parse(readFileSync(store.statePath(name), "utf8"));
+    return raw !== null && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, T>) : {};
   } catch {
     return {};
   }
@@ -135,7 +136,8 @@ export function saidIn(log: string, nothing: boolean): string {
 /** Where the last agent run for the scope stands. */
 export function runState(store: Store, scope: string): AuditRunState | undefined {
   const run = readJson<Run>(store, RUNS)[scope];
-  if (!run) return undefined;
+  // An entry that another writer broke reads as no run.
+  if (!run || typeof run !== "object" || typeof run.started !== "string" || typeof run.log !== "string" || typeof run.exit !== "string" || typeof run.pid !== "number") return undefined;
   const audit = readAudit(store, scope);
   const base = { scope, started: run.started, log: run.log, ...(run.auto ? { auto: true as const } : {}) };
   if (audit && audit.created >= run.started) return { ...base, status: "proposed", cards: audit.items.length };
@@ -196,13 +198,13 @@ export function skillTools(): string[] {
  * the code. No kb delete, restore, serve, sync or empty-trash. It writes only in its own run folder
  * (agentArgs): it can change no file of the repo.
  */
-export const AGENT_TOOLS = [...skillTools(), "Read", "Grep", "Glob"];
+export const agentTools = (): string[] => [...skillTools(), "Read", "Grep", "Glob"];
 
 /**
  * The weekly agent writes no note: kb applies its proposal as one Apply, with one receipt. So it
  * has no \`kb add\`, and kb refuses every other write in its run (checkWeeklyCommand).
  */
-export const WEEKLY_TOOLS = AGENT_TOOLS.filter((tool) => !tool.startsWith("Bash(kb add"));
+export const weeklyTools = (): string[] => agentTools().filter((tool) => !tool.startsWith("Bash(kb add"));
 
 /** The commands that only read the store. The weekly agent runs these, and \`kb audit status\` and \`kb audit propose\`. */
 const READS = ["stale", "budget", "show", "list", "search", "instructions", "log", "status", "help", "--help", "-h", "version", "--version"];
@@ -262,7 +264,7 @@ export function agentArgs(prompt: string, model: string, dir: string, auto = fal
     "--output-format",
     "json",
     "--allowedTools",
-    ...(auto ? WEEKLY_TOOLS : AGENT_TOOLS),
+    ...(auto ? weeklyTools() : agentTools()),
     `Read(/${dir}/**)`,
     `Edit(/${dir}/**)`,
   ];

@@ -3,7 +3,7 @@ import { type Browser, chromium } from "playwright";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, openAudits, proposeAudit, readAudit } from "../cli/audit.ts";
-import { AGENT_ENV, AGENT_TOOLS, agentArgs, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
+import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
 import { kickSync } from "../cli/sync.ts";
 import { buildContext, contextBudget, contextFor, indexLine } from "../cli/context.ts";
 import { auditableScopes, rememberRepo, repoRoot } from "../cli/repos.ts";
@@ -558,7 +558,7 @@ describe("kb audit starts an agent", () => {
       "--add-dir", dir,
       "--permission-mode", "dontAsk",
       "--output-format", "json",
-      "--allowedTools", ...AGENT_TOOLS, `Read(/${dir}/**)`, `Edit(/${dir}/**)`,
+      "--allowedTools", ...agentTools(), `Read(/${dir}/**)`, `Edit(/${dir}/**)`,
     ]);
     expect(args.slice(0, 2)).toEqual(["-p", auditPrompt(dir)]);
     // The Bash tool runs bash, which reads no zsh function that could stand in for kb.
@@ -648,7 +648,7 @@ describe("kb audit starts an agent", () => {
   // A real headless run has no scratchpad directory: Claude Code 2.1.322 denied each write of the
   // proposal, and the run ended with code 0. The run folder is a working directory (--add-dir).
   test("the headless agent writes its proposal in its run folder and passes --file", () => {
-    expect(AGENT_TOOLS.filter((t) => !t.startsWith("Bash("))).toEqual(["Read", "Grep", "Glob"]);
+    expect(agentTools().filter((t) => !t.startsWith("Bash("))).toEqual(["Read", "Grep", "Glob"]);
     const prompt = auditPrompt("/tmp/run");
     expect(prompt).toContain("Write the proposal as JSON to a file in your scratchpad directory, or in the folder that the prompt names, with the Write tool");
     expect(prompt).toContain("`/tmp/run/proposal.json`");
@@ -666,7 +666,7 @@ describe("kb audit starts an agent", () => {
 
 describe("the tools of the headless agent", () => {
   // Claude Code reads Bash(kb stale *) as the prefix `kb stale`: it matches the bare command too.
-  const allowed = (command: string) => AGENT_TOOLS.some((t) => {
+  const allowed = (command: string) => agentTools().some((t) => {
     const m = /^Bash\((.*) \*\)$/.exec(t);
     return m && (command === m[1] || command.startsWith(`${m[1]} `));
   });
@@ -674,7 +674,7 @@ describe("the tools of the headless agent", () => {
 
   test("the skill and the headless agent share one list", () => {
     expect(/^allowed-tools: (.*)$/m.exec(skill)![1]!.split(", ")).toEqual(skillTools());
-    expect(AGENT_TOOLS).toEqual([...skillTools(), "Read", "Grep", "Glob"]);
+    expect(agentTools()).toEqual([...skillTools(), "Read", "Grep", "Glob"]);
     expect(skillTools()).not.toContain("Bash(kb *)");
   });
 
@@ -692,8 +692,8 @@ describe("the tools of the headless agent", () => {
 
   test("allow no kb command that deletes, restores, serves or syncs", () => {
     for (const command of ["kb delete v", "kb restore v", "kb serve", "kb sync", "kb empty-trash", "kb audit", "kb scope move a b"]) expect(allowed(command)).toBe(false);
-    expect(AGENT_TOOLS).not.toContain("Bash(kb *)");
-    expect(AGENT_TOOLS).not.toContain("Write");
+    expect(agentTools()).not.toContain("Bash(kb *)");
+    expect(agentTools()).not.toContain("Write");
   });
 });
 

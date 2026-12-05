@@ -255,6 +255,19 @@ describe("the weekly audit", () => {
     expect(due(failing, "global", STALE, later)).toBe(true);
   });
 
+  test("a broken receipt or run entry in the state files reads as empty, and the run stays due", () => {
+    const { store } = setup();
+    // Another writer or a half-done update can leave any shape in the state files.
+    const audits = { global: { scope: "global", items: [], created: daysAgo(30), receipts: [null, 5, { id: "x" }, { id: "y", at: daysAgo(1), notes: "z" }], applied: "broken" } };
+    writeFileSync(store.statePath("audits.json"), JSON.stringify(audits));
+    for (const runs of ["null", "[1]", JSON.stringify({ global: null }), JSON.stringify({ global: { started: 5, log: null } })]) {
+      writeFileSync(store.statePath("audit-runs.json"), runs);
+      expect(due(store, "global", STALE)).toBe(true);
+    }
+    expect(readAudit(store, "global")?.receipts).toBeUndefined();
+    expect(kb(store, ["status"]).code).toBe(0);
+  });
+
   test("the legacy receipt of an older kb still undoes", () => {
     const { store } = setup();
     proposeAudit(store, { items: [ITEMS[0]!] }, GLOBAL);

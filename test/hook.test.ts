@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, closeSync, copyFileSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { SAVE_RULE } from "../cli/context.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "../hooks/checkpoint-rule.ts";
@@ -386,6 +386,20 @@ describe("SessionStart hook", () => {
       expect(result.stdout.length).toBeLessThanOrEqual(9500);
     }
     expect(Math.min(...runs.map((run) => run.ms))).toBeLessThan(500);
+  });
+
+  test("a plugin copy with no audit skill still gives the notes at the start", () => {
+    // A half-done update can lack a skill file. Only an audit needs that file, so the start must not.
+    const plugin = tempDir("kb-plugin-");
+    for (const dir of ["cli", "hooks", "bin", "skills"]) cpSync(join(ROOT, dir), join(plugin, dir), { recursive: true });
+    copyFileSync(join(ROOT, "package.json"), join(plugin, "package.json"));
+    rmSync(join(plugin, "skills", "audit", "SKILL.md"));
+    const store = tempStore();
+    putNote(store, { id: "kept-note", title: "A note the start must show" });
+    machineConfig(store, { sync: false });
+    const result = runHook({ home: store.home, stdin: input(plain()), hook: join(plugin, "hooks", "session-start.sh") });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("kept-note");
   });
 });
 

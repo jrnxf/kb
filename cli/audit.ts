@@ -133,8 +133,17 @@ const readRaw = (store: Store): Record<string, Stored> => {
   }
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
   const ok = (value: unknown): value is Stored => value !== null && typeof value === "object" && typeof (value as Stored).scope === "string" && Array.isArray((value as Stored).items);
-  return Object.fromEntries(Object.entries(raw).filter(([, value]) => ok(value))) as Record<string, Stored>;
+  const all = Object.fromEntries(Object.entries(raw).filter(([, value]) => ok(value))) as Record<string, Stored>;
+  // A receipt with another shape reads as no receipt, so it cannot stop a session start or the weekly run.
+  for (const audit of Object.values(all)) {
+    if (audit.receipts !== undefined) audit.receipts = Array.isArray(audit.receipts) ? audit.receipts.filter(isReceipt) : [];
+    if (audit.applied !== undefined && !isReceipt(audit.applied)) delete audit.applied;
+  }
+  return all;
 };
+
+const isReceipt = (value: unknown): value is Applied =>
+  value !== null && typeof value === "object" && typeof (value as Applied).id === "string" && typeof (value as Applied).at === "string" && Array.isArray((value as Applied).notes);
 
 /** An Apply that stopped half way, or an undo that could not finish: its receipt is the only way back. */
 const unfinished = (applied: Applied) => applied.pending === true || applied.left !== undefined;
