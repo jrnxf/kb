@@ -264,7 +264,7 @@ const deletedWithEdit: Kind = {
     const days = store.config().trashDays;
     return store
       .notes({ trashed: true })
-      .filter((note) => note.deleted_with_edit)
+      .filter((note) => note.deleted_with_edit && !note.conflict_of)
       .sort((a, b) => a.id.localeCompare(b.id))
       .map((note) => ({ kind: "deleted-with-edit", part: "wait", what: `One machine deleted ${note.id} and another changed it, so it is in the trash with the change${note.trashed_at ? ` until ${localDate(clearsAt(note.trashed_at, days))}` : ""}.`, command: `kb restore ${note.id}` }));
   },

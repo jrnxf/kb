@@ -392,13 +392,20 @@ function stage(store: Store, n: 1 | 2 | 3, file: string): Note | null {
   }
 }
 
-const withoutTime = (note: Note): Note => {
-  const { trashed_at: _at, ...rest } = note;
+/** The note without the fields that belong to its place in the trash: its time there and the mark of a synced delete. */
+const outOfTrash = (note: Note): Note => {
+  const { trashed_at: _at, deleted_with_edit: _mark, ...rest } = note;
   return rest;
 };
 
+/** A note that stays in the trash keeps the mark of a synced delete, and its time there, whichever copy wins. */
+const keepMark = (kept: Note, ...sides: Note[]): Note => {
+  const marked = sides.find((side) => side.deleted_with_edit);
+  return marked ? { ...kept, trashed_at: marked.trashed_at, deleted_with_edit: true } : kept;
+};
+
 /** What a note says, without where it is: a move to or from the trash or to another scope changes only that. */
-const content = (note: Note) => JSON.stringify({ ...withoutTime(note), scope: "" });
+const content = (note: Note) => JSON.stringify({ ...outOfTrash(note), scope: "" });
 
 const isoNow = (now: Date) => now.toISOString().replace(/\.\d{3}Z$/, "Z");
 
@@ -422,14 +429,18 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
     const localWins = l.last_verified > r.last_verified;
     return { kept: localWins ? l : r, other: localWins ? r : l, localWins };
   };
-  if (remote && local) return remote.id === local.id ? { keptPath: file, ...decide(remote, local) } : null;
+  if (remote && local) {
+    if (remote.id !== local.id) return null;
+    const winner = decide(remote, local);
+    return { keptPath: file, ...winner, kept: file.startsWith("trash/") ? keepMark(winner.kept, remote, local) : outOfTrash(winner.kept) };
+  }
   const present = remote ?? local;
   if (!present) return null;
   // One side removed the file. Where did the note go?
   const { path: moved, note: movedNote } = movedTo(store, file, present);
   const base = stage(store, 1, file);
   if (!movedNote) {
-    const kept: Plan = { keptPath: file, kept: present, other: null, localWins: remote === null };
+    const kept: Plan = { keptPath: file, kept: file.startsWith("trash/") ? present : outOfTrash(present), other: null, localWins: remote === null };
     // A file in the trash stays there. So does a note that one side restored while the other cleared
     // the trash: its base is the copy in the trash, and the delete was not of an active note.
     if (!file.startsWith("notes/") || base?.trashed_at || run(store, "cat-file", "-e", `:${moved}`).ok) return kept;
@@ -437,7 +448,7 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
   }
   if (movedNote.id !== present.id) return null;
   const at = movedNote.trashed_at ?? isoNow(now);
-  const place = (note: Note): Note => ({ ...(moved.startsWith("trash/") ? { ...note, trashed_at: at } : withoutTime(note)), scope: movedNote.scope });
+  const place = (note: Note): Note => ({ ...(moved.startsWith("trash/") ? keepMark({ ...note, trashed_at: at }, movedNote) : outOfTrash(note)), scope: movedNote.scope });
   // Only the move: the note takes the change.
   if (base && content(base) === content(movedNote)) return { keptPath: moved, kept: place(present), other: null, remove: file, localWins: remote === null };
   // Both changed it: the mover is the remote side when the remote removed the file.
@@ -488,7 +499,7 @@ function apply(store: Store, plan: Plan, now: Date, taken: Set<string>, made: st
     for (let n = 2; taken.has(copy); n++) copy = `${plan.kept.id}-conflict-${n}`;
     taken.add(copy);
     const copyPath = relative(store.home, store.notePath({ scope: plan.other.scope, id: copy }, true));
-    writes.push([copyPath, { ...withoutTime(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }]);
+    writes.push([copyPath, { ...outOfTrash(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }]);
   }
   const blocked = writes.map(([path]) => path).find((path) => occupied(store, path));
   if (blocked) return { blocked };

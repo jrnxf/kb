@@ -461,6 +461,45 @@ describe("kb sync", () => {
     });
   }
 
+  /** Two machines that both hold "same" in the trash with the mark of a synced delete. */
+  function markedInTrash(): { a: Store; b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    syncNow(a);
+    expect(kb(b, ["delete", "same"]).code).toBe(0);
+    expect(syncNow(b)).toMatchObject({ deleted: ["same"] });
+    return { a, b };
+  }
+
+  test("the mark of a synced delete stays on the note in the trash, and never goes to a conflict copy", () => {
+    const { a, b } = markedInTrash();
+    const trashedAt = b.find("same")!.trashed_at;
+    // A has not synced since the delete. Its copy is the one verified last, and its confidence line
+    // is next to the lines of the mark, so git cannot merge the two.
+    putNote(a, { id: "same", body: lines("Newer text from A"), confidence: "high", last_verified: "2026-02-01T00:00:00Z" });
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: true, deleted_with_edit: true, trashed_at: trashedAt });
+    expect(a.find("same")!.body).toContain("Newer text from A");
+    expect(a.find("same-conflict")!.deleted_with_edit).toBeUndefined();
+    expect(kb(a, ["status"]).stdout).not.toContain("kb restore same-conflict");
+  });
+
+  test("a restored and rewritten note takes no mark of a synced delete from the other machine's copy", () => {
+    const { a, b } = markedInTrash();
+    syncNow(a);
+    expect(kb(a, ["restore", "same"]).code).toBe(0);
+    putNote(a, { id: "same", body: lines("Rewritten on A") });
+    b.writeNote({ ...b.find("same")!, body: lines("Newer text from B"), last_verified: "2026-02-01T00:00:00Z" }, true);
+    syncNow(b);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: false });
+    expect(a.find("same")!.body).toContain("Newer text from B");
+    expect(a.find("same")!.deleted_with_edit).toBeUndefined();
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });
