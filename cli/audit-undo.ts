@@ -302,7 +302,14 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
   const roots = [...checkouts].flatMap((checkout) => (checkout ? worktreesOf(checkout) : []));
   const folders = [...new Set([dirname(rules.path), dirname(tilde(store.config().globalInstructions)), ...roots.flatMap((root) => [root, join(root, ".claude")])])];
   const names = [basename(rules.name), basename(rules.path)];
-  const isThisFile = (name: string) => names.includes(name) || folders.some((folder) => sameFile(join(folder, name), rules.path));
+  // Read before any write. Many notes name the same file, so each name is looked up once.
+  const target = fileIdentity(rules.path);
+  const looked = new Map<string, boolean>();
+  const isThisFile = (name: string) => {
+    let is = looked.get(name);
+    if (is === undefined) looked.set(name, (is = names.includes(name) || (target !== undefined && folders.some((folder) => fileIdentity(join(folder, name)) === target))));
+    return is;
+  };
   const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? isThisFile(note.promoted_to!);
   const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
@@ -324,14 +331,13 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
   return { report: { file: rules.name, removed, gone, kept: blocked.length, ...(waiting > 0 ? { waiting } : {}), ...(named.length > 0 ? { held: named } : {}) }, stayed };
 }
 
-/** True when both paths are one file, through every link. A path with no file is no file. */
-function sameFile(one: string, other: string): boolean {
+/** The same for two paths that are one file, through every link. Undefined for a path with no file. */
+function fileIdentity(path: string): string | undefined {
   try {
-    const a = statSync(one, { bigint: true });
-    const b = statSync(other, { bigint: true });
-    return a.dev === b.dev && a.ino === b.ino;
+    const { dev, ino } = statSync(path, { bigint: true });
+    return `${dev}:${ino}`;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
