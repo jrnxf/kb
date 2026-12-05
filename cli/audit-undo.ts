@@ -17,7 +17,7 @@ import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyEr
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, type StoredNote, git, tilde, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, gitWithin, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -343,8 +343,9 @@ function fileIdentity(path: string): string | undefined {
 
 /** `root` and, when it is in a git repo, the main checkout and every linked worktree of that repo. */
 function worktreesOf(root: string): string[] {
-  // With -z each entry ends with a NUL, so a path with a newline is whole.
-  const listed = git(root, "worktree", "list", "--porcelain", "-z");
+  // With -z each entry ends with a NUL, so a path with a newline is whole. The undo holds the store
+  // lock, so a git that hangs, as on a dead mount, gets 5 seconds and then only `root` counts.
+  const listed = gitWithin(root, 5000, "worktree", "list", "--porcelain", "-z");
   const lines = listed.ok ? listed.out.split("\0") : [];
   return [root, ...lines.filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))];
 }

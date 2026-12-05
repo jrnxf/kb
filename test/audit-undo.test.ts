@@ -77,6 +77,18 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
   });
 
+  test("an undo does not hold the store lock while git hangs on the list of worktrees", () => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const bin = tempDir();
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *"worktree list"*) exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const started = Date.now();
+    expect(kb(store, ["audit", "undo"], { env: { PATH: `${bin}:${process.env.PATH}` } }).stderr).toBe("");
+    expect(Date.now() - started).toBeLessThan(12_000);
+    expect(lastReceipt(readAudit(store, "global"))!.notes).toEqual([]);
+  });
+
   test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
     const { store, file, picks } = setup();
     const missing = () => (kb(store, ["status", "--json"]).json.items as { kind: string; what: string; command: string }[]).filter((item) => item.kind === "rule-missing");
