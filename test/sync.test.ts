@@ -522,7 +522,7 @@ describe("kb sync", () => {
   });
 
   /** B holds two commits to a note that A changed too, so a sync on B must squash them. */
-  function twoCommitsToSquash(second: string): { b: Store } {
+  function twoCommitsToSquash(second: string): { a: Store; b: Store } {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });
     syncNow(a);
@@ -533,7 +533,7 @@ describe("kb sync", () => {
     b.commit("first", { all: true });
     b.writeNote({ ...b.find("same")!, body: second }, false);
     b.commit("second", { all: true });
-    return { b };
+    return { a, b };
   }
 
   test("a sync whose squash cannot commit leaves the local commits as they were", () => {
@@ -545,9 +545,11 @@ describe("kb sync", () => {
   });
 
   test("a sync whose local commits undo each other still takes the other machine's change", () => {
-    const { b } = twoCommitsToSquash("original");
+    const { a, b } = twoCommitsToSquash("original");
     expect(syncNow(b).status).toBe("ok");
     expect(b.find("same")!.body).toBe("edited on A");
+    // Nothing of B is left to send, so no empty commit reaches the remote.
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(sh(a.home, "git", "rev-parse", "HEAD"));
   });
 
   /** A deleted "same" it. B moved it to another scope and rewrote it. A has synced. */

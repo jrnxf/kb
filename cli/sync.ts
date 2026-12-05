@@ -381,8 +381,9 @@ function squash(store: Store, upstream: string): boolean {
   const base = run(store, "merge-base", "HEAD", upstream).out;
   const head = run(store, "rev-parse", "HEAD").out;
   if (!base || !run(store, "reset", "-q", "--soft", base).ok) return false;
-  // The commits can undo each other. The one commit is then empty, and that is no failure.
-  if (run(store, ...identity(store), "commit", "-q", "--allow-empty", "-m", "kb: sync").ok) return true;
+  // The commits can undo each other. Then there is nothing to commit, and that is no failure.
+  if (run(store, "diff", "--cached", "--quiet").ok) return true;
+  if (run(store, ...identity(store), "commit", "-q", "-m", "kb: sync").ok) return true;
   run(store, "reset", "-q", "--soft", head);
   return false;
 }
