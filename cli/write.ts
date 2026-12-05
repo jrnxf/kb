@@ -7,7 +7,7 @@ import { dropExpiredReceipts, heldInTrash, underLock, underLockPrepared } from "
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
-import { type RepoInfo, commitAt } from "./scope.ts";
+import { type RepoInfo, commitAt, headOf } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { pruneFolder, pruneMemoryBackups } from "./session.ts";
 import { pruneVersions, revertReceipt, saveReceipt } from "./versions.ts";
@@ -147,6 +147,8 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
     // Old text must not go under a check that landed while this write waited for the lock.
     if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
     if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
+    // The hashes go with the commit that was out when kb found them. A commit since then: find both again.
+    if (checks?.head !== undefined && headOf(checks.head.root) !== checks.head.commit) return null;
     const { note } = buildUpdate(store, given, repo, asOf, auto, confirm, checks);
     let written: { id: string; path: string; op?: string };
     if (!auto) written = { id: note.id, path: store.writeNote(note) };
@@ -192,15 +194,19 @@ interface AnchorChecks {
   anchors: string;
   commit: string | null;
   hashes?: AnchorHashes;
+  /** The checkout and the commit it had out when kb found the hashes of its files now. */
+  head?: { root: string; commit: string | null };
 }
 
 function anchorChecks(existing: StoredNote, given: Record<string, unknown>, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined): AnchorChecks | undefined {
   if (!["title", "body", "anchors"].some((key) => key in given)) return undefined;
-  const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
+  // HEAD is read again for each try, so the commit and the hashes of the files come from one moment.
+  const now = asOf === undefined && repo.root ? { root: repo.root, commit: headOf(repo.root) } : undefined;
+  const commit = asOf === undefined ? (now ? now.commit : repo.head) : commitAt(repo.root ?? null, asOf);
   const anchors = "anchors" in given ? given.anchors : existing.anchors;
   // In the repo of the note, the check saw the files: their hashes go with it.
   const hashes = repo.scope === existing.scope && repo.root ? checkedHashes(anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
-  return { anchors: anchorsOf(existing, given), commit, hashes };
+  return { anchors: anchorsOf(existing, given), commit, hashes, ...(now && hashes ? { head: now } : {}) };
 }
 
 /** The fields of a note that hold what it says and when it loads. */
@@ -292,9 +298,10 @@ export function confirmNotes(store: Store, ids: string[], session: string | unde
 
 /**
  * `kb verify`: record a check now of each note that `find` gives, in the repo at `repo`. kb calls `find` before the lock,
- * to hash the anchors (git, which may be slow), and again under the lock, to write each note. A note that changed after
- * the first read is refused: kb records no check of a text that it did not see. A note that `session` wrote by itself is
- * kept as it is. Returns the commit that kb saved with each check.
+ * to hash the anchors (git, which may be slow) at the commit that is out then, and again under the lock, to write each
+ * note. A note that changed after the first read is refused: kb records no check of a text that it did not see. When the
+ * checkout has another commit out under the lock, kb finds the commit and the hashes again. A note that `session` wrote by
+ * itself is kept as it is. Returns the commit that kb saved with each check.
  */
 export function verifyNotes(store: Store, find: () => StoredNote[], repo: Pick<RepoInfo, "head" | "root">, session: string | undefined): { ids: string[]; kept: string[]; commit: string | null } {
   // The text of each note when kb first read it. A note is checked as it was then, or not at all.
@@ -302,13 +309,16 @@ export function verifyNotes(store: Store, find: () => StoredNote[], repo: Pick<R
   const prepare = () => {
     const notes = find();
     seen ??= new Map(notes.map((note) => [note.id, noteRev(note)]));
+    // HEAD before the hashes: when it is the same under the lock, the hashes are of files that the commit had out.
+    const head = repo.root ? headOf(repo.root) : repo.head;
     const hashes = new Map(notes.filter((note) => !ownWrite(note, session)).map((note) => [note.id, note.scope !== "global" && repo.root ? checkedHashes(note.anchors, repo.root) : undefined]));
-    return hashes;
+    return { head, hashes };
   };
-  return underLockPrepared(store, "verify the notes", prepare, (hashes) => {
+  return underLockPrepared(store, "verify the notes", prepare, ({ head, hashes }) => {
     const notes = find();
     const changed = notes.filter((note) => noteRev(note) !== seen!.get(note.id)).map((note) => note.id);
     if (changed.length > 0) throw new KbError(`${changed.join(", ")} changed while kb verified ${changed.length === 1 ? "it" : "them"}. Nothing was written. Read ${changed.length === 1 ? "it" : "them"} again, then run kb verify again.`);
+    if (repo.root && headOf(repo.root) !== head) return null;
     // The time of the check is after kb read the notes under the lock.
     const now = nowIso();
     const kept: string[] = [];
@@ -321,7 +331,7 @@ export function verifyNotes(store: Store, find: () => StoredNote[], repo: Pick<R
         continue;
       }
       note.last_verified = now;
-      if (note.scope !== "global" && repo.head) note.verified_at_commit = repo.head;
+      if (note.scope !== "global" && head) note.verified_at_commit = head;
       // The check saw the files as they are now, so the note takes their hashes. This ends the mark of a changed file.
       if (note.scope !== "global" && repo.root) note.anchor_hashes = hashes.get(note.id);
       // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
@@ -335,7 +345,7 @@ export function verifyNotes(store: Store, find: () => StoredNote[], repo: Pick<R
       afterWrite(store, `kb: verify ${ids.join(" ")}`);
       logWrites(store, "verify", ids);
     }
-    return { ids, kept, commit: repo.head };
+    return { ids, kept, commit: head };
   });
 }
 

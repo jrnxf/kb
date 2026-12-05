@@ -7,7 +7,7 @@ import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import { recordInLedger, sha256, undoRecovery } from "../cli/recovery.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store, type StoredNote } from "../cli/store.ts";
-import { confirmNotes, moveNotes, moveScope, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
+import { checkedHashes, confirmNotes, moveNotes, moveScope, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
 import { machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const SCOPE = "example.com/team/app";
@@ -55,6 +55,20 @@ function beforeLock(store: Store, fn: () => void): void {
     }
     return withGitLock(inner);
   };
+}
+
+/** A checkout with one anchored file, and a commit that changes it. */
+function anchoredRepo() {
+  const root = tempRepo();
+  mkdirSync(join(root, "src"));
+  let n = 0;
+  const commit = () => {
+    writeFileSync(join(root, "src", "a.ts"), `export const a = ${++n};\n`);
+    sh(root, "git", "add", "-A");
+    sh(root, "git", "commit", "-q", "-m", `commit ${n}`);
+    return sh(root, "git", "rev-parse", "--short", "HEAD");
+  };
+  return { root, commit, first: commit() };
 }
 
 const find = (store: Store) => () => [store.find("n")].filter((note): note is StoredNote => note !== undefined);
@@ -121,6 +135,31 @@ describe("a check that another kb command overtakes", () => {
     expect(note.body).toBe(EDIT);
     expect(note.unconfirmed).toBe(true);
   });
+
+  const head = (name: string, write: (store: Store, repo: RepoInfo) => unknown) =>
+    test(`${name} saves the commit that was out when it hashed the anchors`, () => {
+      const { store } = setup();
+      const { root, commit, first } = anchoredRepo();
+      putNote(store, { id: "n", scope: SCOPE, kind: "convention", body: "the old body", anchors: ["src/a.ts"] });
+      // A commit lands after kb read HEAD for the command, and one more after it hashed the files.
+      let next = "";
+      const notes = store.notes.bind(store);
+      let once = false;
+      store.notes = (...args) => {
+        if (!once) {
+          once = true;
+          commit();
+        }
+        return notes(...args);
+      };
+      beforeLock(store, () => (next = commit()));
+      write(store, { scope: SCOPE, root, head: first });
+      const note = store.find("n")!;
+      expect(note.verified_at_commit).toBe(next);
+      expect(note.anchor_hashes).toEqual(checkedHashes(["src/a.ts"], root, next));
+    });
+  head("kb verify", (store, repo) => verifyNotes(store, find(store), repo, undefined));
+  head("kb add of an update", (store, repo) => updateNote(store, { id: "n", body: "the new body" }, repo));
 });
 
 describe("an Apply whose anchor hashes are out of date when it takes the lock", () => {
