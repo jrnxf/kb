@@ -6,6 +6,8 @@
 // What it keeps from /kb:recover: the run reads only the masked text that kb-transcript writes
 // (what was said, and the failed calls), never the raw transcript. It writes notes only, never an
 // instruction file. A rule that the old session stated waits for the user (`kb status`).
+// It also judges the notes that loaded in the old session: its answer names those that helped and
+// those that were wrong, and the runner records the verdicts (recordRecoveryVerdicts).
 // What it adds: each note is unconfirmed, low confidence and verified at the end of the old
 // session (`kb add --recovered-from`). Each recovery writes one `did` line with the command that
 // takes it back: `kb trash --recovered-from <session>`.
@@ -30,15 +32,15 @@ import type { Subprocess } from "bun";
 import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { logEvent } from "../cli/log.ts";
+import { type Verdict, logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_DIR_ENV, RECOVER_ENDED_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, candidates, dropClaim, givenUp, inProgress, operationId, placeOf, readAttempts, readClaim, readLedger, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
+import { type Place, RECOVER_DIR_ENV, RECOVER_ENDED_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, candidates, dropClaim, givenUp, inProgress, loadedNotes, operationId, placeOf, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { NO_SYNC_ENV } from "../cli/sync.ts";
 import { nowIso } from "../cli/write.ts";
-import { conversationOf } from "./recover-file.ts";
+import { LOADED_HEAD, conversationOf } from "./recover-file.ts";
 import { settle } from "./unsaved-notice.ts";
 
 /** A command to run in place of `claude`, for tests. It gets the arguments `claude` would get. */
@@ -74,8 +76,10 @@ const SCHEMA = {
     report: { type: "string" },
     rules: { type: "array", items: { type: "string" } },
     failed: { type: "string" },
+    helped: { type: "array", items: { type: "string" } },
+    wrong: { type: "array", items: { type: "string" } },
   },
-  required: ["report", "rules", "failed"],
+  required: ["report", "rules", "failed", "helped", "wrong"],
 };
 
 /**
@@ -164,8 +168,22 @@ function leastText(prompt: string): string {
   }, prompt);
 }
 
+/**
+ * The part of the prompt on the notes that loaded in the session. The run reads at most 10 of
+ * them: a measured save took 12 turns, and the run ends at MAX_TURNS.
+ */
+const VERDICT_PROMPT = [
+  "",
+  `After the save, judge the notes that the file lists under "${LOADED_HEAD}". The agent of the old session got them.`,
+  "Judge from what the conversation shows, not from what you think of the note. Read a note with `kb show <id>` only when its title bears on something in the conversation, and read at most 10.",
+  "- helped: the conversation shows that the agent used the note, and what the note says held.",
+  "- wrong: the conversation shows that the agent found the note false.",
+  "- Anything else gets no verdict. When you are not sure, give no verdict.",
+  "A note that you updated in the save still gets its verdict on the text that the old session got.",
+];
+
 /** The prompt of one run: the skill's subagent prompt with the values filled in, then what changes with nobody there. */
-export function recoverPrompt(mark: UnsavedSession, place: Place, file: string): string {
+export function recoverPrompt(mark: UnsavedSession, place: Place, file: string, judge = false): string {
   const scope = place.scope ?? "global";
   // kb takes the checkout from the run's environment (checkRunCommand), so the run names no path outside its folder.
   const repo = "Pass no `--repo`: kb knows the checkout of the old session.";
@@ -183,11 +201,13 @@ export function recoverPrompt(mark: UnsavedSession, place: Place, file: string):
     `You have no scratchpad directory. Write each note file in \`${dirname(file)}\`: you may write there and nowhere else.`,
     "",
     filled,
+    ...(judge ? VERDICT_PROMPT : []),
     "",
     "Give the answer in the structured output:",
     "- `report`: the report above.",
     "- `rules`: each rule that the user stated in the old session, one line each. An empty list when there is none. kb asks the user about them later.",
     "- `failed`: empty, or one line that names the `kb` command that failed and its error. A `neighbors` or `newer` answer is no failure.",
+    "- `helped` and `wrong`: the ids of the listed notes with that verdict. Empty lists when no note was listed or none has a verdict.",
   ].join("\n");
 }
 
@@ -238,6 +258,15 @@ export interface RunAnswer {
   report: string;
   rules: string[];
   failed: string;
+  /** The loaded notes that the run judged. An answer without them gives no verdict, and is whole. */
+  helped?: unknown;
+  wrong?: unknown;
+}
+
+/** The verdicts of an answer on the notes that loaded. A note that has both gets none: the run is not sure. */
+function verdictsOf(answer: RunAnswer, loaded: { id: string }[]): { id: string; verdict: Verdict }[] {
+  const [helped, wrong] = [answer.helped, answer.wrong].map((ids) => new Set<unknown>(Array.isArray(ids) ? ids : []));
+  return loaded.flatMap(({ id }) => (helped!.has(id) === wrong!.has(id) ? [] : [{ id, verdict: helped!.has(id) ? ("helped" as const) : ("wrong" as const) }]));
 }
 
 /** An answer with each field of SCHEMA, each of its type. */
@@ -300,7 +329,7 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
   if (!answer) return { error: `the run gave no structured answer (${result.subtype ?? "no subtype"}). An older Claude Code has no --json-schema.` };
   // Only a whole answer marks the session saved: an answer with no `failed` says nothing of a failure.
   if (!isAnswer(answer)) return { error: "the run gave an answer with no report, rules or failed field of the right type" };
-  return { answer: { report: answer.report, rules: answer.rules.filter((r) => r.trim()), failed: answer.failed } };
+  return { answer: { ...answer, rules: answer.rules.filter((r) => r.trim()) } };
 }
 
 /**
@@ -323,8 +352,10 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     const run = operationId();
     let dir: string | null = null;
     let outcome: { answer: RunAnswer } | { error: string };
+    let loaded: { id: string; title: string }[] = [];
     try {
-      const text = conversationOf(store, mark, { least: true }).text;
+      loaded = loadedNotes(store, mark, place.scope ?? "global");
+      const text = conversationOf(store, mark, { least: true, loaded }).text;
       // A new private folder holds the one conversation, so the run can read nothing of another session.
       dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
       const file = join(dir, "conversation.md");
@@ -335,7 +366,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
       if (!reserveRun(store, clock())) return "full";
       // Counted before the spawn: a runner that dies leaves an attempt that did not finish.
       writeAttempts(store, mark, { attempts });
-      outcome = await runAgent(recoverPrompt(mark, place, file), dir, store, run, token, mark, place, runMs);
+      outcome = await runAgent(recoverPrompt(mark, place, file, loaded.length > 0), dir, store, run, token, mark, place, runMs);
     } catch (error) {
       outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
     } finally {
@@ -343,40 +374,63 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     }
     // Only what this run wrote: a /kb:recover of the same session may write beside it.
     const wrote = new Set((readLedger(store, mark.session)?.entries ?? []).filter((entry) => entry.run === run).map((entry) => entry.id)).size;
-    // One line for each recovery that wrote a note, also for one that failed later: the notes are there, and the command takes them back.
-    if (wrote > 0) {
-      logEvent(store, {
-        ev: "did",
-        kind: "recover",
-        session: mark.session,
-        op: run,
-        notes: wrote,
-        what: `Recovered ${wrote === 1 ? "1 note" : `${wrote} notes`} from the session of ${mark.ended.slice(0, 10)} in ${mark.cwd}.`,
-        command: `kb trash --recovered-from ${mark.session}`,
-      });
-    }
-    // Another runner took the claim over while the helper ran: the session is that runner's now.
-    if (readClaim(store, mark.session)?.token !== token) return { notes: wrote, saved: false, error: "another runner took over the claim of the session" };
-    const failed = "error" in outcome ? outcome.error : outcome.answer.failed.trim() ? oneLine(outcome.answer.failed) : null;
-    if (failed !== null) {
-      // The session stays unsaved. After MAX_ATTEMPTS it waits for the user, with this error.
-      writeAttempts(store, mark, { attempts, error: failed });
-      return { notes: wrote, saved: false, error: failed };
-    }
-    const { rules } = (outcome as { answer: RunAnswer }).answer;
-    if (rules.length > 0) saveRules(store, { session: mark.session, ended: mark.ended, cwd: mark.cwd, scope: place.scope, dir: place.dir, rules: rules.map(oneLine) });
+    // How many verdicts the run gave. Only a run that saved the session gives any.
+    let judged = 0;
     try {
-      settleSaved(store, mark.session, by, mark.ended);
+      // Another runner took the claim over while the helper ran: the session is that runner's now.
+      if (readClaim(store, mark.session)?.token !== token) return { notes: wrote, saved: false, error: "another runner took over the claim of the session" };
+      const failed = "error" in outcome ? outcome.error : outcome.answer.failed.trim() ? oneLine(outcome.answer.failed) : null;
+      if (failed !== null) {
+        // The session stays unsaved. After MAX_ATTEMPTS it waits for the user, with this error.
+        writeAttempts(store, mark, { attempts, error: failed });
+        return { notes: wrote, saved: false, error: failed };
+      }
+      const { answer } = outcome as { answer: RunAnswer };
+      if (answer.rules.length > 0) saveRules(store, { session: mark.session, ended: mark.ended, cwd: mark.cwd, scope: place.scope, dir: place.dir, rules: answer.rules.map(oneLine) });
+      try {
+        settleSaved(store, mark.session, by, mark.ended);
+      } catch (error) {
+        // The session runs again, or ran again after the read: its new mark starts its own attempts. Not a failure.
+        if (!(error instanceof KbError)) throw error;
+        return { notes: wrote, saved: false };
+      }
+      // After the save, so a session that stays unsaved gets its verdicts from the run that saves it.
+      const verdicts = verdictsOf(answer, loaded);
+      try {
+        judged = recordRecoveryVerdicts(store, mark, run, place.scope ?? "global", verdicts);
+      } catch (error) {
+        // The session is saved. A verdict is not worth a second run.
+        if (!(error instanceof KbError)) throw error;
+        console.error(`${nowIso()} ${mark.session}: the verdicts were not recorded: ${error.message}`);
+      }
       return { notes: wrote, saved: true };
-    } catch (error) {
-      // The session runs again, or ran again after the read: its new mark starts its own attempts. Not a failure.
-      if (!(error instanceof KbError)) throw error;
-      return { notes: wrote, saved: false };
+    } finally {
+      logRecovery(store, mark, run, wrote, judged);
     }
   } finally {
     // The helper ended, and the session is settled: the claim goes last, if it is still this runner's.
     dropClaim(store, mark.session, token);
   }
+}
+
+/**
+ * One line for each recovery that wrote a note or gave a verdict, also for one that failed later:
+ * the notes are there, and the command takes them back. A recovery that gave verdicts only is of
+ * another kind, so the digest line of a session start does not say that it recovered 0 notes.
+ */
+function logRecovery(store: Store, mark: UnsavedSession, run: string, notes: number, verdicts: number): void {
+  if (notes === 0 && verdicts === 0) return;
+  const from = `the session of ${mark.ended.slice(0, 10)} in ${mark.cwd}`;
+  const gave = `${verdicts === 1 ? "1 verdict" : `${verdicts} verdicts`} on the notes`;
+  logEvent(store, {
+    ev: "did",
+    kind: notes > 0 ? "recover" : "recover-verdicts",
+    session: mark.session,
+    op: run,
+    ...(notes > 0 ? { notes } : {}),
+    what: notes > 0 ? `Recovered ${notes === 1 ? "1 note" : `${notes} notes`} from ${from}.${verdicts > 0 ? ` Gave ${gave} that it got.` : ""}` : `Gave ${gave} that ${from} got.`,
+    command: `kb trash --recovered-from ${mark.session}`,
+  });
 }
 
 /** Keep the log short: only its end. */

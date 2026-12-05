@@ -89,7 +89,13 @@ export type LogEvent = Who &
     | { ev: "write"; note: string; op: WriteOp; from?: string; neighbors?: string[] }
     /** `kb add` wrote nothing and showed these close notes. The next write of the session says what the writer did. */
     | { ev: "neighbors"; title: string; neighbors: string[] }
-    | { ev: "verdict"; note: string; verdict: Verdict }
+    /**
+     * `recovery`: an automatic recovery gave it, and this is the id of its run. `session` is then the
+     * past session that it read, and the time is the end of that session. It confirms no note.
+     */
+    | { ev: "verdict"; note: string; verdict: Verdict; recovery?: string }
+    /** The undo of a recovery took back its verdict. It has the session and the time of that verdict. */
+    | { ev: "unverdict"; note: string; verdict: Verdict; recovery: string }
     | { ev: "checkpoint" }
     /**
      * A session ended. `reason` is the word of the harness: clear, other, and so on. `checkpoint`
@@ -417,13 +423,16 @@ type Raw = { t: string; ev: string } & Record<string, unknown>;
  * The verdicts that count, in time order. A session that gives its verdicts twice, or corrects
  * one, still judged each note once: its last verdict counts, with the time of that verdict. A
  * subagent judges for itself. A verdict with no session cannot be matched to one, so the same
- * verdict on the same note on the same day counts once.
+ * verdict on the same note on the same day counts once. A verdict of a recovery that an
+ * `unverdict` took back never counts, so it hides no other verdict.
  */
 function finalVerdicts(events: Logged[]): { note: string; verdict: Verdict; t: string }[] {
+  const takenBack = new Set((events as Raw[]).flatMap((e) => (e.ev === "unverdict" ? [`${text(e.recovery)}\n${text(e.note)}`] : [])));
   const last = new Map<string, { note: string; verdict: Verdict; t: string }>();
   for (const event of events as Raw[]) {
     const note = event.ev === "verdict" ? text(event.note) : null;
     if (!note || !VERDICTS.includes(event.verdict as Verdict)) continue;
+    if (text(event.recovery) && takenBack.has(`${text(event.recovery)}\n${note}`)) continue;
     const verdict = event.verdict as Verdict;
     const session = text(event.session);
     const key = session ? `${session}\n${text(event.agent) ?? ""}\n${note}` : `\n${note}\n${verdict}\n${event.t.slice(0, 10)}`;
@@ -433,6 +442,9 @@ function finalVerdicts(events: Logged[]): { note: string; verdict: Verdict; t: s
   }
   return [...last.values()];
 }
+
+/** The notes that have a verdict that counts in these events, as a summary of them counts it. */
+export const judgedNotes = (events: Logged[]): Set<string> => new Set(finalVerdicts(events).map((v) => v.note));
 
 /**
  * True for an `unsaved` line that says the session is worth a recovery: it has what a measure
@@ -817,6 +829,21 @@ export function foldOldCounters(store: Store): void {
   }
 }
 
+/** The day of the last roll-up. */
+const rolledUp = (store: Store) => join(logDir(store), "rolled-up");
+
+/**
+ * Make the roll-up due again on the same day: a verdict was taken back, and the other machines
+ * hold it until this machine writes its roll-up again. It never throws.
+ */
+export function rollUpAgain(store: Store): void {
+  try {
+    rmSync(rolledUp(store), { force: true });
+  } catch {
+    // the roll-up of the next day takes it back
+  }
+}
+
 /**
  * The daily care of the log, at most once per day: write the roll-up of this machine to
  * activity/<machine>.json, when it changed, and remove the monthly files older than LOG_MONTHS.
@@ -830,7 +857,7 @@ export function rollUp(store: Store, now: Date = new Date()): boolean {
     // No log: nothing to roll up and nothing to remove.
     if (logFiles(store).length === 0) return false;
     const day = stamp(now).slice(0, 10);
-    const mark = join(logDir(store), "rolled-up");
+    const mark = rolledUp(store);
     try {
       if (readFileSync(mark, "utf8").trim() === day) return false;
     } catch {

@@ -22,7 +22,7 @@ import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve
 import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, sameTime, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
 import { transcriptOf, workAfter } from "../hooks/transcript.ts";
-import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
+import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, findStale, recordVerdicts, saveStaleCount } from "./stale.ts";
 import { Store, type StoredNote, git, noteText } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
@@ -73,9 +73,9 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          trash for more than trashDays (30) is deleted for good. A part
                                          of the id is enough when one note has it. kb trash --auto: kb
                                          does it by itself, and kb status lists it with its undo
-  kb trash --recovered-from <session-id> take back what a recovery of that session wrote: the notes it
-                                         created go to the trash, and the notes it updated get their
-                                         old text back. A created note that changed after the
+  kb trash --recovered-from <session-id> take back what a recovery of that session wrote: its verdicts
+                                         stop counting, the notes it created go to the trash, and the
+                                         notes it updated get their old text back. A created note that changed after the
                                          recovery wrote it stays, and kb names it. A second run does
                                          only what is left
   kb revert <id> <op>                    write back the exact bytes a note had before kb add --auto
@@ -158,7 +158,7 @@ A read, a write and a verdict each add one line to a log on this machine. The li
 session: --session <id>, or KB_SESSION, or the id that Claude Code sets for the command.
 The log stays on its machine. A small roll-up of it syncs with the store, at most once per day.
 
-The events of the log: start, fire, show, search, write, verdict, checkpoint, and for the end of a session:
+The events of the log: start, fire, show, search, write, verdict, unverdict, checkpoint, and for the end of a session:
   ended      a session ended: the reason, and if a checkpoint had run in it
   unsaved    a session that ended with no checkpoint is worth a recovery. Once per session
   recover    another session saved its knowledge: the notes it wrote
@@ -693,12 +693,10 @@ function cmdVerdict(store: Store, verdict: string | undefined, ids: string[], se
     }
   }
   // The log is all a verdict writes, so here a log that fails is an error.
-  if (!logEvent(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+  if (!recordVerdicts(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
   // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
   // The session that wrote the note cannot confirm it: it reads its own write back.
   const kept = verdict === "helped" ? confirmNotes(store, notes, session) : [];
-  // A verdict changes what `kb stale` says, so the count that a session start reads is old now.
-  clearStaleCache(store);
   const own = kept.length > 0 ? `\nstill unconfirmed: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"}, so only another session or a person can confirm ${kept.length === 1 ? "it" : "them"}.` : "";
   const text = `${verdict}: ${notes.join(", ")}${unknown.length > 0 ? `\nunknown ${unknown.join(", ")}` : ""}${own}`;
   return { json: { verdict, notes, unknown, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text };
@@ -740,6 +738,7 @@ function cmdUndoRecovery(store: Store, args: Args): Output {
   }
   const undo = undoRecovery(store, session);
   const lines = [
+    ...(undo.unjudged.length > 0 ? [`took back the verdicts on: ${undo.unjudged.join(", ")}`] : []),
     ...(undo.trashed.length > 0 ? [`moved to the trash: ${undo.trashed.join(", ")} (kb restore <id> brings one back)`] : []),
     ...(undo.reverted.length > 0 ? [`wrote back the old text of: ${undo.reverted.join(", ")}`] : []),
     ...(undo.before.length > 0 ? [`taken back before: ${undo.before.join(", ")}`] : []),
@@ -949,7 +948,8 @@ function eventText(event: Logged): string {
       case "search": return `${JSON.stringify(e.query)}: ${e.complete === false ? `no note has every word, ${count(e.closest ?? 0, "closest note", "closest notes")}` : count(e.hits, "note", "notes")} (${e.why})`;
       case "write": return `${e.op} ${e.note}${e.from ? ` (recovered from ${e.from})` : ""}${Array.isArray(e.neighbors) ? ` (close to ${e.neighbors.join(", ")})` : ""}`;
       case "neighbors": return `${JSON.stringify(e.title)}: not written, close to ${e.neighbors.join(", ")}`;
-      case "verdict": return `${e.verdict} ${e.note}`;
+      case "verdict": return `${e.verdict} ${e.note}${e.recovery ? " (by a recovery)" : ""}`;
+      case "unverdict": return `took back ${e.verdict} on ${e.note}`;
       case "ended": return `after ${e.reason}, ${e.checkpoint ? "with a checkpoint" : "no checkpoint"}`;
       case "unsaved": {
         // A line of an older kb has no measure: it says only that a session ended with no checkpoint.
