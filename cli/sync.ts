@@ -210,17 +210,39 @@ interface Plan {
  */
 function rebaseOnto(store: Store, upstream: string, now: Date): { merged: MergedNote[]; deleted: string[] } | { files: string[] } {
   const before = run(store, "rev-parse", "HEAD").out;
+  const base = run(store, "merge-base", "HEAD", upstream).out;
+  const moves = base ? deletedAndMoved(store, base, before, upstream) : [];
   let squashed = false;
   const undo = () => {
     run(store, "rebase", "--abort");
     // The squash is the one change to undo: it left the tree as it was.
     if (squashed) run(store, "reset", "-q", "--soft", before);
   };
+  // A delete and a move to another scope can replay with no conflict, and the note is then live
+  // again under the new scope. The delete stays: the note goes to the trash, in a commit of its own.
+  const finish = (merged: MergedNote[], deleted: string[]) => {
+    const live = moves.flatMap((path) => {
+      const note = readNote(join(store.home, path));
+      return note ? [{ path, note }] : [];
+    });
+    if (live.length === 0) return { merged, deleted };
+    const paths = live.flatMap(({ path }) => [path, counterpart(path)]);
+    const ids = live.map(({ note }) => note.id);
+    const done =
+      live.every(({ path, note }) => apply(store, deletePlan(path, note, now, false), now, new Set()) !== null) &&
+      run(store, ...identity(store), "commit", "-q", "-m", deletedSubject(ids), "--", ...paths).ok;
+    if (done) return { merged, deleted: [...deleted, ...ids] };
+    // A live note must not reach the remote: take the rebase back.
+    run(store, "reset", "-q", "--", ...paths);
+    run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
+    run(store, "reset", "-q", "--keep", before);
+    return { files: live.map(({ path }) => path) };
+  };
   // Without renames, a move shows as a removed and an added file, which planFile reads too.
   const renames = falseRename(store, upstream) ? ["-X", "no-renames"] : [];
   for (;;) {
     const step = run(store, "rebase", "-q", "--autostash", ...renames, upstream);
-    if (step.ok) return { merged: [], deleted: [] };
+    if (step.ok) return finish([], []);
     const files = run(store, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
     if (files.length === 0) {
       undo();
@@ -241,8 +263,8 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     }
     const merged: MergedNote[] = [];
     const deleted: string[] = [];
-    for (const [i, plan] of (plans as Plan[]).entries()) {
-      const copy = apply(store, plan, files[i]!, now, taken);
+    for (const plan of plans as Plan[]) {
+      const copy = apply(store, plan, now, taken);
       if (copy === null) {
         undo();
         return { files };
@@ -256,7 +278,7 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     }
     // The one local commit is the replayed one now (several were squashed). Its message says what the sync did.
     if (deleted.length > 0) sayDeleted(store, deleted);
-    return { merged, deleted };
+    return finish(merged, deleted);
   }
 }
 
@@ -275,11 +297,49 @@ function falseRename(store: Store, upstream: string): boolean {
   });
 }
 
+/**
+ * The new places of the notes that one side deleted from notes/ while the other moved them to
+ * another scope. Read from the three trees, so no rename that git finds or misses changes it.
+ */
+function deletedAndMoved(store: Store, base: string, local: string, upstream: string): string[] {
+  const files = (rev: string) => new Set(run(store, "ls-tree", "-r", "-z", "--name-only", rev, "--", "notes", "trash").out.split("\0").filter(Boolean));
+  const read = (rev: string, path: string): Note | null => {
+    try {
+      return parseNote(`${run(store, "show", `${rev}:${path}`).out}\n`);
+    } catch {
+      return null;
+    }
+  };
+  const [was, here, there] = [files(base), files(local), files(upstream)];
+  // A note that both sides lack at its old path: one deleted it, or each moved it somewhere.
+  const gone = [...was].filter((path) => path.startsWith("notes/") && !here.has(path) && !there.has(path));
+  return gone.flatMap((old) => {
+    const note = read(base, old);
+    if (!note) return [];
+    const find = (rev: string, paths: Set<string>) => [...paths].filter((path) => basename(path) === basename(old) && read(rev, path)?.created === note.created);
+    const [mine, theirs] = [find(local, here), find(upstream, there)];
+    // The side with no copy at all deleted it. The other moved it when its copy is active.
+    const moved = mine.length === 0 ? theirs : theirs.length === 0 ? mine : [];
+    return moved.filter((path) => path.startsWith("notes/")).slice(0, 1);
+  });
+}
+
+/** The plan for a deleted note that the other side changed: it goes from `path` in notes/ to the trash, marked. */
+const deletePlan = (path: string, note: Note, now: Date, localWins: boolean): Plan => ({
+  keptPath: counterpart(path),
+  kept: { ...note, trashed_at: isoNow(now), deleted_with_edit: true },
+  other: null,
+  remove: path,
+  localWins,
+  deleted: true,
+});
+
+const deletedSubject = (ids: string[]) => `kb: sync: ${ids.join(" ")} deleted on one machine and changed on the other, so in the trash with the change`;
+
 /** Put what happened to the deleted notes first in the message of the last commit. */
 function sayDeleted(store: Store, ids: string[]): void {
   const before = run(store, "log", "-1", "--format=%B").out;
-  const subject = `kb: sync: ${ids.join(" ")} deleted on one machine and changed on the other, so in the trash with the change`;
-  run(store, ...identity(store), "commit", "--amend", "--only", "-q", "-m", subject, "-m", before);
+  run(store, ...identity(store), "commit", "--amend", "--only", "-q", "-m", deletedSubject(ids), "-m", before);
 }
 
 /** A machine with no git identity still keeps its history. */
@@ -349,7 +409,7 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
     // A file in the trash stays there. So does a note that one side restored while the other cleared
     // the trash: its base is the copy in the trash, and the delete was not of an active note.
     if (!file.startsWith("notes/") || base?.trashed_at || run(store, "cat-file", "-e", `:${moved}`).ok) return kept;
-    return { ...kept, keptPath: moved, kept: { ...present, trashed_at: isoNow(now), deleted_with_edit: true }, remove: file, deleted: true };
+    return deletePlan(file, present, now, kept.localWins);
   }
   if (movedNote.id !== present.id) return null;
   const at = movedNote.trashed_at ?? isoNow(now);
@@ -392,7 +452,7 @@ function readNote(path: string): Note | null {
  * Write what the plan says, and stage it. Returns the id of the copy in the trash, "" when the
  * plan made none, or null when git refuses.
  */
-function apply(store: Store, plan: Plan, file: string, now: Date, taken: Set<string>): string | null {
+function apply(store: Store, plan: Plan, now: Date, taken: Set<string>): string | null {
   const keptPath = join(store.home, plan.keptPath);
   writeAtomic(keptPath, serializeNote(plan.kept));
   store.track(keptPath);

@@ -431,4 +431,28 @@ describe("kb sync", () => {
     expect(syncNow(a).status).toBe("ok");
     expect(a.find("same")).toMatchObject({ trashed: false, body: "original" });
   });
+
+  const orders = ["the machine that moved it", "the machine that deleted it"];
+  for (const second of orders) {
+    test(`a deleted note that the other machine moved to another scope and rewrote does not come back, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+      syncNow(a);
+      syncNow(b);
+      expect(kb(a, ["delete", "same"]).code).toBe(0);
+      expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+      putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B") });
+      const [first, last] = second === orders[0] ? [a, b] : [b, a];
+      expect(syncNow(first).status).toBe("ok");
+      expect(syncNow(last)).toMatchObject({ status: "ok", deleted: ["same"] });
+      expect(sh(last.home, "git", "status", "--porcelain")).toBe("");
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes()).toEqual([]);
+        expect(store.find("same")).toMatchObject({ scope: "example/new", trashed: true, deleted_with_edit: true });
+        expect(store.find("same")!.body).toContain("Newer text from B");
+        expect(kb(store, ["status"]).stdout).toContain("kb restore same");
+      }
+    });
+  }
 });
