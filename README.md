@@ -172,12 +172,14 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   the agent for a sentence in its first reply. A session start gives the agent facts, and the
   work that only you can do is recorded as an item. A new session (a first start or a /clear)
   gets at most one line about kb, for example `kb: 2 things wait for you (kb status)`. The agent
-  may pass that one line on, and nothing more. The part that waits for you comes at most once
-  per day and checkout (a link to a directory is that directory). The part that kb did by itself
-  comes at every new session, once: each start takes the log from the end of the last start of
-  the same checkout, so two starts never count one action, and a start in another checkout
-  leaves the window alone. The first start of a checkout counts what kb did in the last week.
-  A start counts an action for good only when its output is written.
+  may pass that one line on, and add nothing to it. The check of old open work (the next item) is
+  the one exception: it is a second line, and the agent says what it did with that note. The part
+  that waits for you comes at most once per day and checkout (a link to a directory is that
+  directory). The part that kb did by itself comes at every new session, once: each start takes
+  the log from the end of the last start of the same checkout, so two starts never count one
+  action, and a start in another checkout leaves the window alone. The first start of a checkout
+  counts what kb did in the last week. A start counts an action for good only when its output is
+  written.
   A start that was killed first, that had no time left to wait for the lock (the hook has 5
   seconds), or whose line had no room for the action, gives it back, and the next start of the
   checkout counts it. A headless run, a subagent, a resume, a compaction and a fork get no
@@ -194,6 +196,22 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
   moved from (`kb scope move`). One item kind is one entry in `KINDS` in `hooks/status.ts`.
+- **The agent checks old open work.** Open work is closed only when a session sees that it is
+  done. So a new session (a first start or a /clear) that a person watches gets one more line when
+  an open-work note of the repo had no check for more than 14 days. Outside any repo, it is the
+  global open work. The line names the oldest such note. The agent checks it with git and `gh`,
+  then runs `kb verify`, updates its `Next:` line with `kb add`, or moves it to the trash with
+  `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The line says what done
+  means: its PR merged or closed and no step of `Next:` is left. An open PR, an unmerged branch or
+  a failing check is not done. The agent says what it did in one line. The hook itself runs no git
+  and no `gh`. A note that was handed out is not handed out again on that machine for 7 days. A
+  note that no person read is not handed out. A headless run, a subagent, a resume, a compaction
+  and a fork get no such line, and neither does a recovery run or an audit agent of kb. In T3
+  Code, only a thread that you start gets it. A thread that an agent made (a delegate, a subagent,
+  a thread started over MCP) gets none: kb reads `T3CODE_THREAD_ID`, and the id of such a thread
+  starts with `mcp:` or `thread:`. This depends on the format of T3's ids. One limit is accepted:
+  a `claude -p` that runs with your user settings from a thread of yours can still get the line,
+  because its entrypoint stays `t3-code`.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
@@ -796,7 +814,7 @@ Then two settings in `~/.claude/settings.json`:
 ```json
 {
   "autoMemoryEnabled": false,
-  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)"] }
+  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)", "Bash(kb verify *)", "Bash(kb trash --auto *)"] }
 }
 ```
 
@@ -807,8 +825,9 @@ Then two settings in `~/.claude/settings.json`:
   read in `.state/memory-backup/<day>/` of the store, and the report says where. A copy goes with the trash:
   the next kb command clears the copies that are older than `trashDays` (30). `scripts/move-auto-memory.sh` also saves every memory folder to a tar file
   that only you can read.
-- The allow rules let the agent read and save notes with no question. The session start and the
-  hooks tell it to run these commands. The skills allow their own commands. Without the rules, the
+- The allow rules let the agent read, save and check notes with no question. The session start and the
+  hooks tell it to run these commands. `kb trash --auto` moves a note to the trash only, and
+  `kb restore` takes it back. The skills allow their own commands. Without the rules, the
   default permission mode asks before each one.
 
 With auto-update on for the marketplace, each machine follows the default branch. The plugin
