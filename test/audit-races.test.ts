@@ -1,12 +1,12 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
-import { moveScope, tidyTrash, updateNote } from "../cli/write.ts";
+import { deleteNotes, moveScope, tidyTrash, updateNote } from "../cli/write.ts";
 import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
 
 const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
@@ -282,5 +282,35 @@ describe("an edit while an Apply writes", () => {
     expect(String(edit)).toContain("another kb command holds the store");
     expect(store.find("b")!.body).toBe("the audit's body of b");
     expect(readAll(store).global!.receipts).toHaveLength(1);
+  });
+
+  test("a note deleted while an Apply writes does not come back from the Apply's plan", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "the audit's body of a" }, { id: "b", action: "trash", why: "x" }, { id: "c", action: "trash", why: "x" }] }, GLOBAL);
+    const other = new Store(store.home);
+    other.gitLockWaitMs = 50;
+    const track = store.track.bind(store);
+    let deleted: unknown = "not run";
+    store.track = (path: string) => {
+      track(path);
+      if (deleted !== "not run") return;
+      // Once a is written: kb delete in another process, and a delete by hand that takes no lock.
+      try {
+        deleted = deleteNotes(other, ["b"]);
+      } catch (error) {
+        deleted = error;
+      }
+      rmSync(store.find("c")!.path);
+    };
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }, { id: "b", action: "trash" }, { id: "c", action: "trash" }] });
+    // kb delete waited for the lock and said so. The Apply trashed b as planned, and the next delete takes it.
+    expect(String(deleted)).toContain("holds the store's lock");
+    expect(store.find("b")?.trashed).toBe(true);
+    expect(deleteNotes(store, ["b"])).toEqual(["b"]);
+    // c went while the Apply wrote: it stays gone, and the receipt and the result leave it out.
+    expect(store.find("c")).toBeUndefined();
+    expect(result.trashed).toEqual(["b"]);
+    expect(result.skipped).toEqual([{ id: "c", why: expect.stringContaining("changed while") }]);
+    expect(lastReceipt(readAudit(store, "global"))!.notes.map((note) => note.id)).toEqual(["a", "b"]);
   });
 });

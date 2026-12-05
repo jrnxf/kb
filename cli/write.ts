@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
-import { dropExpiredReceipts, heldInTrash } from "./audit.ts";
+import { dropExpiredReceipts, heldInTrash, underLock } from "./audit.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -282,12 +282,20 @@ export function moveNotes(store: Store, ids: string[], toTrash: boolean): string
   return moved;
 }
 
-function removeNotes(store: Store, notes: StoredNote[], message: string): string[] {
-  for (const note of notes) store.remove(note);
-  const deleted = notes.map((n) => n.id);
-  afterWrite(store, message);
-  logWrites(store, "delete", deleted);
-  return deleted;
+/**
+ * Remove the notes that `find` gives, for good. The lookup and the removal run under the store's lock:
+ * an Apply that holds it writes from a plan of the notes, and would put back a file that went in between.
+ */
+function removeNotes(store: Store, find: () => StoredNote[], message: (notes: StoredNote[]) => string): string[] {
+  return underLock(store, "delete notes", () => {
+    const notes = find();
+    if (notes.length === 0) return [];
+    for (const note of notes) store.remove(note);
+    const deleted = notes.map((n) => n.id);
+    afterWrite(store, message(notes));
+    logWrites(store, "delete", deleted);
+    return deleted;
+  });
 }
 
 /**
@@ -295,15 +303,20 @@ function removeNotes(store: Store, notes: StoredNote[], message: string): string
  * finished work, which goes to the trash. Every id is checked before the first file goes.
  */
 export function deleteNotes(store: Store, ids: string[]): string[] {
-  const notes = [...new Set(ids)].map((id) => requireNote(store, id));
-  return removeNotes(store, notes, `kb: delete ${notes.map((n) => n.id).join(" ")}`);
+  return removeNotes(
+    store,
+    () => [...new Set(ids)].map((id) => requireNote(store, id)),
+    (notes) => `kb: delete ${notes.map((n) => n.id).join(" ")}`,
+  );
 }
 
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
-  const notes = store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope);
-  if (notes.length === 0) return [];
-  return removeNotes(store, notes, scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`);
+  return removeNotes(
+    store,
+    () => store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope),
+    (notes) => (scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`),
+  );
 }
 
 // ---- a project: every note of one repo scope ----
@@ -430,9 +443,11 @@ function pruneEmpty(dir: string, root: string): void {
 
 /** Remove every note of a project for good, active and in the trash. Only when the user wants the project gone now. */
 export function deleteProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const notes = [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
-  return removeNotes(store, notes, `kb: delete the project ${scope} (${notes.length})`).sort();
+  const find = () => {
+    requireProject(store, scope);
+    return [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
+  };
+  return removeNotes(store, find, (notes) => `kb: delete the project ${scope} (${notes.length})`).sort();
 }
 
 const DAY_MS = 86_400_000;
@@ -468,7 +483,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
       store.withGitLock(() => {
         const held = heldInTrash(store);
         const going = expired.filter((note) => !held.has(note.id));
-        return going.length > 0 ? removeNotes(store, going, `kb: clear ${going.length} from the trash after ${days} days: ${going.map((n) => n.id).join(" ")}`) : [];
+        return removeNotes(store, () => going, (notes) => `kb: clear ${notes.length} from the trash after ${days} days: ${notes.map((n) => n.id).join(" ")}`);
       }) ?? [];
   }
   if (cleared.length === 0 && stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");

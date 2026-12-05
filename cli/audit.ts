@@ -230,6 +230,27 @@ export function refuseGitBusy(store: Store, what: string): void {
   if (busy) throw new KbError(`cannot ${what}: git has an operation in progress in the store (${busy}). Finish or abort it, then try again.`);
 }
 
+/** True when the file at `path` holds these base64 bytes. A file that is gone holds none. */
+function sameBytes(path: string, bytes: string): boolean {
+  try {
+    return readFileSync(path).toString("base64") === bytes;
+  } catch {
+    return false;
+  }
+}
+
+/** Take the notes that the Apply did not write out of its result, and list each note that changed under it as skipped. */
+function leaveOut(result: AuditResult, changed: string[], unwritten: Set<string>): void {
+  const out = (id: string) => unwritten.has(id);
+  result.rewritten = result.rewritten.filter((id) => !out(id));
+  result.merged = result.merged.filter((each) => !out(each.kept)).map((each) => ({ ...each, trashed: each.trashed.filter((id) => !out(id)) }));
+  result.trashed = result.trashed.filter((id) => !out(id));
+  result.kept = result.kept.filter((id) => !out(id));
+  result.checked = result.checked.filter((id) => !out(id));
+  result.promoted = result.promoted?.filter((id) => !out(id));
+  result.skipped = [...(result.skipped ?? []), ...changed.map((id) => ({ id, why: "it changed while kb applied the audit, so it stays as it is now" }))];
+}
+
 /** Run `fn` under the store's git lock, or stop when another kb command holds it for the whole wait. */
 export function underLock<T>(store: Store, what: string, fn: () => T): T {
   const box: { value?: T } = {};
@@ -621,11 +642,19 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   // A pick that changes no byte (a checked keep in the second of the last check) is no change.
   const rel = (path: string) => relative(store.home, path);
   const notes: AppliedNote[] = [];
+  // The pick of each changed note, so a note that changes under the Apply stops the rest of its pick too.
+  const pickOf = new Map<AppliedNote, (typeof plan)[number]>();
+  let current: (typeof plan)[number];
   const add = (was: StoredNote, after: NoteFile) => {
     const before = { path: rel(was.path), bytes: readFileSync(was.path).toString("base64") };
-    if (before.path !== after.path || before.bytes !== after.bytes) notes.push({ id: was.id, before, after });
+    if (before.path !== after.path || before.bytes !== after.bytes) {
+      const each = { id: was.id, before, after };
+      notes.push(each);
+      pickOf.set(each, current);
+    }
   };
-  for (const { written, leaving } of plan) {
+  for (current of plan) {
+    const { written, leaving } = current;
     const bytes = (note: Note) => Buffer.from(serializeNote(note)).toString("base64");
     for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
     for (const note of leaving) {
@@ -721,7 +750,21 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);
     }
-    for (const { before, after } of notes) {
+    // A kb command waits for the lock, but a writer outside kb (an editor, a delete by hand) does not.
+    // Right before each write the note must still be the file the plan read. Else its change stays,
+    // and so does every other note of its pick: a merge trashes no note when the note that keeps it all changed.
+    const stopped = new Set<(typeof plan)[number]>();
+    const changed: string[] = [];
+    const wrote: AppliedNote[] = [];
+    for (const each of notes) {
+      const { before, after } = each;
+      const pick = pickOf.get(each)!;
+      if (stopped.has(pick)) continue;
+      if (!sameBytes(join(store.home, before.path), before.bytes)) {
+        stopped.add(pick);
+        changed.push(each.id);
+        continue;
+      }
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
       writeAtomic(join(store.home, after.path), bytesOf(after));
       store.track(join(store.home, after.path));
@@ -729,6 +772,11 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
         rmSync(join(store.home, before.path), { force: true });
         store.track(join(store.home, before.path));
       }
+      wrote.push(each);
+    }
+    if (changed.length > 0) {
+      applied.notes = wrote;
+      leaveOut(result, changed, new Set(notes.filter((each) => !wrote.includes(each)).map((each) => each.id)));
     }
     afterWrite(store, `kb: ${auto ? "apply the weekly audit" : "apply the audit"} of ${scope}\n\nkb-apply: ${applied.id}`);
     receipts[at] = applied;
