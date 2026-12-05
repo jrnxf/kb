@@ -221,6 +221,19 @@ describe("the automatic recovery", () => {
     }
   });
 
+  // A write of a record that crashed leaves a file that no sweep reads as a record.
+  test("a later run removes the old file of a record write that crashed, and not a new one", () => {
+    const store = tempStore();
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    const [old, fresh] = ["1-aaaa", "2-bbbb"].map((end) => store.statePath(`${RUN_FOLDERS}/kb-audit-x.json.tmp-${end}`));
+    for (const path of [old!, fresh!]) writeFileSync(path, "{");
+    const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+    utimesSync(old!, hoursAgo, hoursAgo);
+    sweepFolders(store);
+    expect(existsSync(old!)).toBe(false);
+    expect(existsSync(fresh!)).toBe(true);
+  });
+
   // A helper that hangs must not hold its session, or the runner, for ever.
   test("the runner ends its own helper after the time of a run, and the helper has a turn limit", async () => {
     const store = tempStore();

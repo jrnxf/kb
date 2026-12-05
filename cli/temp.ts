@@ -9,7 +9,7 @@
 // agent ever runs with a folder that no record holds.
 
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { type Store, writeAtomic } from "./store.ts";
@@ -70,16 +70,22 @@ export function trackFolder(store: Store, dir: string): { group(group: number): 
   };
 }
 
-/** Remove each folder whose starter or agent group has ended, and its record. */
+/** A write of a record that crashed leaves its file next to it. After this time no write still owns it. */
+const LEFT_WRITE_MS = 60 * 60_000;
+
+/** Remove each folder whose starter or agent group has ended, and its record. Remove old files of crashed writes too. */
 export function sweepFolders(store: Store): void {
   let names: string[];
   try {
-    names = readdirSync(store.statePath(RUN_FOLDERS)).filter((name) => name.endsWith(".json"));
+    names = readdirSync(store.statePath(RUN_FOLDERS));
   } catch {
     return;
   }
   for (const name of names) {
     const path = store.statePath(join(RUN_FOLDERS, name));
+    // The name that writeAtomic gives its file before the rename.
+    if (name.includes(".json.tmp-")) removeOld(path, LEFT_WRITE_MS);
+    if (!name.endsWith(".json")) continue;
     let record: FolderRecord;
     try {
       record = JSON.parse(readFileSync(path, "utf8")) as FolderRecord;
@@ -90,6 +96,15 @@ export function sweepFolders(store: Store): void {
     if (typeof holder !== "number" || typeof record.dir !== "string" || lives(holder)) continue;
     removeLeftDir(record.dir, record.nonce);
     if (!existsSync(record.dir)) rmSync(path, { force: true });
+  }
+}
+
+/** Remove the file when its last change is older than `age`. */
+function removeOld(path: string, age: number): void {
+  try {
+    if (Date.now() - statSync(path).mtimeMs > age) rmSync(path, { force: true });
+  } catch {
+    // gone already: another sweep took it
   }
 }
 
