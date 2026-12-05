@@ -206,7 +206,7 @@ function anchorChecks(existing: StoredNote, given: Record<string, unknown>, repo
   const anchors = "anchors" in given ? given.anchors : existing.anchors;
   // In the repo of the note, the check saw the files: their hashes go with it.
   const hashes = repo.scope === existing.scope && repo.root ? checkedHashes(anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
-  return { anchors: anchorsOf(existing, given), commit, hashes, ...(now && hashes ? { head: now } : {}) };
+  return { anchors: anchorsOf(existing, given), commit, hashes, ...(now ? { head: now } : {}) };
 }
 
 /** The fields of a note that hold what it says and when it loads. */
