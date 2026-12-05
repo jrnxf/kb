@@ -175,12 +175,19 @@ export function recordInLedger(store: Store, session: string, entry: Omit<Ledger
 // --- The verdicts of a recovery ---
 
 /**
+ * The notes that a recovery of a session in `scope` may judge, by id with the title: the active
+ * notes of that repo and the global ones. A session can open a note of another repo, and a run
+ * that reads only this session must not flag it there.
+ */
+const judgeable = (store: Store, scope: string) => new Map(store.notes().filter((n) => n.scope === "global" || n.scope === scope).map((n) => [n.id, n.title]));
+
+/**
  * The notes that loaded in the session and that it gave no verdict on, as the log says: the ones a
  * live save judges (step 5 of the save skill). A body or a brief at a start, a `kb show` for a
  * task, and a trigger. An index line is no load, and a search names no note. Of a session that
- * saved and went on, only what loaded after the save. Only active notes.
+ * saved and went on, only what loaded after the save. Only what `judgeable` names.
  */
-export function loadedNotes(store: Store, mark: UnsavedSession): { id: string; title: string }[] {
+export function loadedNotes(store: Store, mark: UnsavedSession, scope: string): { id: string; title: string }[] {
   const events = readLog(store, { session: mark.session });
   const judged = new Set(events.flatMap((e) => (e.ev === "verdict" ? [e.note] : [])));
   const from = mark.since ? Date.parse(mark.since) : 0;
@@ -189,9 +196,9 @@ export function loadedNotes(store: Store, mark: UnsavedSession): { id: string; t
       .filter((e) => !(Date.parse(e.t) < from))
       .flatMap((e) => (e.ev === "fire" || (e.ev === "show" && e.why === "task" && !e.trashed) ? [e.note] : e.ev === "start" ? [...(e.bodies ?? []), ...(e.briefs ?? [])] : [])),
   );
-  const active = new Map(store.notes().map((n) => [n.id, n.title]));
+  const own = judgeable(store, scope);
   return [...ids].flatMap((id) => {
-    const title = active.get(id);
+    const title = own.get(id);
     return title === undefined || judged.has(id) ? [] : [{ id, title }];
   });
 }
@@ -201,16 +208,22 @@ export function loadedNotes(store: Store, mark: UnsavedSession): { id: string; t
  * session before it is in the log, so the undo takes it back. The log has it in the session that
  * was read and at its end, never at today: a "wrong" of an old text does not count against a note
  * that was checked since. A "helped" here confirms no note: only a live session or a person does.
+ * Returns how many it recorded.
  */
-export function recordRecoveryVerdicts(store: Store, mark: UnsavedSession, run: string, scope: string, verdicts: { id: string; verdict: Verdict }[]): void {
-  if (verdicts.length === 0) return;
-  withLedgerLock(store, () => {
+export function recordRecoveryVerdicts(store: Store, mark: UnsavedSession, run: string, scope: string, verdicts: { id: string; verdict: Verdict }[]): number {
+  if (verdicts.length === 0) return 0;
+  return withLedgerLock(store, () => {
+    // Checked again: a note can move to another repo, or to the trash, while the run works.
+    const own = judgeable(store, scope);
+    const given = verdicts.filter((v) => own.has(v.id));
+    if (given.length === 0) return 0;
     const ledger = readLedger(store, mark.session) ?? { session: mark.session, entries: [] };
-    ledger.verdicts = [...(ledger.verdicts ?? []), ...verdicts.map((v) => ({ ...v, run, ended: mark.ended, scope }))];
+    ledger.verdicts = [...(ledger.verdicts ?? []), ...given.map((v) => ({ ...v, run, ended: mark.ended, scope }))];
     delete ledger.undone;
     writeAtomic(sessionFile(store, LEDGERS, mark.session), `${JSON.stringify(ledger, null, 2)}\n`);
-    const events = verdicts.map((v) => ({ ev: "verdict" as const, note: v.id, verdict: v.verdict, session: mark.session, scope, recovery: run }));
+    const events = given.map((v) => ({ ev: "verdict" as const, note: v.id, verdict: v.verdict, session: mark.session, scope, recovery: run }));
     if (!recordVerdicts(store, events, new Date(mark.ended))) throw new KbError("kb could not write its log");
+    return given.length;
   });
 }
 

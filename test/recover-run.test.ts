@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { judgments, readLog, summarize } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
+import { CLAIM_MS, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
@@ -417,6 +417,33 @@ describe("the verdicts of a recovery", () => {
     expect([undo.code, undo.stdout]).toEqual([0, expect.stringContaining("took back the verdicts on: held, false")]);
     expect(counted()).toMatchObject({ held: [0, 0], false: [0, 0], judged: [1, 0] });
     expect(judgments(store).get("false")).toBeUndefined();
+  });
+
+  // A session can open a note of another repo. A run reads only this session, so it must not flag that note there.
+  test("judges only the notes of the recovered repo and the global ones", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    const [here, there] = ["github.com/example/here", "github.com/example/there"];
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z", here);
+    putNote(store, { id: "own", scope: here });
+    putNote(store, { id: "everywhere" });
+    putNote(store, { id: "foreign", scope: there });
+    for (const note of ["own", "everywhere", "foreign"]) logAt(store, "2026-01-05T09:00:00Z", { ev: "show", session: "s1", note, why: "task" });
+    const copy = join(tempDir(), "conversation.md");
+    Object.assign(process.env, { FAKE_RECOVER: "judge", FAKE_ID: "own", FAKE_COPY: copy, FAKE_HELPED: "[]", FAKE_WRONG: '["own","everywhere","foreign"]' });
+    try {
+      await runRecovery(store, { cwd: dir, by: "now" });
+    } finally {
+      for (const name of ["FAKE_COPY", "FAKE_HELPED", "FAKE_WRONG"]) delete process.env[name];
+    }
+    expect(readFileSync(copy, "utf8")).not.toContain("foreign |");
+    const judged = () => readLog(store, { session: "s1" }).flatMap((e) => (e.ev === "verdict" ? [e.note] : []));
+    expect(judged()).toEqual(["own", "everywhere"]);
+
+    // The scope is checked again at the record: a note can move while the run works.
+    const mark = { session: "s2", transcript: "", cwd: dir, ended: "2026-01-05T10:00:00Z" };
+    expect(recordRecoveryVerdicts(store, mark, "run-2", here, [{ id: "foreign", verdict: "wrong" }])).toBe(0);
+    expect(readLog(store, { session: "s2" })).toEqual([]);
   });
 });
 

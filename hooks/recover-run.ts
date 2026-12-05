@@ -354,7 +354,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     let outcome: { answer: RunAnswer } | { error: string };
     let loaded: { id: string; title: string }[] = [];
     try {
-      loaded = loadedNotes(store, mark);
+      loaded = loadedNotes(store, mark, place.scope ?? "global");
       const text = conversationOf(store, mark, { least: true, loaded }).text;
       // A new private folder holds the one conversation, so the run can read nothing of another session.
       dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
@@ -397,8 +397,7 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
       // After the save, so a session that stays unsaved gets its verdicts from the run that saves it.
       const verdicts = verdictsOf(answer, loaded);
       try {
-        recordRecoveryVerdicts(store, mark, run, place.scope ?? "global", verdicts);
-        judged = verdicts.length;
+        judged = recordRecoveryVerdicts(store, mark, run, place.scope ?? "global", verdicts);
       } catch (error) {
         // The session is saved. A verdict is not worth a second run.
         if (!(error instanceof KbError)) throw error;
