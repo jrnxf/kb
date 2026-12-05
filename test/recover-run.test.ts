@@ -470,6 +470,16 @@ describe("the verdicts of a recovery", () => {
     undoRecovery(store, "s1");
     expect(listed()).toEqual(["noted"]);
   });
+
+  // A recovery verdict has the time of the session end, and a live verdict can have that second too.
+  test("taking a verdict back keeps a live verdict of the same second", () => {
+    const store = tempStore();
+    const at = "2026-01-05T10:00:00Z";
+    logAt(store, at, { ev: "verdict", session: "s1", note: "noted", verdict: "helped" });
+    logAt(store, at, { ev: "verdict", session: "s1", note: "noted", verdict: "wrong", recovery: "run-1" });
+    logAt(store, at, { ev: "unverdict", session: "s1", note: "noted", verdict: "wrong", recovery: "run-1" });
+    expect(summarize(readLog(store)).notes.map((n) => n.verdicts)).toEqual([{ helped: 1, "not-needed": 0, wrong: 0 }]);
+  });
 });
 
 describe("the undo of a recovery", () => {
