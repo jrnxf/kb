@@ -450,6 +450,22 @@ export function deleteTrashed(store: Store, id: string): string[] {
   );
 }
 
+/**
+ * Write a new note and commit it, in one hold of the store's lock: a sync that commits in between would take the
+ * file as its own. `before` runs under the lock before the write, as the list of a recovery. An id that another
+ * kb command saved since kb chose it is refused, and nothing is written.
+ */
+export function createNote(store: Store, note: Note, { before, from, shown = [] }: { before?: () => void; from?: string; shown?: string[] } = {}): string {
+  return underLock(store, `add ${note.id}`, () => {
+    if (store.find(note.id)) throw new KbError(`another kb command saved a note with the id ${note.id} a moment ago. Nothing was written. Run kb add again.`);
+    before?.();
+    const path = store.writeNote(note);
+    afterWrite(store, `kb: add ${note.id}`);
+    logWrites(store, "add", [note.id], shown, from);
+    return path;
+  });
+}
+
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
   return removeNotes(

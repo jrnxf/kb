@@ -8,7 +8,7 @@ import { recordInLedger, sha256, undoRecovery } from "../cli/recovery.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { readLog } from "../cli/log.ts";
 import { Store, type StoredNote } from "../cli/store.ts";
-import { checkedHashes, confirmNotes, moveNotes, moveScope, recordVerdict, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
+import { checkedHashes, confirmNotes, createNote, moveNotes, moveScope, recordVerdict, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
 import { machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const SCOPE = "example.com/team/app";
@@ -173,6 +173,20 @@ describe("a verdict and a new note while another kb command holds the lock", () 
     });
     expect(readLog(store).filter((event) => event.ev === "verdict")).toEqual([]);
     expect(store.find("n")!.unconfirmed).toBe(true);
+  });
+
+  test("kb add commits its new note itself, and no sync takes it", () => {
+    const { store, other } = setup();
+    // A sync of another process commits every change in the store, just after the write.
+    const writeNote = store.writeNote.bind(store);
+    store.writeNote = (...args) => {
+      const path = writeNote(...args);
+      other.commit("kb: sync", { all: true });
+      return path;
+    };
+    const { path: _path, trashed: _trashed, ...note } = store.find("n")!;
+    const path = createNote(store, { ...note, id: "m", title: "Another note" });
+    expect(sh(store.home, "git", "log", "--format=%s", "--", path.slice(store.home.length + 1))).toBe("kb: add m");
   });
 });
 

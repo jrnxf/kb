@@ -30,7 +30,7 @@ import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, i
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, recordVerdict, trashProject, updateNote, verifyNotes, NewerNoteError } from "./write.ts";
+import { asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, createNote, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, recordVerdict, trashProject, updateNote, verifyNotes, NewerNoteError } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -478,10 +478,7 @@ function addNote(store: Store, args: Args, text: string): Output {
   }
 
   // The hash of the exact bytes, so the undo trashes the note only while nobody changed it.
-  recovered(note.id, "created", { sha256: sha256(serializeNote(note)) });
-  const path = store.writeNote(note);
-  afterWrite(store, `kb: add ${note.id}`);
-  logWrites(store, "add", [note.id], shown, from);
+  const path = createNote(store, note, { before: () => recovered(note.id, "created", { sha256: sha256(serializeNote(note)) }), from, shown });
   // The note is new, so the trash takes it back and loses nothing.
   const undo = auto && !mark ? logDid(store, `Saved the new note "${note.title}" by itself.`, `kb trash ${note.id}`) : [];
   const where = noRepo ? [`${noRepoWhy(looked)}, so the note is global: it loads in every repo. That is right for a fact of every repo. For a fact of one repo, trash this note and run kb add inside the repo, or pass --repo <its directory>. Pass "scope": "global" to save a global note with no warning.`] : [];
