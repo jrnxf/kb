@@ -451,8 +451,6 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   const days = store.config().trashDays;
   const expired: StoredNote[] = [];
   let stamped = 0;
-  // A note that an unfinished Apply or undo needs stays until an undo finishes it.
-  const held = heldInTrash(store);
   for (const note of store.notes({ trashed: true })) {
     if (!note.trashed_at) {
       const { path, trashed: _trashed, ...rest } = note;
@@ -460,11 +458,20 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
       store.track(path);
       stamped++;
     // A conflict copy waits for the user: it holds an edit that no machine kept.
-    } else if (!note.conflict_of && !held.has(note.path) && clearsAt(note.trashed_at, days) <= now) expired.push(note);
+    } else if (!note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
   }
   let cleared: string[] = [];
-  if (expired.length > 0) cleared = removeNotes(store, expired, `kb: clear ${expired.length} from the trash after ${days} days: ${expired.map((n) => n.id).join(" ")}`);
-  else if (stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
+  if (expired.length > 0) {
+    // A note that an unfinished Apply or undo needs stays until an undo finishes it. The check and the delete hold the
+    // lock that an Apply holds from its receipt to its last write, so no Apply starts to need a note in between.
+    cleared =
+      store.withGitLock(() => {
+        const held = heldInTrash(store);
+        const going = expired.filter((note) => !held.has(note.id));
+        return going.length > 0 ? removeNotes(store, going, `kb: clear ${going.length} from the trash after ${days} days: ${going.map((n) => n.id).join(" ")}`) : [];
+      }) ?? [];
+  }
+  if (cleared.length === 0 && stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
   try {
     pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
     pruneVersions(store, days, Date.parse(now)); // so do the old texts that `kb revert` takes

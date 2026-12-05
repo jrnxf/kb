@@ -145,11 +145,13 @@ const unfinished = (applied: Applied) => applied.pending === true || applied.lef
  */
 const expired = (store: Store, applied: Applied) => !unfinished(applied) && Date.parse(applied.at) < Date.now() - store.config().trashDays * DAY_MS;
 
-/** The trash files of the unfinished receipts, as full paths. The trash keeps them until an undo finishes the receipt. */
+/**
+ * The ids of the notes of the unfinished receipts. The trash keeps every file of such a note until an undo finishes the
+ * receipt, by its id: a rename or a sync may give the only copy that the undo can restore another path.
+ */
 export function heldInTrash(store: Store): Set<string> {
   const held = new Set<string>();
-  for (const audit of Object.values(readAll(store)))
-    for (const applied of audit.receipts ?? []) if (unfinished(applied)) for (const note of applied.notes) for (const file of [note.before, note.after]) held.add(join(store.home, file.path));
+  for (const audit of Object.values(readAll(store))) for (const applied of audit.receipts ?? []) if (unfinished(applied)) for (const note of applied.notes) held.add(note.id);
   return held;
 }
 

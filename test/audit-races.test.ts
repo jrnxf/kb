@@ -1,11 +1,11 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
 import type { RepoInfo } from "../cli/scope.ts";
-import { Store } from "../cli/store.ts";
+import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { moveScope, tidyTrash, updateNote } from "../cli/write.ts";
 import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
 
@@ -133,7 +133,23 @@ describe("an audit page or an undo that is out of date", () => {
     all.global.receipts[0] = { ...all.global.receipts[0], pending: true, at: daysAgo(40) };
     writeFileSync(path, JSON.stringify(all));
 
-    tidyTrash(store, new Date(Date.now() + 40 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    // A rename keeps the bytes: the trash file is still the only copy that the undo can restore.
+    const trashed = store.find("b")!.path;
+    renameSync(trashed, join(dirname(trashed), "renamed.md"));
+    const later = new Date(Date.now() + 40 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    // An Apply holds the lock from its receipt to its last write: the trash waits for it, and clears nothing.
+    const lock = store.statePath("git-lock");
+    const token = takeLock(lock)!;
+    const other = new Store(store.home);
+    other.gitLockWaitMs = 50;
+    all.global.receipts[0].pending = undefined;
+    writeFileSync(path, JSON.stringify(all));
+    expect(tidyTrash(other, later)).toEqual([]);
+    dropLock(lock, token);
+    all.global.receipts[0].pending = true;
+    writeFileSync(path, JSON.stringify(all));
+
+    tidyTrash(store, later);
     expect(lastReceipt(readAudit(store, "global"))?.pending).toBe(true);
     expect(JSON.parse(readFileSync(path, "utf8")).global.receipts).toHaveLength(1);
     expect(store.find("b")?.trashed).toBe(true);
