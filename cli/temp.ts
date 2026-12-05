@@ -38,7 +38,7 @@ interface FolderRecord {
 }
 
 /** Signal 0 sends nothing: it only asks. A negative number asks for a process group. */
-const lives = (pid: number) => {
+export const lives = (pid: number) => {
   try {
     process.kill(pid, 0);
     return true;

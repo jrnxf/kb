@@ -11,9 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAudit } from "./audit.ts";
 import { KbError } from "./note.ts";
-import { type Store, writeAtomic } from "./store.ts";
+import { type Store, withLock, writeAtomic } from "./store.ts";
 import { NO_SYNC_ENV } from "./sync.ts";
-import { AUDIT_TMP, GATE, openGate, sweepFolders, trackFolder } from "./temp.ts";
+import { AUDIT_TMP, GATE, lives, openGate, sweepFolders, trackFolder } from "./temp.ts";
 import type { AuditRunState } from "./wire.ts";
 import { nowIso } from "./write.ts";
 
@@ -29,6 +29,8 @@ export const BASE_ENV = "KB_AUDIT_BASE";
 export const READ_FILE = "audit-auto-read.json";
 
 const RUNS = "audit-runs.json";
+/** One start at a time in a store, from the read of the run records to their write. */
+export const LAUNCH_LOCK = "audit-launch-lock";
 const PLUGIN = join(import.meta.dir, "..");
 const BASH = "/bin/bash";
 
@@ -53,14 +55,12 @@ export function readJson<T>(store: Store, name: string): Record<string, T> {
   }
 }
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
+/**
+ * The agent of the run still works: its shell wrote no exit code, and a process of its group lives.
+ * The group, not the shell alone: an agent whose shell died goes on. The pid of a dead shell that a
+ * new process got leads no group, so it does not count.
+ */
+const working = (run: Run) => !existsSync(run.exit) && lives(-run.pid);
 
 /** The last lines of the agent's output: what it said when it stopped. */
 function tail(path: string, lines = 12): string {
@@ -146,7 +146,7 @@ export function runState(store: Store, scope: string): AuditRunState | undefined
   try {
     code = Number(readFileSync(run.exit, "utf8").trim());
   } catch {
-    if (alive(run.pid)) return { ...base, status: "running" };
+    if (lives(-run.pid)) return { ...base, status: "running" };
   }
   // An agent that ends with no proposal found nothing to change only when it says so in its last
   // line. A run that was denied its tools also ends with code 0, so the code alone says nothing.
@@ -319,13 +319,21 @@ export function startRun(store: Store, scope: string, root?: string): AuditRunSt
  * process and ends it at its time limit. The run folder is made here and removed when the agent ends.
  * The shell waits at a gate until the folder record and the run record name its process group, so no
  * agent runs that a later command cannot find. When a record cannot be written, no agent runs.
+ * One start at a time holds LAUNCH_LOCK, so no start replaces the record of a run that another one made.
  */
 export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: Agent; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
+  store.ensure();
+  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto), { waitMs: 10_000, staleMs: 60_000 });
+  if (!done) throw new KbError("another command is starting an audit. Run this one again.");
+  return done;
+}
+
+function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun): ReturnType<typeof launch> {
   const now = runState(store, scope);
   const notice = costNotice(store);
-  if (now?.status === "running") return { state: { ...now, notice } };
-  store.ensure();
+  // A run record is replaced only when its agent works no more, also after the agent saved a proposal.
+  if (now && (now.status === "running" || working(readJson<Run>(store, RUNS)[scope]!))) return { state: { ...now, notice } };
   // The shell removes the run folder when the agent ends. A run whose processes all ended with no
   // cleanup leaves it, and the sweep removes it. While one process of its group lives, it stays.
   sweepFolders(store);
