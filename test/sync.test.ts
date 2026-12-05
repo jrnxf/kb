@@ -404,6 +404,21 @@ describe("kb sync", () => {
     expect(a.notes({ trashed: true }).map((n) => `${n.scope}/${n.id}`)).toEqual(["example/new/same-conflict"]);
   });
 
+  test("a change to a deleted note never goes into a new note that git reads as its new name", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    expect(kb(b, ["delete", "same"]).code).toBe(0);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    syncNow(b);
+    expect(syncNow(a)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(a.find("other")!.body).not.toContain("A line that A added.");
+    expect(a.find("same")).toMatchObject({ trashed: true });
+    expect(a.find("same")!.body).toContain("A line that A added.");
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });

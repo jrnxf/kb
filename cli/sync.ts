@@ -216,8 +216,10 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     // The squash is the one change to undo: it left the tree as it was.
     if (squashed) run(store, "reset", "-q", "--soft", before);
   };
+  // Without renames, a move shows as a removed and an added file, which planFile reads too.
+  const renames = falseRename(store, upstream) ? ["-X", "no-renames"] : [];
   for (;;) {
-    const step = run(store, "rebase", "-q", "--autostash", upstream);
+    const step = run(store, "rebase", "-q", "--autostash", ...renames, upstream);
     if (step.ok) return { merged: [], deleted: [] };
     const files = run(store, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
     if (files.length === 0) {
@@ -256,6 +258,21 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
     if (deleted.length > 0) sayDeleted(store, deleted);
     return { merged, deleted };
   }
+}
+
+/**
+ * True when git reads a note that one side removed, and another note that it added, as one renamed
+ * file. A rebase would then write the other side's change of the removed note into the other note.
+ * A note keeps its id, and so its file name, wherever it moves.
+ */
+function falseRename(store: Store, upstream: string): boolean {
+  const base = run(store, "merge-base", "HEAD", upstream).out;
+  if (!base) return false;
+  return [upstream, "HEAD"].some((side) => {
+    // Three fields for each rename: the score, the old path and the new one.
+    const fields = run(store, "diff", "--name-status", "-z", "--find-renames", "--diff-filter=R", base, side, "--", "notes", "trash").out.split("\0").filter(Boolean);
+    return fields.some((from, i) => i % 3 === 1 && basename(from) !== basename(fields[i + 1]!));
+  });
 }
 
 /** Put what happened to the deleted notes first in the message of the last commit. */
