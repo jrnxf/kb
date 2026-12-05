@@ -550,6 +550,33 @@ describe("kb sync", () => {
     expect(b.find("same")!.body).toBe("edited on A");
   });
 
+  /** A deleted "same" it. B moved it to another scope and rewrote it. A has synced. */
+  function deletedAgainstMoved(): { a: Store; b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    expect(kb(a, ["delete", "same"]).code).toBe(0);
+    expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+    putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B") });
+    b.commit("rewrite", { all: true });
+    syncNow(a);
+    return { a, b };
+  }
+
+  test("a file in the place of the trash copy is never written over, also after a sync committed it", () => {
+    const { b } = deletedAgainstMoved();
+    const place = join(b.home, "trash/example/new/same.md");
+    mkdirSync(join(b.home, "trash/example/new"), { recursive: true });
+    writeFileSync(place, "only copy");
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain("a file is at");
+    expect(readFileSync(place, "utf8")).toBe("only copy");
+    rmSync(place);
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });

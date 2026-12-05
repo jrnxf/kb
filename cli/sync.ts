@@ -115,7 +115,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
       const rebase = store.withGitLock(() => rebaseOnto(store, `${remote}/${branch}`, now));
       // A write that holds the lock for a long time is not a conflict: nothing is wrong, and the next sync tries again.
       if (!rebase) return { status: "busy", detail: "a write holds the store's git lock" };
-      if ("blocked" in rebase) return fail("error", `a file that git does not track is at ${short(store)}/${rebase.blocked}, where this sync must write a note. Move it away, then run \`kb sync\`.`);
+      if ("blocked" in rebase) return fail("error", `a file is at ${short(store)}/${rebase.blocked}, on this machine or on the remote, where this sync must write a note. Move it away there, then run \`kb sync\`.`);
       if ("files" in rebase) {
         const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
         return { ...result, files: rebase.files };
@@ -215,8 +215,9 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const before = run(store, "rev-parse", "HEAD").out;
   const base = run(store, "merge-base", "HEAD", upstream).out;
   const moves = base ? deletedAndMoved(store, base, before, upstream) : [];
-  // Looked at before anything changes. The conflict path looks again for each file that it writes.
-  const held = moves.map(counterpart).find((path) => occupied(store, path));
+  // A move to the trash takes only an empty place, here and on the remote. A file that git has counts
+  // too: the sync commits every stray file before it comes here. Looked at before anything changes.
+  const held = moves.map(counterpart).find((path) => existsSync(join(store.home, path)) || run(store, "cat-file", "-e", `${upstream}:${path}`).ok);
   if (held) return { blocked: held };
   let squashed = false;
   // The files that the resolver wrote where there was none. A failed sync must leave none behind.
@@ -496,7 +497,7 @@ const occupied = (store: Store, path: string) => existsSync(join(store.home, pat
 
 /**
  * Write what the plan says, and stage it. `copy` is the id of the copy in the trash, or "" when the
- * plan made none. `blocked` is a place that holds a file git does not have: then nothing is written.
+ * plan made none. `blocked` is a place where a file would be written over: then nothing is written.
  * Null when git refuses. Each file that is new goes into `made`.
  */
 function apply(store: Store, plan: Plan, now: Date, taken: Set<string>, made: string[]): { copy: string } | { blocked: string } | null {
@@ -509,7 +510,8 @@ function apply(store: Store, plan: Plan, now: Date, taken: Set<string>, made: st
     const copyPath = relative(store.home, store.notePath({ scope: plan.other.scope, id: copy }, true));
     writes.push([copyPath, { ...outOfTrash(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }]);
   }
-  const blocked = writes.map(([path]) => path).find((path) => occupied(store, path));
+  // The first write is the note itself, whose file can be there. A copy takes a new name.
+  const blocked = writes.map(([path]) => path).find((path, i) => (i === 0 ? occupied(store, path) : existsSync(join(store.home, path))));
   if (blocked) return { blocked };
   for (const [path, note] of writes) {
     const full = join(store.home, path);
