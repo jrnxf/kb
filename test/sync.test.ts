@@ -356,4 +356,64 @@ describe("kb sync", () => {
     expect(b.find("same")).toMatchObject({ trashed: true, body: "edit from B" });
     expect(b.notes().map((n) => n.id)).not.toContain("same");
   });
+
+  for (const second of ["the machine that changed it", "the machine that deleted it"]) {
+    test(`a note that one machine deleted and the other changed goes to the trash with the change, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: "original" });
+      syncNow(a);
+      syncNow(b);
+      putNote(a, { id: "same", body: "edit from A" });
+      expect(kb(b, ["delete", "same"]).code).toBe(0);
+      const [first, last] = second === "the machine that changed it" ? [b, a] : [a, b];
+      expect(syncNow(first).status).toBe("ok");
+      const before = Date.now() - 1000;
+      const result = syncNow(last);
+      expect(result).toMatchObject({ status: "ok", deleted: ["same"] });
+      expect(result.detail).toContain("`kb restore same` brings it back.");
+      expect(sh(last.home, "git", "log", "-1", "--format=%s")).toBe("kb: sync: same deleted on one machine and changed on the other, so in the trash with the change");
+      expect(sh(last.home, "git", "status", "--porcelain")).toBe("");
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes()).toEqual([]);
+        expect(store.find("same")).toMatchObject({ trashed: true, body: "edit from A" });
+        // The 30 days of the trash start at the sync.
+        expect(Date.parse(store.find("same")!.trashed_at!)).toBeGreaterThanOrEqual(before);
+        const items = kb(store, ["status", "--json"]).json.items;
+        expect(items.map((item: { command: string }) => item.command)).toContain("kb restore same");
+      }
+      expect(kb(a, ["restore", "same"]).code).toBe(0);
+      expect(a.find("same")).toMatchObject({ trashed: false, body: "edit from A" });
+      expect(a.find("same")!.deleted_with_edit).toBeUndefined();
+      expect(kb(a, ["status"]).stdout).not.toContain("kb restore same");
+    });
+  }
+
+  test("a note that one machine moved to another scope and rewrote is no delete: the change goes to the new scope", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+    putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B"), last_verified: "2026-03-01T00:00:00Z" });
+    putNote(a, { id: "same", scope: "example/old", body: lines("Fresh text from A"), last_verified: "2026-02-01T00:00:00Z" });
+    syncNow(b);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.notes().map((n) => `${n.scope}/${n.id}`)).toEqual(["example/new/same"]);
+    expect(a.find("same")!.body).toContain("Newer text from B");
+    expect(a.notes({ trashed: true }).map((n) => `${n.scope}/${n.id}`)).toEqual(["example/new/same-conflict"]);
+  });
+
+  test("a note that one machine restored while the other emptied the trash stays restored", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: "original" });
+    expect(kb(a, ["trash", "same"]).code).toBe(0);
+    syncNow(a);
+    syncNow(b);
+    expect(kb(b, ["empty-trash"]).code).toBe(0);
+    syncNow(b);
+    expect(kb(a, ["restore", "same"]).code).toBe(0);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: false, body: "original" });
+  });
 });
