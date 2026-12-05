@@ -25,10 +25,10 @@ function seeded() {
   return { store, repo };
 }
 
-function start(home: string, cwd: string, o: { source?: string; agent?: string; entrypoint?: string } = {}): string {
+function start(home: string, cwd: string, o: { source?: string; agent?: string; entrypoint?: string; env?: Record<string, string> } = {}): string {
   const r = Bun.spawnSync([HOOK], {
     cwd: plain(),
-    env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_CODE_ENTRYPOINT: o.entrypoint ?? "cli", KB_HOME: home },
+    env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_CODE_ENTRYPOINT: o.entrypoint ?? "cli", KB_HOME: home, ...o.env },
     stdin: Buffer.from(JSON.stringify({ session_id: "s", cwd, hook_event_name: "SessionStart", source: o.source ?? "startup", ...(o.agent ? { agent_id: o.agent } : {}) })),
     stdout: "pipe",
     stderr: "pipe",
@@ -67,6 +67,8 @@ describe("the check of old open work at a session start", () => {
     ["a resume", { source: "resume" }],
     ["a compaction", { source: "compact" }],
     ["a fork", { source: "fork" }],
+    ["a T3 Code thread that an agent made over MCP", { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "mcp:3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }],
+    ["a T3 Code subagent thread", { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "thread:3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }],
   ] as const) {
     test(`${name} gets no line and marks no note, which a new start of a person then gets`, () => {
       const { store, repo } = seeded();
@@ -74,6 +76,11 @@ describe("the check of old open work at a session start", () => {
       expect(asked(start(store.home, repo))).toEqual(["old"]);
     });
   }
+
+  test("a T3 Code thread that the user starts gets the line", () => {
+    const { store, repo } = seeded();
+    expect(asked(start(store.home, repo, { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }))).toEqual(["old"]);
+  });
 
   test("a line with no room in the output leaves its note due", () => {
     const { store } = seeded();

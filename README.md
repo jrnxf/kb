@@ -201,7 +201,12 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The agent says what it
   did in one line. The hook itself runs no git and no `gh`. A note that was handed out is not
   handed out again on that machine for 7 days. A note that no person read is not handed out.
-  A headless run, a subagent, a resume, a compaction and a fork get no such line.
+  A headless run, a subagent, a resume, a compaction and a fork get no such line. In T3 Code, only
+  a thread that you start gets it. A thread that an agent made (a delegate, a subagent, a thread
+  started over MCP) gets none: kb reads `T3CODE_THREAD_ID`, and the id of such a thread starts with
+  `mcp:` or `thread:`. This depends on the format of T3's ids. One limit is accepted: a `claude -p`
+  that runs with your user settings from a thread of yours can still get the line, because its
+  entrypoint stays `t3-code`.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.

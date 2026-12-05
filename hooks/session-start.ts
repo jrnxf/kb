@@ -19,7 +19,7 @@ import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { startRecovery, wanted } from "./recover-run.ts";
 import { dueScope, startAutoAudit } from "./audit-auto.ts";
-import { handOutCheck } from "./open-work-check.ts";
+import { agentMadeT3Thread, handOutCheck } from "./open-work-check.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
 import { workAfter } from "./transcript.ts";
 
@@ -141,9 +141,10 @@ try {
   }
   // False when the digest line had no room for what it counted. Read before more lines are added.
   const countedFits = didItems === 0 || output !== head;
-  // At the new start of a session a person watches, the agent checks one old open-work note. The
-  // line comes last, so it never takes the room of the notes or of the digest line.
-  if (fresh && store.exists()) {
+  // At the new start of a session a person watches, the agent checks one old open-work note. In T3
+  // Code that is a thread the user started. The line comes last, so it never takes the room of the
+  // notes or of the digest line.
+  if (fresh && store.exists() && !agentMadeT3Thread()) {
     try {
       const check = handOutCheck(store, repo.scope, OUTPUT_LIMIT - output.length - 2);
       if (check) output = `${output}\n${check}\n`;
