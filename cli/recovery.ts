@@ -1,7 +1,7 @@
 // What a recovery of a past session leaves on this machine, in the state folder. A recovery saves
 // the knowledge of a session that ended with no /kb:save: a session start runs one by itself
 // (hooks/recover-run.ts), and /kb:recover runs one when the user types it.
-// - recovered/<session>.json: the notes it wrote, so `kb trash --recovered-from` takes it back.
+// - recovered/<session>.json: the notes it wrote and the verdicts it gave, so `kb trash --recovered-from` takes it back.
 // - recover-claims/<session>.json: the claim of the runner whose helper works on the session now.
 // - recover-attempts/<session>.json: the attempts of the automatic run on one mark, and its last error.
 // - recover-rules/<session>.json: the rules it found, which wait for the user's yes.
@@ -11,11 +11,12 @@
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { logEvent } from "./log.ts";
+import { type Verdict, logEvent, readLog } from "./log.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
 import { ATTEMPTS, CLAIMS, type UnsavedSession, isDir, isLive, markSaved, putBack, sameTime, sessionFile, takeMark, unsavedSession, worthSize } from "./session.ts";
+import { recordVerdicts } from "./stale.ts";
 import { type Store, withLock, writeAtomic } from "./store.ts";
 import { isoTime, moveNotes, nowIso, revertChange } from "./write.ts";
 
@@ -52,7 +53,9 @@ const RUN_COMMANDS = ["add", "search", "show", "help", "--help", "-h"];
  * - no `--repo`: kb takes the checkout of the old session from RECOVER_REPO_ENV, so the run names
  *   no path outside its folder;
  * - `kb add` writes only for this session (`--recovered-from`, so each note is unconfirmed and on
- *   the undo list) and reads its JSON only from a file in the run's folder, never stdin.
+ *   the undo list) and reads its JSON only from a file in the run's folder, never stdin;
+ * - `kb show` and `kb search` read as a check: a run that reads a note to judge it is no use of it.
+ * The run gives no verdict by itself: it names them in its answer, and its runner records them.
  * `kb show` prints no changed lines in a run (cmdShow): a diff of the repo can hold a secret.
  * It sets the repo flag to that checkout.
  */
@@ -65,6 +68,7 @@ export function checkRunCommand(command: string | undefined, flags: Map<string, 
   const repo = process.env[RECOVER_REPO_ENV];
   // With the checkout gone, the run's folder is no repo, so its notes are global or name their scope.
   flags.set("repo", repo || process.env[RECOVER_DIR_ENV] || ".");
+  if (command === "show" || command === "search") flags.set("check", true);
   if (command !== "add") return;
   const session = process.env[RECOVER_SESSION_ENV];
   if (!session || flags.get("recovered-from") !== session) throw new KbError(`an automatic recovery writes with \`--recovered-from ${session ?? "<session>"}\`, the session it recovers.`);
@@ -117,9 +121,23 @@ export interface LedgerEntry {
   done?: true;
 }
 
+/** A verdict that a recovery gave on a note that loaded in the session. */
+export interface LedgerVerdict {
+  id: string;
+  verdict: Verdict;
+  /** The automatic run that gave it. */
+  run: string;
+  /** The time and the scope that the log has for it, so the undo can name the same line. */
+  ended: string;
+  scope: string;
+  /** Taken back by `kb trash --recovered-from`. */
+  done?: true;
+}
+
 export interface Ledger {
   session: string;
   entries: LedgerEntry[];
+  verdicts?: LedgerVerdict[];
   /** When `kb trash --recovered-from` took back every entry. */
   undone?: string;
 }
@@ -154,8 +172,52 @@ export function recordInLedger(store: Store, session: string, entry: Omit<Ledger
   writeAtomic(sessionFile(store, LEDGERS, session), `${JSON.stringify(ledger, null, 2)}\n`);
 }
 
+// --- The verdicts of a recovery ---
+
+/**
+ * The notes that loaded in the session and that it gave no verdict on, as the log says: the ones a
+ * live save judges (step 5 of the save skill). A body or a brief at a start, a `kb show` for a
+ * task, and a trigger. An index line is no load, and a search names no note. Of a session that
+ * saved and went on, only what loaded after the save. Only active notes.
+ */
+export function loadedNotes(store: Store, mark: UnsavedSession): { id: string; title: string }[] {
+  const events = readLog(store, { session: mark.session });
+  const judged = new Set(events.flatMap((e) => (e.ev === "verdict" ? [e.note] : [])));
+  const from = mark.since ? Date.parse(mark.since) : 0;
+  const ids = new Set(
+    events
+      .filter((e) => !(Date.parse(e.t) < from))
+      .flatMap((e) => (e.ev === "fire" || (e.ev === "show" && e.why === "task" && !e.trashed) ? [e.note] : e.ev === "start" ? [...(e.bodies ?? []), ...(e.briefs ?? [])] : [])),
+  );
+  const active = new Map(store.notes().map((n) => [n.id, n.title]));
+  return [...ids].flatMap((id) => {
+    const title = active.get(id);
+    return title === undefined || judged.has(id) ? [] : [{ id, title }];
+  });
+}
+
+/**
+ * Record the verdicts of a recovery, with the code of `kb verdict`. Each is on the list of the
+ * session before it is in the log, so the undo takes it back. The log has it in the session that
+ * was read and at its end, never at today: a "wrong" of an old text does not count against a note
+ * that was checked since. A "helped" here confirms no note: only a live session or a person does.
+ */
+export function recordRecoveryVerdicts(store: Store, mark: UnsavedSession, run: string, scope: string, verdicts: { id: string; verdict: Verdict }[]): void {
+  if (verdicts.length === 0) return;
+  withLedgerLock(store, () => {
+    const ledger = readLedger(store, mark.session) ?? { session: mark.session, entries: [] };
+    ledger.verdicts = [...(ledger.verdicts ?? []), ...verdicts.map((v) => ({ ...v, run, ended: mark.ended, scope }))];
+    delete ledger.undone;
+    writeAtomic(sessionFile(store, LEDGERS, mark.session), `${JSON.stringify(ledger, null, 2)}\n`);
+    const events = verdicts.map((v) => ({ ev: "verdict" as const, note: v.id, verdict: v.verdict, session: mark.session, scope, recovery: run }));
+    if (!recordVerdicts(store, events, new Date(mark.ended))) throw new KbError("kb could not write its log");
+  });
+}
+
 export interface Undo {
   session: string;
+  /** The notes whose verdict of the recovery was taken back now. */
+  unjudged: string[];
   trashed: string[];
   reverted: string[];
   /** Taken back before, by an earlier run of the command. */
@@ -168,7 +230,8 @@ export interface Undo {
 const keptNew = (id: string) => `${id} changed after the recovery wrote it (an edit, a confirm or a later write), so kb keeps it. \`kb show ${id}\` prints it, and \`kb trash ${id}\` trashes it.`;
 
 /**
- * Take back what the recovery of one session wrote, and nothing else: each note it created goes to
+ * Take back what the recovery of one session wrote, and nothing else: each verdict it gave stops
+ * counting, each note it created goes to
  * the trash, and each note it updated gets its old text back through `kb revert`, the newest first.
  * A new note goes to the trash only while its file holds the exact bytes that the recovery wrote.
  * So a note that it created and then updated gets the text of the create back first, then goes to
@@ -183,13 +246,25 @@ export function undoRecovery(store: Store, session: string): Undo {
 
 function undoUnlocked(store: Store, session: string): Undo {
   const ledger = readLedger(store, session);
-  if (!ledger || ledger.entries.length === 0) {
+  if (!ledger || (ledger.entries.length === 0 && !ledger.verdicts?.length)) {
     const days = store.config().trashDays;
-    throw new KbError(`no recovery of session ${session} is on record on this machine. Either no recovery of it wrote a note, or its list went after ${days} days (trashDays). Nothing changed.`);
+    throw new KbError(`no recovery of session ${session} is on record on this machine. Either no recovery of it wrote a note or gave a verdict, or its list went after ${days} days (trashDays). Nothing changed.`);
   }
-  const result: Undo = { session, trashed: [], reverted: [], before: [], refused: [] };
+  const result: Undo = { session, unjudged: [], trashed: [], reverted: [], before: [], refused: [] };
   const created = new Set(ledger.entries.filter((e) => e.change === "created").map((e) => e.id));
   const save = () => writeAtomic(sessionFile(store, LEDGERS, session), `${JSON.stringify(ledger, null, 2)}\n`);
+  for (const given of ledger.verdicts ?? []) {
+    if (given.done) continue;
+    const { id: note, verdict, run: recovery, scope } = given;
+    // A log that fails keeps the entry, so a second run tries it again.
+    if (!recordVerdicts(store, [{ ev: "unverdict", note, verdict, session, scope, recovery }], new Date(given.ended))) {
+      result.refused.push({ id: note, why: `kb could not write its log, so the verdict on ${note} stays` });
+      continue;
+    }
+    given.done = true;
+    result.unjudged.push(note);
+    save();
+  }
   for (const entry of [...ledger.entries].reverse()) {
     if (entry.done) {
       if (!result.before.includes(entry.id)) result.before.push(entry.id);
@@ -228,7 +303,7 @@ function undoUnlocked(store: Store, session: string): Undo {
     }
     save();
   }
-  if (ledger.entries.every((e) => e.done)) ledger.undone ??= nowIso();
+  if ([...ledger.entries, ...(ledger.verdicts ?? [])].every((e) => e.done)) ledger.undone ??= nowIso();
   save();
   return result;
 }

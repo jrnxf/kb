@@ -89,7 +89,13 @@ export type LogEvent = Who &
     | { ev: "write"; note: string; op: WriteOp; from?: string; neighbors?: string[] }
     /** `kb add` wrote nothing and showed these close notes. The next write of the session says what the writer did. */
     | { ev: "neighbors"; title: string; neighbors: string[] }
-    | { ev: "verdict"; note: string; verdict: Verdict }
+    /**
+     * `recovery`: an automatic recovery gave it, and this is the id of its run. `session` is then the
+     * past session that it read, and the time is the end of that session. It confirms no note.
+     */
+    | { ev: "verdict"; note: string; verdict: Verdict; recovery?: string }
+    /** The undo of a recovery took back its verdict. It has the session and the time of that verdict. */
+    | { ev: "unverdict"; note: string; verdict: Verdict; recovery: string }
     | { ev: "checkpoint" }
     /**
      * A session ended. `reason` is the word of the harness: clear, other, and so on. `checkpoint`
@@ -417,19 +423,24 @@ type Raw = { t: string; ev: string } & Record<string, unknown>;
  * The verdicts that count, in time order. A session that gives its verdicts twice, or corrects
  * one, still judged each note once: its last verdict counts, with the time of that verdict. A
  * subagent judges for itself. A verdict with no session cannot be matched to one, so the same
- * verdict on the same note on the same day counts once.
+ * verdict on the same note on the same day counts once. An `unverdict` takes away the verdict
+ * of its recovery, and no other one.
  */
 function finalVerdicts(events: Logged[]): { note: string; verdict: Verdict; t: string }[] {
-  const last = new Map<string, { note: string; verdict: Verdict; t: string }>();
+  const last = new Map<string, { note: string; verdict: Verdict; t: string; recovery: string | null }>();
   for (const event of events as Raw[]) {
-    const note = event.ev === "verdict" ? text(event.note) : null;
+    const note = event.ev === "verdict" || event.ev === "unverdict" ? text(event.note) : null;
     if (!note || !VERDICTS.includes(event.verdict as Verdict)) continue;
     const verdict = event.verdict as Verdict;
     const session = text(event.session);
     const key = session ? `${session}\n${text(event.agent) ?? ""}\n${note}` : `\n${note}\n${verdict}\n${event.t.slice(0, 10)}`;
+    if (event.ev === "unverdict") {
+      if (last.get(key)?.recovery === text(event.recovery)) last.delete(key);
+      continue;
+    }
     // A later verdict takes the place of the first one in time order too.
     last.delete(key);
-    last.set(key, { note, verdict, t: event.t });
+    last.set(key, { note, verdict, t: event.t, recovery: text(event.recovery) });
   }
   return [...last.values()];
 }

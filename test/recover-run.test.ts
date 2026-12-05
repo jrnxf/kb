@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readLog } from "../cli/log.ts";
+import { judgments, readLog, summarize } from "../cli/log.ts";
 import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
-import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { ROOT, kb, logAt, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const FAKE = join(ROOT, "test", "fixtures", "fake-recover-agent.sh");
 const HOOK = join(ROOT, "hooks", "session-start.ts");
@@ -365,6 +365,58 @@ describe("the automatic recovery", () => {
     process.env.FAKE_RECOVER = "save";
     expect((await runRecovery(store, { cwd: dir, by: "now" })).map((d) => [d.session, d.saved])).toEqual([["s1", true]]);
     expect(readLog(store).some((e) => e.ev === "unsaved" && e.session === "s1")).toBe(true);
+  });
+});
+
+describe("the verdicts of a recovery", () => {
+  // Without them, a session that ended with no save says nothing of the notes it got. And a run
+  // that read the conversation with nobody there must not confirm a note that no person read.
+  test("judges the notes that loaded in the old session, confirms none, and the undo takes the verdicts back", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    const ended = "2026-01-05T10:00:00Z";
+    lost(store, "s1", dir, ended);
+    putNote(store, { id: "held", title: "The build needs the flag", unconfirmed: true });
+    putNote(store, { id: "false", title: "The tests run with no database" });
+    putNote(store, { id: "unsure", title: "The release has two steps" });
+    putNote(store, { id: "judged", title: "The log is in the temp folder" });
+    putNote(store, { id: "indexed", title: "Only a line of the index" });
+    const at = "2026-01-05T09:00:00Z";
+    logAt(store, at, { ev: "start", source: "startup", session: "s1", bodies: [], briefs: ["unsure"], index: ["indexed"], hidden: [], chars: { fixed: 0, index: 0, bodies: 0, total: 0 } });
+    logAt(store, at, { ev: "fire", session: "s1", kind: "cmd", form: "body", note: "held", tool: "Bash", match: "bun run build" });
+    logAt(store, at, { ev: "show", session: "s1", note: "false", why: "task" });
+    logAt(store, at, { ev: "show", session: "s1", note: "judged", why: "task" });
+    logAt(store, at, { ev: "verdict", session: "s1", note: "judged", verdict: "helped" });
+
+    const copy = join(tempDir(), "conversation.md");
+    // The answer also names a note that did not load and one with a verdict already: neither gets one.
+    Object.assign(process.env, { FAKE_RECOVER: "judge", FAKE_ID: "held", FAKE_COPY: copy, FAKE_HELPED: '["held","indexed"]', FAKE_WRONG: '["false","judged"]' });
+    try {
+      expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([expect.objectContaining({ session: "s1", saved: true, notes: 0 })]);
+    } finally {
+      for (const name of ["FAKE_COPY", "FAKE_HELPED", "FAKE_WRONG"]) delete process.env[name];
+    }
+    const text = readFileSync(copy, "utf8");
+    expect(text).toContain("held | The build needs the flag");
+    expect(text).toContain("unsure | The release has two steps");
+    expect(text).not.toContain("Only a line of the index");
+    expect(text).not.toContain("The log is in the temp folder");
+
+    const given = () => readLog(store, { session: "s1" }).flatMap((e) => (e.ev === "verdict" && e.recovery ? [[e.note, e.verdict, e.t]] : []));
+    expect(given()).toEqual([["held", "helped", ended], ["false", "wrong", ended]]);
+    expect(store.find("held")!.unconfirmed).toBe(true);
+    // The read of the run is a check, not a use of the note.
+    expect(readLog(store).flatMap((e) => (e.ev === "show" && e.session !== "s1" ? [e.why] : []))).toEqual(["check"]);
+    const counted = () => Object.fromEntries(summarize(readLog(store)).notes.map((n) => [n.id, [n.verdicts.helped, n.verdicts.wrong]]));
+    expect(counted()).toMatchObject({ held: [1, 0], false: [0, 1], unsure: [0, 0], judged: [1, 0], indexed: [0, 0] });
+    expect(judgments(store).get("false")?.wrong).toBe(ended);
+    const did = readLog(store).flatMap((e) => (e.ev === "did" ? [[e.kind, e.command]] : []));
+    expect(did).toEqual([["recover-verdicts", "kb trash --recovered-from s1"]]);
+
+    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    expect([undo.code, undo.stdout]).toEqual([0, expect.stringContaining("took back the verdicts on: held, false")]);
+    expect(counted()).toMatchObject({ held: [0, 0], false: [0, 0], judged: [1, 0] });
+    expect(judgments(store).get("false")).toBeUndefined();
   });
 });
 
