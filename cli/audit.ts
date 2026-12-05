@@ -110,8 +110,8 @@ export interface Applied {
   /**
    * The rules that the Apply added to an instruction file, which the store's git does not hold. Each has only its lines,
    * their neighbours and the notes it holds. `written` is set once the file is written: before that, a rule in the file may be the user's.
+   * `reused` names the notes whose rule the file held already, not from kb: the undo then knows the file of each one.
    */
-  /** `reused` names the notes whose rule the file held already, not from kb: the undo then knows the file of each one. */
   instructions?: { name: string; path: string; created?: true; written?: true; splices: Splice[]; reused?: string[] };
   /** Set by `kb audit undo` when it is done. A second undo then has nothing to take back. */
   undone?: AuditUndone;
@@ -145,8 +145,20 @@ const readRaw = (store: Store): Record<string, Stored> => {
   return all;
 };
 
-const isReceipt = (value: unknown): value is Applied =>
-  value !== null && typeof value === "object" && typeof (value as Applied).id === "string" && typeof (value as Applied).at === "string" && Array.isArray((value as Applied).notes);
+const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
+const isFile = (value: unknown): value is NoteFile => isObject(value) && typeof value.path === "string" && typeof value.bytes === "string";
+const isSplice = (value: unknown): value is Splice =>
+  isObject(value) && isStrings(value.inserted) && [value.rule, value.notes].every((each) => each === undefined || isStrings(each)) && [value.above, value.below].every((each) => each === undefined || typeof each === "string");
+
+/** A receipt that an undo and the trash can read in full. Any other record reads as no receipt. */
+const isReceipt = (value: unknown): value is Applied => {
+  if (!isObject(value) || typeof value.id !== "string" || typeof value.at !== "string" || !Array.isArray(value.notes)) return false;
+  if (!value.notes.every((note) => isObject(note) && typeof note.id === "string" && isFile(note.before) && isFile(note.after))) return false;
+  const rules = value.instructions;
+  if (rules === undefined) return true;
+  return isObject(rules) && typeof rules.name === "string" && typeof rules.path === "string" && Array.isArray(rules.splices) && rules.splices.every(isSplice) && (rules.reused === undefined || isStrings(rules.reused));
+};
 
 /** An Apply that stopped half way, or an undo that could not finish: its receipt is the only way back. */
 const unfinished = (applied: Applied) => applied.pending === true || applied.left !== undefined;

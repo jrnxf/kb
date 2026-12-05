@@ -207,6 +207,23 @@ describe("kb audit undo", () => {
     expect(JSON.parse(readFileSync(path, "utf8")).global.receipts).toBeUndefined();
   });
 
+  test.each([
+    ["a null note", (r: any) => (r.notes = [null])],
+    ["a note with no file before it", (r: any) => delete r.notes[0].before],
+    ["splices that are no list", (r: any) => (r.instructions = { name: "CLAUDE.md", path: "/x", splices: null })],
+  ])("a pending receipt with %s reads as no receipt, so the trash and an undo go on", (_, damage) => {
+    const { store, picks } = setup();
+    applyAudit(store, "global", { picks });
+    const path = store.statePath("audits.json");
+    const all = JSON.parse(readFileSync(path, "utf8"));
+    all.global.receipts[0].pending = true;
+    damage(all.global.receipts[0]);
+    writeFileSync(path, JSON.stringify(all));
+    expect(lastReceipt(readAudit(store, "global"))).toBeUndefined();
+    expect(() => tidyTrash(store)).not.toThrow();
+    expect(undoAudit(store, "global").status).toBe("nothing");
+  });
+
   test("an Apply stops while the last Apply is pending, before any write, and the undo still works", () => {
     const { store, file, picks } = setup();
     const before = snapshot(store, file);
