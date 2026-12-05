@@ -171,19 +171,26 @@ const recoverRules: Kind = {
   },
 };
 
-/** The cards of an audit of this scope that wait for the user's picks: a proposal of the user, or the trash, merge and promote cards that the weekly run left. */
+/**
+ * The cards of an audit that wait for the user's picks: a proposal of the user, or the trash, merge and promote cards that the
+ * weekly run left. One line for this scope, and one for the global notes, which a session in a repo loads too.
+ */
 const auditOpen: Kind = {
   id: "audit-open",
   part: "wait",
   find({ store, repo }) {
-    const scope = repo.scope ?? "global";
-    const audit = readAudit(store, scope);
-    if (!audit || audit.result || !openAudits(store).includes(scope)) return [];
-    const n = audit.items.length;
-    const of = (action: string) => audit.items.filter((item) => item.action === action).length;
-    const kinds = [["trash", "trash", "trashes"], ["merge", "merge", "merges"], ["promote", "rule", "rules"]].flatMap(([action, word, words]) => (of(action!) > 0 ? [count(of(action!), word!, words)] : []));
-    const what = audit.weekly ? `${count(n, "card")} from the weekly audit ${n === 1 ? "waits" : "wait"} for your yes: ${kinds.join(", ")}.` : `The audit of ${scope} has ${count(n, "card")} that ${n === 1 ? "waits" : "wait"} for your picks.`;
-    return [{ kind: "audit-open", part: "wait", what, command: "kb audit (it prints the page link)" }];
+    const open = openAudits(store);
+    return [...new Set([repo.scope ?? "global", "global"])].flatMap((scope) => {
+      const audit = readAudit(store, scope);
+      if (!audit || audit.result || !open.includes(scope)) return [];
+      const n = audit.items.length;
+      const of = (action: string) => audit.items.filter((item) => item.action === action).length;
+      const kinds = [["trash", "trash", "trashes"], ["merge", "merge", "merges"], ["promote", "rule", "rules"]].flatMap(([action, word, words]) => (of(action!) > 0 ? [count(of(action!), word!, words)] : []));
+      const whose = scope === "global" && repo.scope ? " of the global notes" : "";
+      const what = audit.weekly ? `${count(n, "card")} from the weekly audit${whose} ${n === 1 ? "waits" : "wait"} for your yes: ${kinds.join(", ")}.` : `The audit of ${scope} has ${count(n, "card")} that ${n === 1 ? "waits" : "wait"} for your picks.`;
+      const command = whose ? "kb audit, run outside any repo (it prints the page link)" : "kb audit (it prints the page link)";
+      return [{ kind: "audit-open", part: "wait" as const, what, command }];
+    });
   },
 };
 

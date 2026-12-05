@@ -71,6 +71,9 @@ describe("the weekly audit", () => {
     ]);
     const status = kb(store, ["status"]).stdout;
     expect(status).toContain("3 cards from the weekly audit wait for your yes: 1 trash, 1 merge, 1 rule.");
+    // In a repo, the global cards still wait: a session there loads the global notes too.
+    const inRepo = kb(store, ["status"], { cwd: tempRepo({ remote: "https://example.com/team/app.git" }) }).stdout;
+    expect(inRepo).toContain("3 cards from the weekly audit of the global notes wait for your yes: 1 trash, 1 merge, 1 rule.");
     expect(sh(store.home, "git", "log", "-1", "--format=%B")).toContain(`kb-apply: ${id}`);
 
     // The id takes the run back from any directory, also from a repo of another scope.
