@@ -17,7 +17,7 @@
 //
 // One helper per session: the runner takes the claim of the session with an exclusive create
 // before the spawn (takeClaim). No process signals a process that it did not start: only the
-// runner that started a helper ends it, through its own handle, after RUN_MS. The helper also ends
+// runner that started a helper ends it, with its process group, after RUN_MS. The helper also ends
 // by itself at MAX_TURNS. A runner that dies leaves its helper to run until that turn limit, and
 // its claim blocks a second helper of that session until the claim is stale (CLAIM_MS).
 //
@@ -284,12 +284,21 @@ function isAnswer(value: unknown): value is RunAnswer {
 /** The helpers that run now. A runner that is stopped ends them through its own handles. */
 const helpers = new Set<Subprocess>();
 
+/** End the helper and each process that it started: they are its process group. */
+function endHelper(helper: Subprocess): void {
+  try {
+    process.kill(-helper.pid, "SIGKILL");
+  } catch {
+    // it ended already
+  }
+}
+
 /** One line for the log and for `kb status`: never more than 200 characters, and masked. */
 const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
 
 /**
  * Run the agent for one session in `dir`. `run` is the id of the run, `mark` and `place` the
- * session it recovers. The runner ends it after `runMs`, through its own handle. Returns its
+ * session it recovers. After `runMs` the runner ends its process group. Returns its
  * answer, or the error of a failed run.
  */
 async function runAgent(prompt: string, dir: string, folder: ReturnType<typeof trackFolder>, store: Store, run: string, token: string, mark: UnsavedSession, place: Place, runMs: number): Promise<{ answer: RunAnswer } | { error: string }> {
@@ -306,8 +315,6 @@ async function runAgent(prompt: string, dir: string, folder: ReturnType<typeof t
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: runMs,
-      killSignal: "SIGKILL",
       // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway. Its
       // value is the id of the run, which each list entry of the run keeps. With the session, the
       // folder and the checkout, it holds each `kb` command to the limits of the run (checkRunCommand).
@@ -331,7 +338,11 @@ async function runAgent(prompt: string, dir: string, folder: ReturnType<typeof t
     helpers.delete(child);
     return { error: oneLine(`claude did not start: ${error instanceof Error ? error.message : String(error)}`) };
   }
+  // Not the timeout of Bun.spawn: it ends the helper alone, and a process that the helper started
+  // would go on, hold the output open and keep the folder of the run.
+  const limit = setTimeout(() => endHelper(child), runMs);
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  clearTimeout(limit);
   helpers.delete(child);
   if (child.signalCode) return { error: performance.now() - begin >= runMs ? `the run was stopped after ${runMs / 60_000} minutes` : `the run ended on ${child.signalCode}` };
   let result: { is_error?: boolean; result?: string; subtype?: string; errors?: string[]; structured_output?: unknown } | null = null;
@@ -510,7 +521,7 @@ if (import.meta.main) {
   // turn limit, and its claim blocks a second helper of the session until the claim is stale.
   for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
     process.on(signal, () => {
-      for (const helper of helpers) helper.kill("SIGKILL");
+      for (const helper of helpers) endHelper(helper);
       process.exit(1);
     });
   }

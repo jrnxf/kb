@@ -242,6 +242,40 @@ describe("the automatic recovery", () => {
     expect(args[args.indexOf("--max-turns") + 1]).toBe(String(MAX_TURNS));
   }, 30_000);
 
+  // A process that the helper started would go on after the helper, and the folder of the run would stay.
+  test("the time limit and a stop of the runner end the processes that the helper started too", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const started: number[] = [];
+    const child = (pids: string) => {
+      const pid = Number(readFileSync(`${pids}.child`, "utf8").trim());
+      started.push(pid);
+      return pid;
+    };
+    const ended = async (pid: number) => {
+      for (let i = 0; i < 200 && runs(pid); i++) await Bun.sleep(25);
+      return !runs(pid);
+    };
+    const limit = join(tempDir(), "pids");
+    const stop = join(tempDir(), "pids");
+    Object.assign(process.env, { FAKE_RECOVER: "fork", FAKE_PIDS: limit, FAKE_SLEEP: "20" });
+    try {
+      await runRecovery(store, { cwd: dir, by: "now", runMs: 500 });
+      expect(await ended(child(limit))).toBe(true);
+      const env = { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_PIDS: stop };
+      const runner = Bun.spawn([process.execPath, join(ROOT, "hooks", "recover-run.ts"), "--cwd", dir], { env, stdout: "ignore", stderr: "ignore" });
+      for (let i = 0; i < 400 && !(existsSync(stop) && readFileSync(stop, "utf8")); i++) await Bun.sleep(25);
+      runner.kill("SIGTERM");
+      await runner.exited;
+      expect(await ended(child(stop))).toBe(true);
+    } finally {
+      for (const pid of started) if (runs(pid)) process.kill(pid, "SIGKILL");
+      delete process.env.FAKE_PIDS;
+      delete process.env.FAKE_SLEEP;
+    }
+  }, 30_000);
+
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
   test("a session whose folder and repo are gone starts no runner and waits in kb status", () => {
     const store = tempStore();

@@ -42,6 +42,12 @@ case "$FAKE_RECOVER" in
     pwd -P >> "$FAKE_PIDS.cwd"
     echo "$$" >> "$FAKE_PIDS"
     exec sleep "${FAKE_SLEEP:-5}" ;;
+  fork)
+    # A run that hangs, with a process of its own that goes on in the background.
+    sleep "${FAKE_SLEEP:-5}" > /dev/null 2>&1 &
+    echo "$!" >> "$FAKE_PIDS.child"
+    echo "$$" >> "$FAKE_PIDS"
+    exec sleep "${FAKE_SLEEP:-5}" ;;
   beside)
     # A /kb:recover of the same session writes while this run works, then this run fails.
     printf '%s' "{\"title\":\"A note of a recovery by hand\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Written beside the run.\"}" > "$PWD/hand.json"
