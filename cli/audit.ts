@@ -10,7 +10,7 @@ import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "nod
 import { join, relative, resolve } from "node:path";
 import type { AnchorHashes } from "./anchors.ts";
 import { budgetOf } from "./context.ts";
-import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
+import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions, type Written } from "./instructions.ts";
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
@@ -854,14 +854,20 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
         return new StaleApplyError(`${shortPath(rules.file.path)} changed while kb applied the audit of ${scope}. Nothing changed. Reload the page, and pick again.`);
       };
       if (rules.file.create ? present(rules.file.path) : readInstructions(rules.file) !== rules.original) throw stale();
-      let made: boolean;
+      let made: Written;
       try {
         made = writeInstructions(rules.file, rules.content);
       } catch (error) {
         takeBack();
         throw error;
       }
-      if (!made) throw stale();
+      if (made === "exists") throw stale();
+      if (made === "no-link") {
+        takeBack();
+        throw new StaleApplyError(
+          `kb could not create ${shortPath(rules.file.path)} here without risk to a file you save at the same time, because its folder takes no hard link. Nothing changed. Make the file yourself, or leave out the promote, and Apply again.`,
+        );
+      }
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);

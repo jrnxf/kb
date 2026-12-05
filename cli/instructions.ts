@@ -3,7 +3,7 @@
 // audit into the global file, a repo audit into the repo's own file.
 
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -96,51 +96,46 @@ export function checkWritable(file: InstructionsFile): void {
 }
 
 /**
- * Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes.
- * A file that kb creates is written only where no file is: false when one is there now.
+ * What a write did. "written": the file has the new text. "exists": a file is at the path of a create now, so kb left it.
+ * "no-link": the folder takes no hard link, so kb created no file.
  */
-export function writeInstructions(file: InstructionsFile, content: string): boolean {
-  if (!file.create) {
-    replaceFile(file.path, content);
-    return true;
-  }
-  // The whole text goes to a file next to it, which a hard link then puts at the path. The link fails where a file is.
-  // The text in that file also shows that the folder has room for it before the path gets a file.
-  const temp = join(dirname(file.path), `.${basename(file.path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
-  writeFileSync(temp, content, { flag: "wx" });
-  try {
-    linkSync(temp, file.path);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    return createWhole(file.path, Buffer.from(content));
-  } finally {
-    rmSync(temp, { force: true });
-  }
-}
+export type Written = "written" | "exists" | "no-link";
 
 /**
- * Create a file on a file system with no hard links: only where no file is, with the whole text, or no file at all. A write
- * that fails takes the new file away again. A process that ends between the create and the end of the write leaves a short file.
+ * Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes.
+ * A file that kb creates is written only where no file is, and only whole.
  */
-function createWhole(path: string, bytes: Buffer): boolean {
-  let fd: number;
-  try {
-    fd = openSync(path, "wx");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw error;
+export function writeInstructions(file: InstructionsFile, content: string): Written {
+  if (!file.create) {
+    replaceFile(file.path, content);
+    return "written";
   }
-  let open = true;
+  // The whole text goes to a file next to it, which a hard link then puts at the path. The link fails where a file is.
+  // Where a hard link fails for another reason, kb creates no file: any other create could leave a short file, or take away
+  // a file that the user saved at the same moment.
+  const temp = join(dirname(file.path), `.${basename(file.path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let made = false;
   try {
-    for (let at = 0; at < bytes.length; ) at += writeSync(fd, bytes, at, bytes.length - at);
-    open = false;
-    closeSync(fd);
-    return true;
-  } catch (error) {
-    if (open) closeSync(fd);
-    rmSync(path, { force: true });
-    throw error;
+    const fd = openSync(temp, "wx");
+    made = true;
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(temp, file.path);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EEXIST" ? "exists" : "no-link";
+    }
+    return "written";
+  } finally {
+    // Only this call's own file goes, also after a short write. A file left here is clutter, never a reason to take back a rule on disk.
+    if (made) {
+      try {
+        rmSync(temp, { force: true });
+      } catch {}
+    }
   }
 }
 

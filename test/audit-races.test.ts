@@ -398,50 +398,73 @@ describe("an edit while an Apply writes", () => {
     expect(lastReceipt(readAudit(store, scope))).toBeUndefined();
   });
 
-  test("a promote that creates CLAUDE.md where hard links fail and the disk fills part way leaves no CLAUDE.md and no receipt", () => {
+  /** A repo with no CLAUDE.md and the proposal to promote v into a new one. node:fs answers with `fake` while the Apply runs. */
+  const createWith = (fake: (real: typeof fs) => Partial<typeof fs>) => {
     const store = tempStore();
     sh(store.home, "git", "init", "-q", "-b", "main");
     machineConfig(store, { sync: false });
     const scope = "example.com/team/app";
     const root = tempRepo();
-    const target = join(root, "CLAUDE.md");
     putNote(store, { id: "v", scope, kind: "convention", body: "body of v" });
     proposeAudit(store, { items: [{ id: "v", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root, head: sh(root, "git", "rev-parse", "HEAD") } as unknown as RepoInfo);
-    // The file system has no hard links, and the disk is full after the first bytes of CLAUDE.md, by whichever call writes them.
     const real = { ...fs };
-    const full = () => Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-    let fd: number | undefined;
-    mock.module("node:fs", () => ({
-      ...real,
+    const apply = () => {
+      mock.module("node:fs", () => ({ ...real, ...fake(real) }));
+      try {
+        return applyAudit(store, scope, { picks: [{ id: "v", action: "promote" }] });
+      } finally {
+        mock.module("node:fs", () => real);
+      }
+    };
+    return { store, scope, root, apply };
+  };
+  const temps = (root: string) => fs.readdirSync(root).filter((name) => name.startsWith(".CLAUDE.md.kb-"));
+  const failure = (code: string) => Object.assign(new Error(`${code}: test`), { code });
+
+  test("a promote that creates CLAUDE.md where hard links fail creates no file and no receipt, and the promote waits with the reason", () => {
+    const { store, scope, root, apply } = createWith((real) => ({
       linkSync: (from: fs.PathLike, to: fs.PathLike) => {
-        if (to === target) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+        if (String(to).endsWith("/CLAUDE.md")) throw failure("EPERM");
         return real.linkSync(from, to);
       },
-      openSync: (path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
-        const opened = real.openSync(path, flags ?? "r", mode);
-        if (path === target) fd = opened;
-        return opened;
-      },
-      writeSync: (to: number, ...rest: unknown[]) => {
-        if (to !== fd) return (real.writeSync as (...args: unknown[]) => number)(to, ...rest);
-        if (real.statSync(target).size > 0) throw full();
-        return real.writeSync(to, Buffer.from("# Ru"));
-      },
-      writeFileSync: (path: fs.PathOrFileDescriptor, data: string, options?: fs.WriteFileOptions) => {
-        if (path !== target) return real.writeFileSync(path, data, options);
-        real.writeFileSync(path, data.slice(0, 4), options);
-        throw full();
+    }));
+    expect(apply).toThrow(/kb could not create .*CLAUDE\.md here without risk to a file you save at the same time/);
+    expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+    expect(temps(root)).toEqual([]);
+    expect(store.find("v")!.promoted_to).toBeUndefined();
+    const audit = readAudit(store, scope)!;
+    expect(audit.receipts).toBeUndefined();
+    expect(audit.result).toBeUndefined();
+    expect(audit.items).toEqual([expect.objectContaining({ id: "v", action: "promote" })]);
+  });
+
+  test("a promote whose new CLAUDE.md fills the disk part way leaves no file, no temp file and no receipt", () => {
+    const { store, scope, root, apply } = createWith((real) => ({
+      writeFileSync: (path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+        const temp = typeof path === "number" || String(path).includes(".CLAUDE.md.kb-");
+        if (!temp || !String(data).includes("Keep sentences short")) return real.writeFileSync(path, data, options);
+        real.writeFileSync(path, String(data).slice(0, 4), options);
+        throw failure("ENOSPC");
       },
     }));
-    try {
-      expect(() => applyAudit(store, scope, { picks: [{ id: "v", action: "promote" }] })).toThrow(/ENOSPC/);
-    } finally {
-      mock.module("node:fs", () => real);
-    }
-    expect(existsSync(target)).toBe(false);
-    expect(fs.readdirSync(root).filter((name) => name.includes("CLAUDE"))).toEqual([]);
-    expect(store.find("v")!.promoted_to).toBeUndefined();
+    expect(apply).toThrow(/ENOSPC/);
+    expect(existsSync(join(root, "CLAUDE.md"))).toBe(false);
+    expect(temps(root)).toEqual([]);
     expect(readAudit(store, scope)!.receipts).toBeUndefined();
+  });
+
+  test("a promote that created CLAUDE.md keeps its receipt when kb cannot remove the temp file", () => {
+    const { store, scope, root, apply } = createWith((real) => ({
+      rmSync: (path: fs.PathLike, options?: fs.RmOptions) => {
+        if (String(path).includes(".CLAUDE.md.kb-")) throw failure("EBUSY");
+        return real.rmSync(path, options);
+      },
+    }));
+    const result = apply();
+    expect(result.promoted).toEqual(["v"]);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).toContain("- Keep sentences short.");
+    expect(lastReceipt(readAudit(store, scope))!.id).toBe(result.applyId!);
+    expect(undoAudit(store, scope, result.applyId!)).toMatchObject({ status: "undone" });
   });
 
   test("a merge that stops part way keeps what it wrote and the user's edit, names both, and its undo takes the writes back", () => {
