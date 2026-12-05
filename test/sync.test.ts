@@ -1,10 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAuto, noteRevs, proposeAudit } from "../cli/audit.ts";
-import { undoAudit } from "../cli/audit-undo.ts";
 import { buildContext } from "../cli/context.ts";
-import type { RepoInfo } from "../cli/scope.ts";
 import { judgments, lastActivity } from "../cli/log.ts";
 import { findStale } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
@@ -358,31 +355,5 @@ describe("kb sync", () => {
     expect(syncNow(b).status).toBe("ok");
     expect(b.find("same")).toMatchObject({ trashed: true, body: "edit from B" });
     expect(b.notes().map((n) => n.id)).not.toContain("same");
-  });
-
-  test("a note that the weekly audit of one machine trashed and the other changed stays a note with the change, and kb status names it", () => {
-    const { a, b } = twoMachines();
-    putNote(a, { id: "same", body: "original" });
-    syncNow(a);
-    syncNow(b);
-    const global = { scope: null, root: null, head: null } as unknown as RepoInfo;
-    proposeAudit(a, { items: [{ id: "same", action: "trash", why: "x" }] }, global, { token: "t", may: () => undefined, read: noteRevs(a, "global") });
-    const { applyId } = applyAuto(a, "global", "t");
-    expect(a.find("same")?.trashed).toBe(true);
-    putNote(b, { id: "same", body: "edit from B" });
-    syncNow(a);
-    expect(syncNow(b).status).toBe("ok");
-    syncNow(a);
-    // Each machine has the edit as a note, and its kb status says that the audit trashed it.
-    for (const store of [a, b]) {
-      expect(store.find("same")).toMatchObject({ body: "edit from B", trashed: false });
-      expect(kb(store, ["status"], { cwd: plain() }).stdout).toContain(`The weekly audit ${applyId} trashed same, but another machine changed it`);
-    }
-    // The undo keeps the edit, and its receipt is done.
-    expect(undoAudit(a, "global", applyId).status).toBe("undone");
-    expect(a.find("same")).toMatchObject({ body: "edit from B", trashed: false });
-    // A check of the note ends the item.
-    expect(kb(a, ["verify", "same"]).code).toBe(0);
-    expect(kb(a, ["status"], { cwd: plain() }).stdout).not.toContain("trashed same");
   });
 });

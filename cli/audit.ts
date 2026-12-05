@@ -10,7 +10,7 @@ import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { budgetOf } from "./context.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
-import { KbError, type Note, serializeNote, trashRev, validateNote } from "./note.ts";
+import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { type Store, type StoredNote, git, writeAtomic } from "./store.ts";
@@ -623,9 +623,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
     for (const note of leaving) {
       const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
-      // The automatic trash marks the note, so a sync that brings an edit from another machine keeps it a note.
-      const mark = auto ? { trashed_by_audit: id, trashed_rev: trashRev(rest) } : {};
-      add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now, ...mark }) });
+      add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now }) });
     }
   }
 

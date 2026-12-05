@@ -859,7 +859,6 @@ function cmdVerify(store: Store, args: Args): Output {
     delete note.unconfirmed;
     delete note.unconfirmed_by;
     delete note.rewritten_by_audit;
-    delete note.kept_from_audit;
     store.writeNote(note);
     ids.push(note.id);
   }

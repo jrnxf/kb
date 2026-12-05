@@ -62,24 +62,8 @@ export interface Note {
    * `kb verify`, or a keep or an edit in the audit page clears it.
    */
   rewritten_by_audit?: string;
-  /**
-   * Set on a note that the automatic audit trashed: the Apply id, and the note's trashRev then. The
-   * mark syncs, so a sync that brings an edit from another machine into the trashed note sees it,
-   * and keeps the note with the edit (cli/sync.ts keepEdited).
-   */
-  trashed_by_audit?: string;
-  trashed_rev?: string;
-  /** The Apply whose trash kb took back because another machine changed the note. `kb verify` clears it. */
-  kept_from_audit?: string;
   body: string;
 }
-
-/** A hash of the note without its trash fields: any edit changes it, a move to the trash does not. */
-export const trashRev = (note: Note): string =>
-  createHash("sha256")
-    .update(serializeNote({ ...note, trashed_at: undefined, trashed_by_audit: undefined, trashed_rev: undefined, kept_from_audit: undefined }))
-    .digest("hex")
-    .slice(0, 16);
 
 export class KbError extends Error {}
 
@@ -194,7 +178,6 @@ export function validateNote(raw: Record<string, unknown>): Note {
   need(raw.unconfirmed === undefined || typeof raw.unconfirmed === "boolean", "unconfirmed: must be true or false");
   need(raw.unconfirmed_by === undefined || isString(raw.unconfirmed_by), "unconfirmed_by: must be a session id");
   need(raw.rewritten_by_audit === undefined || isString(raw.rewritten_by_audit), "rewritten_by_audit: must be an apply id");
-  for (const field of ["trashed_by_audit", "trashed_rev", "kept_from_audit"]) need(raw[field] === undefined || isString(raw[field]), `${field}: must be a text`);
   need(typeof raw.body === "string" && raw.body.trim().length > 0, "body: required");
 
   let created = "";
@@ -239,11 +222,6 @@ export function validateNote(raw: Record<string, unknown>): Note {
     if (raw.unconfirmed_by !== undefined) note.unconfirmed_by = raw.unconfirmed_by as string;
   }
   if (raw.rewritten_by_audit !== undefined) note.rewritten_by_audit = raw.rewritten_by_audit as string;
-  if (trashedAt && isString(raw.trashed_by_audit) && isString(raw.trashed_rev)) {
-    note.trashed_by_audit = raw.trashed_by_audit;
-    note.trashed_rev = raw.trashed_rev;
-  }
-  if (raw.kept_from_audit !== undefined) note.kept_from_audit = raw.kept_from_audit as string;
   return note;
 }
 
@@ -341,7 +319,5 @@ export function serializeNote(note: Note): string {
   if (note.supersedes?.length) lines.push(frontLine("supersedes", note.supersedes));
   if (note.trashed_at) lines.push(frontLine("trashed_at", note.trashed_at, true));
   if (note.conflict_of) lines.push(frontLine("conflict_of", note.conflict_of));
-  if (note.trashed_at && note.trashed_by_audit && note.trashed_rev) lines.push(frontLine("trashed_by_audit", note.trashed_by_audit), frontLine("trashed_rev", note.trashed_rev));
-  if (note.kept_from_audit) lines.push(frontLine("kept_from_audit", note.kept_from_audit));
   return `---\n${lines.join("\n")}\n---\n${note.body.trim()}\n`;
 }
