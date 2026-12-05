@@ -115,15 +115,12 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
 
   const open: AppliedNote[] = [];
   const steps = new Map<string, string>();
-  // The newer Apply whose undo the user runs first, when one holds a note of this Apply.
-  let before: string | undefined;
   for (const note of applied.notes) {
     const first = later.get(note.id)?.other.id;
-    before ??= first;
     // A note that a newer Apply changed too waits for its undo, also when it looks as before this Apply: the newer
     // Apply may have written these bytes back, and its undo then brings back the bytes that this one must take back.
     const outcome: NoteOutcome =
-      first !== undefined ? { open: `the newer Apply ${first} changed it too`, step: `run kb audit undo ${first} first` } : undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
+      first !== undefined ? { open: `the newer Apply ${first} changed it too`, step: waitStep(first) } : undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if (!("open" in outcome)) rmSync(noLinkCopy(store, note.id), { force: true });
     if ("done" in outcome) {
       undone.notes.push(note.id);
@@ -156,23 +153,22 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
     // The receipt stays, with only what is left, and a new Apply waits for it.
     const settle = open.filter((note) => !steps.has(note.id));
     const left = [
-      ...steps.values(),
+      ...new Set(steps.values()),
       ...(settle.length > 0 ? [`settle the files of ${settle.map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
-    undone.left = `${left.join(", and ")}, then run kb audit undo ${applied.id} again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
-    receipts[place] = { ...applied, notes: open, instructions, left: undone.left, next: `kb audit undo ${before ?? applied.id}` };
+    receipts[place] = { ...applied, notes: open, instructions, ...whatIsLeft(applied.id, left) };
+    undone.left = receipts[place].left;
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
     receipts[place] = used(applied, undone);
-    // An older undo that waited for this one is the next step now: its receipt no longer names this undo.
-    const finished = `kb audit undo ${applied.id}`;
+    // An older undo that waited for this one no longer does: its steps, its text and its next command lose this undo together.
+    const finished = waitStep(applied.id);
     for (const each of Object.values(all)) {
       each.receipts?.forEach((other, i) => {
-        if (other.next !== finished) return;
-        const { next: _next, ...rest } = other;
-        each.receipts![i] = rest;
+        if (!other.steps?.includes(finished)) return;
+        each.receipts![i] = { ...other, ...whatIsLeft(other.id, other.steps.filter((step) => step !== finished)) };
       });
     }
   }
@@ -180,6 +176,18 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   logWrites(store, "restore", restored);
   logWrites(store, "update", updated);
   return { status: "undone", scope, applied: applied.at, undone };
+}
+
+/** The step of an undo that waits for the undo of a newer Apply. */
+const waitStep = (id: string) => `run kb audit undo ${id} first`;
+
+/**
+ * What an unfinished undo leaves, from one list of steps: the text, and the command the user runs first. The first newer
+ * Apply that the steps wait for goes first, else this undo again.
+ */
+function whatIsLeft(id: string, steps: string[]): Pick<Applied, "left" | "next" | "steps"> {
+  const first = steps.map((step) => /^run kb audit undo (\S+) first$/.exec(step)?.[1]).find((each) => each !== undefined);
+  return { left: `${steps.length > 0 ? `${steps.join(", and ")}, then run` : "run"} kb audit undo ${id} again.`, next: `kb audit undo ${first ?? id}`, steps };
 }
 
 /** The receipt `other` was written after `mine`: by its sequence, or by its time for a receipt of an older kb. */
