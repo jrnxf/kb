@@ -77,6 +77,42 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
   });
 
+  test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
+    const { store, file, picks } = setup();
+    const missing = () => (kb(store, ["status", "--json"]).json.items as { kind: string; what: string; command: string }[]).filter((item) => item.kind === "rule-missing");
+    applyAudit(store, "global", { picks });
+    expect(missing()).toEqual([]);
+
+    undoAudit(store, "global");
+    sh(store.home, "git", "revert", "--no-edit", "HEAD");
+    // The notes are promoted again, and the instruction file is outside the store, so it has no rule.
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(missing().map((item) => item.what)).toEqual([expect.stringContaining("The note c "), expect.stringContaining("The note d ")]);
+
+    const [, json] = /echo '(.+)' \| kb add/.exec(missing()[0]!.command)!;
+    expect(kb(store, ["add"], { stdin: json }).code).toBe(0);
+    const c = store.notes().find((note) => note.id === "c")!;
+    expect([c.promoted_to, c.promoted_rule]).toEqual([undefined, undefined]);
+    // The other way out: the lines of the rule go back into the file.
+    writeFileSync(file, `${RULES}\n- Prefer plain words.\n`);
+    expect(missing()).toEqual([]);
+  });
+
+  test("kb status raises no alarm for a repo rule that is in another worktree of the repo, and not committed yet", () => {
+    const { store } = setup();
+    const main = tempRepo({ remote: "https://example.com/team/app.git" });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", worktree);
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: worktree, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    const missing = (cwd: string) => (kb(store, ["status", "--json"], { cwd }).json.items as { kind: string }[]).filter((item) => item.kind === "rule-missing").length;
+    expect([missing(main), missing(worktree)]).toEqual([0, 0]);
+    rmSync(join(worktree, "CLAUDE.md"));
+    expect([missing(main), missing(worktree)]).toEqual([1, 1]);
+  });
+
   test("an Apply that changes no byte keeps the receipt of the last Apply that did", () => {
     const { store, picks } = setup();
     applyAudit(store, "global", { picks });

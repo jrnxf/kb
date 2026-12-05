@@ -192,7 +192,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   found (`/kb:recover rules`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
-  moved from (`kb scope move`). One item kind is one entry in `KINDS` in `hooks/status.ts`.
+  moved from (`kb scope move`), and a moved note whose rule is not in its instruction file (see
+  "Notes"). One item kind is one entry in `KINDS` in `hooks/status.ts`.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
@@ -554,6 +555,20 @@ took in) and `trashed_at`. `kb add` answers with `warnings`, and still saves the
 or a how-to has no trigger and no anchor, when a repo note that is not open work has no anchor,
 when a session in a repo saves open work with the scope `global`, and when a body is over 700
 characters.
+
+A note with `promoted_to` reaches no session, because its rule is in the instruction file. That
+file is outside the store. So a `git revert` of an audit undo in the store, or an edit of the file,
+can leave the note marked and the rule nowhere. `kb status` names such a note, and the session
+start counts it with the things that wait for you. kb changes nothing by itself. Put the lines of
+`promoted_rule` back in the file, or end the mark so that sessions get the note again:
+`echo '{"id":"<id>","promoted_to":null}' | kb add`. If the file says the rule in other words, run
+`kb trash <id>`. The check reads files only, with no git call. It reports a note when a line of
+`promoted_rule` is in none of these: for a global note, the global file. For a note of a repo, its
+instruction files in the checkouts of the repo that kb knows on this machine, with their linked
+worktrees. It checks the notes of the global scope and of the repo that you are in. It skips a note
+with no `promoted_rule`, so a note that an older kb moved is not checked. It also skips the global
+notes on a machine with no global file. A machine or a branch that does not have the rule yet
+reports the note too: pull or merge before you act.
 
 ## Hooks
 
