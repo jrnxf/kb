@@ -32,6 +32,12 @@ export interface Config {
    * day (local time). 0 turns the automatic recovery off, and /kb:recover is the only way.
    */
   recoverPerDay: number;
+  /**
+   * Per machine, as above. A session start runs the audit of its scope by itself at most once in
+   * this many days, and applies the picks that one undo takes back. 0 turns it off, and /kb:audit or
+   * `kb audit` is the only way.
+   */
+  auditEveryDays: number;
 }
 
 /**
@@ -39,7 +45,7 @@ export interface Config {
  * copies a valid value out of kb.config.json once per store (local.json then holds `pinned`), and
  * the shared file keeps the value for a machine that runs an older kb.
  */
-export const MACHINE_KEYS = ["sync", "globalInstructions", "recoverPerDay"] as const;
+export const MACHINE_KEYS = ["sync", "globalInstructions", "recoverPerDay", "auditEveryDays"] as const;
 type MachineKey = (typeof MACHINE_KEYS)[number];
 
 export interface Local extends Partial<Pick<Config, MachineKey>> {
@@ -48,6 +54,15 @@ export interface Local extends Partial<Pick<Config, MachineKey>> {
   machine: string;
   aliases: Record<string, string>;
 }
+
+/** The bytes each loaded note was parsed from, and their text, so a reader can print and hash the bytes it parsed, not a second read. */
+const loaded = new WeakMap<StoredNote, { bytes: Buffer; text: string }>();
+
+/** The text that `note` was parsed from, or the file now when the note is a copy. */
+export const noteText = (note: StoredNote): string => loaded.get(note)?.text ?? readFileSync(note.path, "utf8");
+
+/** The raw bytes that `note` was parsed from, also where they are not valid UTF-8, or the file now when the note is a copy. */
+export const noteBytes = (note: StoredNote): Buffer => loaded.get(note)?.bytes ?? readFileSync(note.path);
 
 export interface StoredNote extends Note {
   path: string;
@@ -78,6 +93,7 @@ const DEFAULT_CONFIG: Config = {
   globalInstructions: "~/.claude/CLAUDE.md",
   auditModel: "opus",
   recoverPerDay: 15,
+  auditEveryDays: 7,
 };
 
 /** The keys of the first kb.config.json. An older kb wrote all of them into every new store. */
@@ -91,6 +107,7 @@ const validMachine: { [K in MachineKey]: (value: unknown) => value is Config[K] 
   sync: (value): value is boolean => typeof value === "boolean",
   globalInstructions: (value): value is string => typeof value === "string" && value !== "",
   recoverPerDay: (value): value is number => Number.isInteger(value) && (value as number) >= 0,
+  auditEveryDays: (value): value is number => Number.isInteger(value) && (value as number) >= 0,
 };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -493,13 +510,14 @@ export class Store {
     // an older kb reads it), then the default. A wrong or empty value never hides a valid one.
     const machine = <K extends MachineKey>(key: K): Config[K] =>
       ([local[key], shared[key]] as unknown[]).find((value): value is Config[K] => validMachine[key](value)) ?? DEFAULT_CONFIG[key];
-    const { sync: _sync, globalInstructions: _file, recoverPerDay: _recover, ...raw } = shared;
+    const { sync: _sync, globalInstructions: _file, recoverPerDay: _recover, auditEveryDays: _every, ...raw } = shared;
     return {
       ...DEFAULT_CONFIG,
       ...raw,
       sync: machine("sync"),
       globalInstructions: machine("globalInstructions"),
       recoverPerDay: machine("recoverPerDay"),
+      auditEveryDays: machine("auditEveryDays"),
       // Only these budgets are read. Any other key is ignored.
       budgets: {
         contextChars: within(raw.budgets?.contextChars, 0, Infinity, DEFAULT_CONFIG.budgets.contextChars),
@@ -590,7 +608,11 @@ export class Store {
     const notes: StoredNote[] = [];
     for (const path of this.walk(join(this.home, trashed ? "trash" : "notes"))) {
       try {
-        notes.push({ ...parseNote(readFileSync(path, "utf8")), path, trashed });
+        const bytes = readFileSync(path);
+        const text = bytes.toString("utf8");
+        const note: StoredNote = { ...parseNote(text), path, trashed };
+        loaded.set(note, { bytes, text });
+        notes.push(note);
       } catch {
         // skipped on purpose
       }

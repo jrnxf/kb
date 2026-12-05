@@ -9,6 +9,7 @@ import { SAVE_RULE, buildContext, contextFor } from "../cli/context.ts";
 import { hookWho, logEvent } from "../cli/log.ts";
 import { resolveRepo } from "../cli/scope.ts";
 import { checkoutKey, claimedToday, firstToday, recordCompacted, reopenSession, savedAt } from "../cli/session.ts";
+import { RUN_ENV } from "../cli/audit-run.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
@@ -17,6 +18,7 @@ import { type Window, openWindow, settle } from "../cli/window.ts";
 import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { startRecovery, wanted } from "./recover-run.ts";
+import { dueScope, startAutoAudit } from "./audit-auto.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
 import { workAfter } from "./transcript.ts";
 
@@ -161,6 +163,17 @@ try {
   // Recover past sessions that ended with no /kb:save, in a detached process that the hook does
   // not wait for. Only at the new start of a session a person watches, never in a recovery run.
   if (fresh && store.exists() && !process.env[RECOVER_ENV] && wanted(store, session)) startRecovery(store, cwd, session);
+  // The weekly audit of this repo or of the global notes, in a detached process too. Only at the
+  // new start of a session a person watches, never in a recovery run or an audit agent.
+  // A fault of the scheduler stays here: the output is written, and the sync below still starts.
+  if (fresh && store.exists() && !process.env[RECOVER_ENV] && !process.env[RUN_ENV]) {
+    try {
+      const weekly = dueScope(store, repo, stale?.notes ?? null, counted.hiddenBy);
+      if (weekly) startAutoAudit(store, weekly.scope, weekly.root, weekly.signal);
+    } catch {
+      // the next start tries again
+    }
+  }
   // Fetch changes from other machines in the background, at most once per 5 minutes.
   kickSync(store, 5 * 60_000);
 } catch {

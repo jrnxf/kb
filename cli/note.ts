@@ -56,6 +56,12 @@ export interface Note {
    * note: a session that reads its own write back proves nothing. It goes with `unconfirmed`.
    */
   unconfirmed_by?: string;
+  /**
+   * The id of the automatic audit Apply that rewrote or merged the note (`kb audit undo <id>`). The
+   * note stays in the index, and its index line says that kb rewrote it. A `helped` verdict,
+   * `kb verify`, or a keep or an edit in the audit page clears it.
+   */
+  rewritten_by_audit?: string;
   body: string;
 }
 
@@ -171,6 +177,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   need(raw.verified_at_commit === undefined || isString(raw.verified_at_commit), "verified_at_commit: must be a commit");
   need(raw.unconfirmed === undefined || typeof raw.unconfirmed === "boolean", "unconfirmed: must be true or false");
   need(raw.unconfirmed_by === undefined || isString(raw.unconfirmed_by), "unconfirmed_by: must be a session id");
+  need(raw.rewritten_by_audit === undefined || isString(raw.rewritten_by_audit), "rewritten_by_audit: must be an apply id");
   need(typeof raw.body === "string" && raw.body.trim().length > 0, "body: required");
 
   let created = "";
@@ -214,6 +221,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
     note.unconfirmed = true;
     if (raw.unconfirmed_by !== undefined) note.unconfirmed_by = raw.unconfirmed_by as string;
   }
+  if (raw.rewritten_by_audit !== undefined) note.rewritten_by_audit = raw.rewritten_by_audit as string;
   return note;
 }
 
@@ -305,6 +313,7 @@ export function serializeNote(note: Note): string {
   lines.push(frontLine("confidence", note.confidence));
   if (note.unconfirmed) lines.push("unconfirmed: true");
   if (note.unconfirmed && note.unconfirmed_by) lines.push(frontLine("unconfirmed_by", note.unconfirmed_by));
+  if (note.rewritten_by_audit) lines.push(frontLine("rewritten_by_audit", note.rewritten_by_audit));
   if (note.promoted_to) lines.push(frontLine("promoted_to", note.promoted_to));
   if (note.promoted_to && note.promoted_rule?.length) lines.push(frontLine("promoted_rule", note.promoted_rule));
   if (note.supersedes?.length) lines.push(frontLine("supersedes", note.supersedes));

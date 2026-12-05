@@ -363,7 +363,7 @@ describe("kb serve", () => {
     }
   });
 
-  test("the undo route needs the key and a POST, checks its input, and refuses a page that shows an older Apply", async () => {
+  test("the undo route needs the key and a POST, checks its input, and takes back the Apply that the page shows", async () => {
     const store = tempStore();
     sh(store.home, "git", "init", "-q", "-b", "main");
     machineConfig(store, { sync: false });
@@ -383,9 +383,12 @@ describe("kb serve", () => {
     expect((await call("GET", "/api/audit/undo")).status).toBe(404);
     expect((await call("POST", "/api/audit/undo", { scope: 3, applyId: second })).status).toBe(400);
     expect((await call("POST", "/api/audit/undo", { scope: "global" })).status).toBe(400);
-    // A page that still shows the first Apply cannot take back the second one.
-    const stale = await call("POST", "/api/audit/undo", { scope: "global", applyId: first });
-    expect(stale.status).toBe(409);
+    // An id of another scope is a page that kb no longer knows.
+    expect((await call("POST", "/api/audit/undo", { scope: "github.com/acme/other", applyId: first })).status).toBe(409);
+    // A page that still shows the first Apply takes back the first one, and the second stays.
+    const older = await call("POST", "/api/audit/undo", { scope: "global", applyId: first });
+    expect(older.json.status).toBe("undone");
+    expect(store.find("a")!.body.trim()).toBe("body of a");
     expect(store.find("b")!.body.trim()).toBe("new body of b");
     const done = await call("POST", "/api/audit/undo", { scope: "global", applyId: second });
     expect(done.status).toBe(200);

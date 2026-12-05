@@ -2,8 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { type Browser, chromium } from "playwright";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAudit, auditData, openAudits, proposeAudit, readAudit } from "../cli/audit.ts";
-import { AGENT_ENV, AGENT_TOOLS, agentArgs, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
+import { applyAudit, auditData, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
+import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
 import { kickSync } from "../cli/sync.ts";
 import { buildContext, contextBudget, contextFor, indexLine } from "../cli/context.ts";
 import { auditableScopes, rememberRepo, repoRoot } from "../cli/repos.ts";
@@ -236,11 +236,15 @@ describe("Apply", () => {
     expect(readAudit(store, SCOPE)!.result).toBeUndefined();
   });
 
-  test("refuses a pick for a note that left after the proposal", () => {
+  test("skips a card whose note left after the proposal, and applies the other picks", () => {
     const store = setup();
     proposeAudit(store, { items: ITEMS }, repo());
     store.move(store.find("m2")!, true, "2026-01-02T00:00:00Z");
-    expect(() => applyAudit(store, SCOPE, { picks: [{ id: "m", action: "merge" }] })).toThrow("m2 is no longer an active note");
+    const before = readFileSync(store.find("m")!.path, "utf8");
+    const result = applyAudit(store, SCOPE, { picks: [{ id: "m", action: "merge" }, { id: "t", action: "trash" }] });
+    expect(result.skipped).toEqual([{ id: "m", why: "m2 is no longer an active note" }]);
+    expect(result.trashed).toEqual(["t"]);
+    expect(readFileSync(store.find("m")!.path, "utf8")).toBe(before);
   });
 
   test("refuses a merge partner from another repo", () => {
@@ -254,7 +258,7 @@ describe("Apply", () => {
     putNote(store, { id: "r", scope: SCOPE, body: "edited by the user" });
     expect(auditData(store, SCOPE).cards).toEqual([]);
     expect(openAudits(store)).toEqual([]);
-    expect(() => applyAudit(store, SCOPE, { picks: [{ id: "r", action: "rewrite" }] })).toThrow("r changed after the agent proposed it");
+    expect(applyAudit(store, SCOPE, { picks: [{ id: "r", action: "rewrite" }] }).skipped).toEqual([{ id: "r", why: "r changed after the agent proposed it" }]);
     expect(store.find("r")!.body).toBe("edited by the user");
   });
 
@@ -301,7 +305,7 @@ describe("the global audit", () => {
     proposeAudit(store, { items: [MOVE] }, GLOBAL);
     const [card] = auditData(store, "global").cards;
     expect(card!.merge!.map((n) => n.id)).toEqual(["g3"]);
-    expect(card!.promote).toEqual({ file: expect.stringContaining("CLAUDE.md"), path: expect.stringContaining("AGENTS.md"), link: true, section: "Style", above: ["## Style", "", "- Never use the em dash."], added: ["- Write short sentences in the active voice."], rule: MOVE.rule });
+    expect(card!.promote).toEqual({ file: expect.stringContaining("CLAUDE.md"), path: expect.stringContaining("AGENTS.md"), link: true, section: "Style", above: ["## Style", "", "- Never use the em dash."], added: ["- Write short sentences in the active voice."], rule: MOVE.rule, hash: expect.any(String) });
     expect(readFileSync(real, "utf8")).toBe(RULES);
   });
 
@@ -491,9 +495,14 @@ describe("kb audit starts an agent", () => {
     expect(nothing.code).toBe(0);
     expect(nothing.stdout).toContain("found nothing to change");
     expect(nothing.stdout).toContain("every note still holds");
+    expect(nothing.stdout).not.toContain("kb-audit: nothing to propose");
     const failed = cli(store, dir, "fail", ["audit"]);
     expect(failed.code).not.toBe(0);
     expect(failed.stderr).toContain("boom");
+    // A run that ends with code 0 and no proposal, but without the line of a run that found nothing, failed.
+    const silent = cli(store, dir, "silent", ["audit"]);
+    expect(silent.code).not.toBe(0);
+    expect(silent.stderr).toContain("I could not write the proposal file.");
   });
 
   test("starts one agent per repo: a second start while it runs returns the same run", async () => {
@@ -535,15 +544,27 @@ describe("kb audit starts an agent", () => {
     expect(r.code).toBe(0);
     expect(r.stderr).toContain("It runs a headless Claude session on sonnet, which counts against your Claude plan or API bill");
     const args = readFileSync(join(r.out, "args.bin"), "utf8").split("\0").slice(0, -1);
-    expect(args).toEqual(agentArgs(auditPrompt(), "sonnet"));
+    const dir = readFileSync(join(r.out, "dir.txt"), "utf8");
+    expect(dir).toContain("kb-audit-");
+    expect(args).toEqual(agentArgs(auditPrompt(dir), "sonnet", dir));
     expect(args.slice(2)).toEqual([
       "--model", "sonnet",
+      "--max-turns", "60",
       "--setting-sources", "",
-      "--permission-mode", "dontAsk",
       "--settings", '{"permissions":{"blockReadsOutsideWorkingDirectories":true}}',
-      "--allowedTools", ...AGENT_TOOLS,
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--tools", "Bash,Read,Grep,Glob,Write",
+      "--add-dir", dir,
+      "--permission-mode", "dontAsk",
+      "--output-format", "json",
+      "--allowedTools", ...agentTools(), `Read(/${dir}/**)`, `Edit(/${dir}/**)`,
     ]);
-    expect(args.slice(0, 2)).toEqual(["-p", auditPrompt()]);
+    expect(args.slice(0, 2)).toEqual(["-p", auditPrompt(dir)]);
+    // The Bash tool runs bash, which reads no zsh function that could stand in for kb.
+    expect(readFileSync(join(r.out, "shell.txt"), "utf8")).toBe("/bin/bash");
+    // The run folder goes when the agent ends.
+    expect(existsSync(dir)).toBe(false);
   });
 
   test("the agent runs on opus by default, and a model that is not a model name is refused, not replaced by opus", () => {
@@ -582,11 +603,12 @@ describe("kb audit starts an agent", () => {
 
   test("the page's start answer carries the same cost notice", () => {
     const store = setup();
+    const saved = process.env[AGENT_ENV];
     process.env[AGENT_ENV] = "/usr/bin/true";
     try {
       expect(startRun(store, "global").notice).toBe(costNotice(store));
     } finally {
-      delete process.env[AGENT_ENV];
+      saved === undefined ? delete process.env[AGENT_ENV] : (process.env[AGENT_ENV] = saved);
     }
   });
 
@@ -617,26 +639,34 @@ describe("kb audit starts an agent", () => {
   });
 
   test("the headless prompt is the skill without its frontmatter, and starts with the sent-back notes", () => {
-    const prompt = auditPrompt();
+    const prompt = auditPrompt("/tmp/run");
     expect(prompt).not.toContain("disable-model-invocation");
     expect(prompt).toContain("kb audit status");
     expect(prompt).toContain("kb audit propose");
   });
 
-  // A real headless run saved its cards this way. A file anywhere else needs the Write tool, which
-  // the agent does not get, and a heredoc with the JSON is refused.
-  test("the headless agent writes its proposal to the scratchpad directory and passes --file, so it needs no Write permission", () => {
-    expect(AGENT_TOOLS.filter((t) => !t.startsWith("Bash("))).toEqual(["Read", "Grep", "Glob"]);
-    const prompt = auditPrompt();
-    expect(prompt).toContain("to a file in your scratchpad directory with the Write tool");
+  // A real headless run has no scratchpad directory: Claude Code 2.1.322 denied each write of the
+  // proposal, and the run ended with code 0. The run folder is a working directory (--add-dir).
+  test("the headless agent writes its proposal in its run folder and passes --file", () => {
+    expect(agentTools().filter((t) => !t.startsWith("Bash("))).toEqual(["Read", "Grep", "Glob"]);
+    const prompt = auditPrompt("/tmp/run");
+    expect(prompt).toContain("Write the proposal as JSON to a file in your scratchpad directory, or in the folder that the prompt names, with the Write tool");
+    expect(prompt).toContain("`/tmp/run/proposal.json`");
     expect(prompt).toContain("kb audit propose --file /full/path/of/the/file.json");
     expect(prompt).not.toMatch(/kb audit propose <<|\| kb audit propose/);
+  });
+
+  // The skill proposes trash for an expired note and lets the user pick keep. A real weekly run on
+  // Opus followed it and trashed a note that the code still confirmed, since no user saw the card.
+  test("the weekly run keeps an expired note that still holds, since no user picks keep for it", () => {
+    expect(auditPrompt("/tmp/run", true)).toContain("Propose trash for an expired note only when its fact is gone or its work is done.");
+    expect(auditPrompt("/tmp/run")).not.toContain("Propose trash for an expired note only");
   });
 });
 
 describe("the tools of the headless agent", () => {
   // Claude Code reads Bash(kb stale *) as the prefix `kb stale`: it matches the bare command too.
-  const allowed = (command: string) => AGENT_TOOLS.some((t) => {
+  const allowed = (command: string) => agentTools().some((t) => {
     const m = /^Bash\((.*) \*\)$/.exec(t);
     return m && (command === m[1] || command.startsWith(`${m[1]} `));
   });
@@ -644,7 +674,7 @@ describe("the tools of the headless agent", () => {
 
   test("the skill and the headless agent share one list", () => {
     expect(/^allowed-tools: (.*)$/m.exec(skill)![1]!.split(", ")).toEqual(skillTools());
-    expect(AGENT_TOOLS).toEqual([...skillTools(), "Read", "Grep", "Glob"]);
+    expect(agentTools()).toEqual([...skillTools(), "Read", "Grep", "Glob"]);
     expect(skillTools()).not.toContain("Bash(kb *)");
   });
 
@@ -662,8 +692,8 @@ describe("the tools of the headless agent", () => {
 
   test("allow no kb command that deletes, restores, serves or syncs", () => {
     for (const command of ["kb delete v", "kb restore v", "kb serve", "kb sync", "kb empty-trash", "kb audit", "kb scope move a b"]) expect(allowed(command)).toBe(false);
-    expect(AGENT_TOOLS).not.toContain("Bash(kb *)");
-    expect(AGENT_TOOLS).not.toContain("Write");
+    expect(agentTools()).not.toContain("Bash(kb *)");
+    expect(agentTools()).not.toContain("Write");
   });
 });
 
@@ -693,7 +723,7 @@ describe("the deck", () => {
     expect(choices(card({ action: "trash" }))).toEqual(["trash", "keep"]);
     expect(choices(card({ action: "rewrite", proposed: { title: "T", body: "new" } }))).toEqual(["rewrite", "keep", "trash"]);
     expect(choices(card({ action: "merge", merge: [card({}).note] }))).toEqual(["merge", "keep", "trash"]);
-    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r" };
+    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r", hash: "h" };
     expect(choices(card({ action: "promote", promote }))).toEqual(["promote", "keep", "trash"]);
     expect(choices(card({ action: "promote", promote, merge: [card({}).note] }))).toEqual(["promote", "keep", "trash"]);
     expect(choiceForKey(card({ action: "promote", promote, merge: [card({}).note] }), "r")).toBe("ask");
@@ -716,7 +746,7 @@ describe("the deck", () => {
 
   test("the meter counts by characters: a note that leaves makes room by the size of its line, and the hidden lines take it in rank order", () => {
     const note = (id: string, place: AuditNote["place"], chars: number): AuditNote => ({ ...card({}).note, id, place, chars });
-    const data = (cards: AuditCard[], hidden = [40, 30, 30]): AuditData => ({ scope: SCOPE, created: "", cards, index: { lines: 3, hidden: hidden.length, room: 5, others: 0 }, hidden: hidden.map((chars, i) => ({ id: `h${i}`, chars })) });
+    const data = (cards: AuditCard[], hidden = [40, 30, 30]): AuditData => ({ scope: SCOPE, created: "", rev: "r", cards, index: { lines: 3, hidden: hidden.length, room: 5, others: 0 }, hidden: hidden.map((chars, i) => ({ id: `h${i}`, chars })) });
     const short = card({ id: "short", note: note("short", "index", 20) });
     const long = card({ id: "long", note: note("long", "index", 80) });
     const keep: Pick = { action: "keep" };
@@ -744,14 +774,15 @@ describe("the deck", () => {
   });
 
   test("a moved rule takes its notes and the notes that move with it out of the index", () => {
-    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r" };
+    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r", hash: "h" };
     const moving = card({ action: "promote", promote, merge: [card({}).note, { ...card({}).note, place: "hidden" }] });
     expect(leaving([moving], [{ action: "promote" }])).toHaveLength(3);
     // The summary counts notes, not cards: the move changes all three notes on its card.
     expect(changes([moving, card({})], [{ action: "promote" }, { action: "keep" }])).toEqual({ changed: 3, total: 4 });
     expect(changes([moving], [{ action: "keep" }])).toEqual({ changed: 0, total: 3 });
     expect(summary([moving], [{ action: "promote", rule: "mine" }]).map((g) => g.label)).toEqual(["move to CLAUDE.md with your text"]);
-    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine" }]);
+    // The pick names the file that the card showed, and its text, so the Apply refuses a target that changed since.
+    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine", file: "~/dotfiles/AGENTS.md", fileHash: "h" }]);
   });
 
   test("trash on a card with several notes takes, counts and names every note on it", () => {
@@ -892,6 +923,33 @@ describe("the audit page in a browser", () => {
       for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     }
   }, 30000);
+
+  test("picks saved for one proposal do not come back on a new proposal saved in the same second", async () => {
+    const store = setup();
+    proposeAudit(store, { items: [ITEMS[0], ITEMS[3]] }, repo());
+    const created = readAudit(store, SCOPE)!.created;
+    served = serve(store, { port: 0 });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(3000);
+    await page.goto(`${served.link}&audit=${encodeURIComponent(SCOPE)}`);
+    await page.locator('[data-card="v"]').waitFor();
+    await page.keyboard.press("t"); // v: trash, in the first proposal
+    await page.locator('[data-card="t"]').waitFor();
+    // A new proposal of the same cards, saved in the second of the first one.
+    proposeAudit(store, { items: [ITEMS[0], { ...ITEMS[3]!, action: "keep" }] }, repo());
+    const all = readAll(store);
+    all[SCOPE]!.created = created;
+    writeAll(store, all);
+    await page.reload();
+    await page.locator('[data-card="v"]').waitFor();
+    await page.keyboard.press("Shift+A");
+    await page.getByRole("heading", { name: "Ready to apply" }).waitFor();
+    await page.keyboard.press("Enter");
+    await page.getByRole("heading", { name: "Applied" }).waitFor();
+    expect(readAudit(store, SCOPE)!.result!.trashed).toEqual([]);
+    expect(store.find("v")).toBeDefined();
+    await page.close();
+  });
 
   test("the sidebar links to an open audit, and the page goes there and back", async () => {
     const store = setup();

@@ -3,7 +3,7 @@
 // audit into the global file, a repo audit into the repo's own file.
 
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -95,9 +95,49 @@ export function checkWritable(file: InstructionsFile): void {
   }
 }
 
-/** Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes. */
-export function writeInstructions(file: InstructionsFile, content: string): void {
-  replaceFile(file.path, content);
+/**
+ * What a write did. "written": the file has the new text. "exists": a file is at the path of a create now, so kb left it.
+ * `{ linkFailed }`: the hard link failed with this error code, so kb created no file.
+ */
+export type Written = "written" | "exists" | { linkFailed: string };
+
+/**
+ * Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes.
+ * A file that kb creates is written only where no file is, and only whole.
+ */
+export function writeInstructions(file: InstructionsFile, content: string): Written {
+  if (!file.create) {
+    replaceFile(file.path, content);
+    return "written";
+  }
+  // The whole text goes to a file next to it, which a hard link then puts at the path. The link fails where a file is.
+  // Where a hard link fails for another reason, kb creates no file: any other create could leave a short file, or take away
+  // a file that the user saved at the same moment.
+  const temp = join(dirname(file.path), `.${basename(file.path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
+  let made = false;
+  try {
+    const fd = openSync(temp, "wx");
+    made = true;
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(temp, file.path);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "an unknown error";
+      return code === "EEXIST" ? "exists" : { linkFailed: code };
+    }
+    return "written";
+  } finally {
+    // Only this call's own file goes, also after a short write. A file left here is clutter, never a reason to take back a rule on disk.
+    if (made) {
+      try {
+        rmSync(temp, { force: true });
+      } catch {}
+    }
+  }
 }
 
 /**
@@ -267,6 +307,8 @@ export interface Splice {
   rule?: string[];
   /** The notes that the rule holds: they are marked as moved to the file. The rule stays while one of them does. */
   notes?: string[];
+  /** A copy of the splice of an earlier Apply, which kb wrote: this Apply found the rule in the file and wrote nothing. */
+  carried?: true;
 }
 
 /** The lines of a text, each with its line end, so the lines joined again are the text. */

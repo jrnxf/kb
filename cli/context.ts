@@ -104,10 +104,11 @@ export function rank(notes: StoredNote[], active: Map<string, string>): StoredNo
  * only thing a session gets, so it must not lose the words that the cut removed: they follow
  * after "...". The full title is added only when the id does not come from it: a rewritten
  * title, an id with a number suffix, or a title with a word that has no ASCII form. `changed`
- * adds the word to the kind: an anchored file of the note changed after its last check.
+ * adds the word to the kind: an anchored file of the note changed after its last check. A note
+ * that the automatic audit rewrote (Note.rewritten_by_audit) says so, until a person checks it.
  */
 export function indexLine(note: StoredNote, changed = false): string {
-  const head = `- ${note.id} [${note.kind}${changed ? ", changed" : ""}]`;
+  const head = `- ${note.id} [${note.kind}${changed ? ", changed" : ""}${note.rewritten_by_audit ? ", rewritten by kb" : ""}]`;
   const full = normalizeTitle(note.title);
   // A word that the id cannot hold, such as 日本語, would be lost, so the title comes in full.
   if (dropsLetters(note.title)) return `${head} ${note.title}`;
@@ -215,6 +216,8 @@ function pointer(triggerOnly: number, unconfirmed: number): string {
   return `${at}${unconfirmedPart(unconfirmed)}\`kb show <id>\` prints one note. \`kb search <words>\` searches every note.`;
 }
 
+/** Under the heading of an index that has a line with "rewritten by kb". */
+export const REWRITTEN_LINE = 'A line with "rewritten by kb" is a note that the weekly audit rewrote by itself. `kb show <id>` prints it. If it is right, `kb verify <id>` ends the mark.';
 /** Under the heading of an index that has a line with "changed". A title in the index reads as a fact, so the line says what the word means. */
 export const CHANGED_LINE = 'A line with "changed" is a note on a file that changed after the last check of the note. Read the code before you act on it. `kb show <id>` prints the lines that changed, when a commit holds the text that the last check saw.';
 
@@ -412,6 +415,7 @@ function partsOf({ scope, goneOf, changed, syncError, merged }: Session, line: (
     if (listed.length === 0) return [];
     const lines = ["", "## Index"];
     if (listed.some((n) => changed.has(n.id))) lines.push(CHANGED_LINE);
+    if (listed.some((n) => n.rewritten_by_audit)) lines.push(REWRITTEN_LINE);
     for (const section of [scope, "global"]) {
       const inSection = listed.filter((n) => n.scope === section);
       if (inSection.length === 0) continue;

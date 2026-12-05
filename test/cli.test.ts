@@ -7,8 +7,8 @@ import { lastActivity, logEvent } from "../cli/log.ts";
 import { parseNote } from "../cli/note.ts";
 import { search } from "../cli/search.ts";
 import { recordUnsaved } from "../cli/session.ts";
-import { Store } from "../cli/store.ts";
-import { ROOT, daysAgo, kb, logAt, logged, machineConfig, otherMachine, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { Store, dropLock, takeLock } from "../cli/store.ts";
+import { MAIN, ROOT, daysAgo, kb, logAt, logged, machineConfig, otherMachine, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const add = (store: Store | string, note: object, cwd?: string) => kb(store, ["add", "--json"], { stdin: JSON.stringify(note), cwd });
 
@@ -143,6 +143,47 @@ describe("kb add", () => {
         expect(asOf(store, "2020-02-15T12:00:00.900Z", { id, body: "from the old session" }, repo).json.status).toBe("updated");
         expect(store.find(id)).toMatchObject({ body: "from the old session", last_verified: "2020-02-15T12:00:00Z", verified_at_commit: february });
       }
+    });
+
+    /** `kb add --as-of` in its own process, so the test can act while it runs. */
+    const spawnAsOf = (store: Store, time: string, note: object, cwd: string) =>
+      Bun.spawn([process.execPath, MAIN, "add", "--json", "--as-of", time], { cwd, env: { ...process.env, KB_HOME: store.home }, stdin: Buffer.from(JSON.stringify(note)), stdout: "pipe", stderr: "pipe" });
+
+    test("an update that waits for the lock writes no old text over a check that lands while it waits", async () => {
+      const store = tempStore();
+      const { repo } = repoWithHistory();
+      putNote(store, { id: "n", scope: SCOPE, last_verified: "2020-01-10T00:00:00Z" });
+      const lock = store.statePath("git-lock");
+      const token = takeLock(lock)!;
+      const run = spawnAsOf(store, "2020-02-15T12:00:00Z", { id: "n", body: "from the old session" }, repo);
+      // The update reads the note, finds it older than --as-of, and waits for the lock. Then a check lands.
+      await Bun.sleep(1500);
+      putNote(store, { id: "n", scope: SCOPE, last_verified: "2020-03-10T00:00:00Z", body: "checked later" });
+      dropLock(lock, token);
+      expect(JSON.parse(await new Response(run.stdout).text())).toEqual({ status: "newer", id: "n", last_verified: "2020-03-10T00:00:00Z" });
+      expect(store.find("n")!.body).toBe("checked later");
+    });
+
+    test("an update finds the hashes of its anchors, which run the git filters, before it takes the lock", async () => {
+      const store = tempStore();
+      const repo = tempRepo({ remote: "https://github.com/acme/billing.git" });
+      mkdirSync(join(repo, "src"));
+      writeFileSync(join(repo, "src/a.ts"), "export const a = 1;\n");
+      writeFileSync(join(repo, ".gitattributes"), "*.ts filter=slow\n");
+      sh(repo, "git", "add", "-A");
+      sh(repo, "env", "GIT_AUTHOR_DATE=2020-02-01T10:00:00Z", "GIT_COMMITTER_DATE=2020-02-01T10:00:00Z", "git", "commit", "-q", "-m", "a");
+      // A slow smudge filter, which says when it starts.
+      const started = join(tempDir(), "started");
+      sh(repo, "git", "config", "filter.slow.smudge", `touch '${started}'; sleep 1; cat`);
+      putNote(store, { id: "n", scope: SCOPE, last_verified: "2020-01-10T00:00:00Z", anchors: ["src/a.ts"] });
+      const run = spawnAsOf(store, "2020-02-15T12:00:00Z", { id: "n", body: "from the old session" }, repo);
+      while (!existsSync(started)) await Bun.sleep(20);
+      // Another writer while the filter runs: it gets the lock at once.
+      const other = new Store(store.home);
+      other.gitLockWaitMs = 50;
+      expect(other.withGitLock(() => true)).toBe(true);
+      expect(JSON.parse(await new Response(run.stdout).text())).toMatchObject({ status: "updated", id: "n" });
+      expect(store.find("n")!.anchor_hashes?.["src/a.ts"]).toBeDefined();
     });
 
     // The old conversation knows less than the check that came after it. Its text must not stand under the newer date.

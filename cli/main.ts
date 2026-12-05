@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
-import { openAudits, proposeAudit, readAudit } from "./audit.ts";
+import { auditBase, blockedBy, openAudits, proposeAudit, readAudit, recordSeen, seenOther } from "./audit.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
-import { costNotice, RUN_ENV, startRun, waitRun } from "./audit-run.ts";
+import { BASE_ENV, checkWeeklyCommand, costNotice, READ_FILE, RUN_ENV, startRun, TOKEN_ENV, waitRun } from "./audit-run.ts";
 import { rememberRepo } from "./repos.ts";
 import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
 import { REPO_FILES, globalInstructions } from "./instructions.ts";
@@ -23,14 +23,14 @@ import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, sameTime, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
 import { transcriptOf, workAfter } from "../hooks/transcript.ts";
 import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
-import { Store, git } from "./store.ts";
+import { Store, type StoredNote, git, noteText } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote, NewerNoteError } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -97,13 +97,19 @@ const USAGE = `kb - a personal knowledge store for coding agents
   kb budget [--repo .]                   what a session start gives of each note: a brief, an index
                                          line, nothing until its trigger, or nothing at all
   kb audit [--repo .] [--no-wait]        start an agent that audits this repo's notes, and print the
-                                         page link. Outside any repo, it audits the global notes
+                                         page link. Outside any repo, it audits the global notes. A
+                                         session start also runs it once a week by itself
+                                         (auditEveryDays in local.json, 0 turns it off): it applies
+                                         each rewrite and keep, and leaves each trash, merge and
+                                         promote for you. The did line names the undo
   kb audit propose --file <path> [--repo .]
                                          save /kb:audit's proposal for the page, from the JSON in a
                                          file. Without --file, the JSON comes from stdin
   kb audit status [--repo .]             where the audit of this scope stands, and the notes the user
                                          sent back for a rewrite
-  kb audit undo [--repo .]               take back the last Apply of this scope, whoever pressed it. A
+  kb audit undo [<apply-id>] [--repo .]  take back the last Apply of this scope, whoever pressed it, or
+                                         the Apply with this id, of any scope. kb keeps each receipt
+                                         as long as the trash keeps notes (30 days). A
                                          note still as the Apply left it goes back. A note that changed
                                          since stays, and the undo names it. The rules the Apply added
                                          to an instruction file come out, each only when its lines and
@@ -381,18 +387,21 @@ function addNote(store: Store, args: Args, text: string): Output {
       throw new KbError(`the note ${existing.id} has the scope "${existing.scope}", and an update keeps it. Remove "scope" from the input to update the note.`);
     }
     // The note was checked after that time. Old text must not go under the newer check, so nothing changes.
-    if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) {
-      return {
-        json: { status: "newer", id: existing.id, last_verified: existing.last_verified },
-        text: `newer ${existing.id}: the note was checked at ${existing.last_verified}, after the time of --as-of. Nothing changed.`,
-      };
-    }
+    // The write checks again under the lock: a check may land while it waits.
+    const newer = (error: NewerNoteError): Output => ({ json: { status: "newer", id: error.id, last_verified: error.lastVerified }, text: error.message });
+    if (asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) return newer(new NewerNoteError(existing.id, existing.last_verified));
     if (mark) input.confidence = "low";
     // The undo writes the old bytes back, by the receipt that kb saved before the write. A trash
     // would lose the note that was there before. The list of a recovery keeps the operation id.
     // An update of a run that changes no content would only mark the note unconfirmed again.
     const unchanged = fenced === undefined ? undefined : (id: string) => new KbError(`an automatic recovery updates a note only to change its content (${CONTENT_FIELDS.join(", ")}), and this update of ${id} changes none (kb drops ${CHECK_FIELDS.join(", ")}). Nothing changed.`);
-    const updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }), unchanged } : {});
+    let updated: ReturnType<typeof updateNote>;
+    try {
+      updated = updateNote(store, input as Record<string, unknown> & { id: string }, repo, asOf, from, unconfirmed ? { auto: { by: writer }, onReceipt: (id, op) => recovered(id, "updated", { op }), unchanged } : {});
+    } catch (error) {
+      if (error instanceof NewerNoteError) return newer(error);
+      throw error;
+    }
     // A recovery says what it did in one line for the whole session, not one per note.
     const undo = auto && !mark && updated.op ? logDid(store, `Updated the note "${existing.title}" by itself.`, `kb revert ${updated.id} ${updated.op}`) : [];
     return withLines(added("updated", updated, store.notes().find((n) => n.id === updated.id) ?? existing, repo.scope !== null), undo);
@@ -579,6 +588,7 @@ function cmdShow(store: Store, args: Args): Output {
   // A read changes nothing in the store. The log on this machine records it. A look into the
   // trash is marked, so it never counts as activity of the note.
   logEvent(store, { ev: "show", note: note.id, why: whyOf(args), ...(note.trashed ? { trashed: true as const } : {}) });
+  seen(store, [note]);
   // The reader is about to act on the note, so this is the moment to say that its files changed.
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
@@ -593,7 +603,7 @@ function cmdShow(store: Store, args: Args): Output {
   const lines = `${diff.text ? `${CHANGED_LINES}\n${diff.text}\n` : ""}${diff.unknown.length > 0 ? `${changedUnknown(diff.unknown)}\n` : ""}`;
   const mark = changed.length > 0 ? `\n${CHANGED_MARK}${note.verified_at_commit ? ` (${note.verified_at_commit})` : ""}: ${changed.join(", ")}. ${changedAsk("this note", note.id)}\n${lines}` : "";
   const more = { ...(diff.text ? { changed_lines: diff.text } : {}), ...(diff.unknown.length > 0 ? { changed_lines_unknown: diff.unknown } : {}) };
-  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...more } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
+  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...more } : note, text: `# ${relative(store.home, note.path)}${mark}\n${noteText(note).trimEnd()}` };
 }
 
 function cmdSearch(store: Store, args: Args): Output {
@@ -601,9 +611,11 @@ function cmdSearch(store: Store, args: Args): Output {
   if (!query) throw new KbError("usage: kb search <words> [--scope s] [--trash] [--check]");
   const scope = scopeFilter(store, args);
   const first = resolveRepo(String(args.flags.get("repo") ?? "."), store).scope ?? undefined;
-  const { hits, complete } = searchNotes(store, query, { scope, trash: inTrash(args), first });
+  const { hits, complete, notes } = searchNotes(store, query, { scope, trash: inTrash(args), first });
   // `hits` counts the notes with every word. The closest notes are not hits, so they have their own field.
-  const found = new Set(hits.map((h) => h.id)).size;
+  const ids = new Set(hits.map((h) => h.id));
+  const found = ids.size;
+  seen(store, notes);
   logEvent(store, { ev: "search", query, ...(complete ? { hits: found, complete } : { hits: 0, complete, closest: found }), why: whyOf(args) });
   // One line per note. The body lines that matched follow it, because the title is already there.
   const rows: string[] = [];
@@ -627,6 +639,12 @@ function cmdSearch(store: Store, args: Args): Output {
 
 const inTrash = (args: Args) => args.flags.has("trash");
 
+/** Under the weekly token, records the text of each note that a read gave the agent (autoPropose). */
+const seen = (store: Store, notes: StoredNote[]) => {
+  const token = process.env[TOKEN_ENV];
+  if (token) recordSeen(store, token, notes);
+};
+
 function cmdList(store: Store, args: Args): Output {
   const scope = scopeFilter(store, args);
   const trash = inTrash(args);
@@ -634,6 +652,7 @@ function cmdList(store: Store, args: Args): Output {
   const found = store.notes({ trashed: trash }).filter((n) => scope === undefined || n.scope === scope);
   // The trash lists the most recently trashed note first.
   const notes = trash ? found.sort(byTrashedAt) : rank(found, lastActivity(store));
+  seen(store, notes);
   const rows = notes.map((n) => ({
     id: n.id,
     kind: n.kind,
@@ -690,11 +709,12 @@ function cmdVerdict(store: Store, verdict: string | undefined, ids: string[], se
  * changes. A note that `session` wrote keeps the mark. Returns the ids of those notes.
  */
 function confirmNotes(store: Store, ids: string[], session: string | undefined): string[] {
-  const marked = store.notes().filter((n) => ids.includes(n.id) && n.unconfirmed);
+  const marked = store.notes().filter((n) => ids.includes(n.id) && (n.unconfirmed || n.rewritten_by_audit));
   const own = marked.filter((n) => ownWrite(n, session));
   const confirmed = marked.filter((n) => !own.includes(n));
   if (confirmed.length > 0) {
-    for (const { path: _path, trashed: _trashed, unconfirmed: _mark, unconfirmed_by: _by, ...note } of confirmed) store.writeNote(note);
+    // A helped verdict also ends the mark of a note that the automatic audit rewrote.
+    for (const { path: _path, trashed: _trashed, unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...note } of confirmed) store.writeNote(note);
     afterWrite(store, `kb: confirm ${confirmed.map((n) => n.id).join(" ")}`);
   }
   return own.map((n) => n.id);
@@ -838,6 +858,7 @@ function cmdVerify(store: Store, args: Args): Output {
     // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
     delete note.unconfirmed;
     delete note.unconfirmed_by;
+    delete note.rewritten_by_audit;
     store.writeNote(note);
     ids.push(note.id);
   }
@@ -1123,9 +1144,11 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   const scope = repo.scope ?? "global";
   // The audit agent itself only asks where the audit stands: it never starts another one.
   const sub = args.positional[0] ?? (process.env[RUN_ENV] ? "status" : undefined);
-  if (sub !== undefined && sub !== "propose" && sub !== "status" && sub !== "undo") throw new KbError("usage: kb audit [propose | status | undo] [--repo .] [--no-wait]");
+  if (sub !== undefined && sub !== "propose" && sub !== "status" && sub !== "undo") throw new KbError("usage: kb audit [propose | status | undo [<apply-id>]] [--repo .] [--no-wait]");
   if (sub === "undo") {
-    const outcome = undoAudit(store, scope);
+    // With an id, the undo takes back that Apply, of any scope: the line of the weekly run names it.
+    const id = args.positional[1];
+    const outcome = id ? undoAudit(store, null, id) : undoAudit(store, scope);
     return { json: outcome, text: undoText(outcome) };
   }
   // The link goes to the server that is running: the port kb serve recorded, or the default.
@@ -1140,7 +1163,7 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   if (sub === "propose") {
     const proposal = parseInput(await input(), 'kb audit propose reads {"items": [...]}, from --file <path> or on stdin');
     store.ensure();
-    const audit = proposeAudit(store, proposal, repo);
+    const audit = proposeAudit(store, proposal, repo, autoPropose(store, scope));
     return open(audit.items.length, `saved ${audit.items.length} cards for ${scope}`);
   }
   if (sub === undefined) {
@@ -1167,7 +1190,32 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   const r = audit.result;
   const lines = [`the audit of ${scope} was applied at ${r.at}`, ...resultGroups(r).filter(([, ids]) => ids.length).map(([name, ids]) => `${name}: ${ids.join(", ")}`)];
   if (r.requests.length) lines.push("sent back for a rewrite:", ...r.requests.map((q) => `  ${q.id}: ${q.request}`));
+  if (r.stopped?.length) lines.push(...r.stopped);
   return { json: { scope, status: "applied", ...r }, text: lines.join("\n") };
+}
+
+/**
+ * In the weekly run, the proposal carries the run's token, so the run applies only its own. It is
+ * saved only while the audit of the scope is as it was when the run started, and no Apply of the
+ * scope waits for an undo: a proposal or picks of the user from the meantime stay.
+ */
+function autoPropose(store: Store, scope: string): Parameters<typeof proposeAudit>[3] {
+  const token = process.env[TOKEN_ENV];
+  if (!token) return undefined;
+  if (process.env[RUN_ENV] !== scope) throw new KbError(`the weekly run audits ${process.env[RUN_ENV]}, not ${scope}`);
+  const base = process.env[BASE_ENV] ?? "";
+  // The revisions of the notes when the agent started. The runner wrote them, out of the agent's reach.
+  let read: Record<string, string> | undefined;
+  try {
+    const saved = JSON.parse(readFileSync(store.statePath(READ_FILE), "utf8")) as { token?: unknown; revs?: unknown };
+    if (saved?.token === token && saved.revs && typeof saved.revs === "object") read = saved.revs as Record<string, string>;
+  } catch {
+    // no record
+  }
+  if (!read) throw new KbError("the weekly run has no record of the notes that its agent read. It proposes nothing.");
+  // A note that the agent read in another text has no known base: its picks wait as changed notes.
+  for (const id of seenOther(store, token, read)) delete read[id];
+  return { token, read, may: (old) => (auditBase(old) !== base ? `the audit of ${scope} changed while the weekly run read the notes. It proposes nothing.` : blockedBy(old)) };
 }
 
 /** Where a rule the user states goes. The note skill writes it there, never to kb. */
@@ -1244,9 +1292,12 @@ async function main(): Promise<number> {
     json = args.flags.has("json");
     // Inside an automatic recovery run, kb holds the run to its own limits, whatever it passes.
     checkRunCommand(command, args.flags);
+    // In the weekly audit run, `kb audit propose` is the agent's only write.
+    checkWeeklyCommand(command, args.positional);
     const store = new Store();
-    // A note whose time in the trash is up is gone before any command reads the store.
-    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help")) {
+    // A note whose time in the trash is up is gone before any command reads the store. Not in the weekly run: its
+    // commands read the store, and its one write is its proposal, so no step of its commands deletes a note or a receipt.
+    if (command && store.exists() && !INFO_COMMANDS.includes(command) && !args.flags.has("help") && !process.env[TOKEN_ENV]) {
       // Housekeeping must never stop the command, above all a restore or a delete.
       try {
         tidyTrash(store);

@@ -7,9 +7,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { join, normalize, sep } from "node:path";
-import { applyAudit, auditData } from "./audit.ts";
+import { StaleApplyError, applyAudit, auditData } from "./audit.ts";
 import { startRun } from "./audit-run.ts";
-import { StaleApplyError, undoAudit, undoText } from "./audit-undo.ts";
+import { undoAudit, undoText } from "./audit-undo.ts";
 import { KbError } from "./note.ts";
 import { pageData, storeVersion } from "./page.ts";
 import { repoRoot } from "./repos.ts";
@@ -101,9 +101,11 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     if (request.method !== "POST") return json({ error: "not found" }, 404);
     const input = await body(request);
     if (typeof input?.scope !== "string") throw new KbError("scope: must be a repo id or global");
+    // The revision of the proposal that the page shows. Without it, a page of an older proposal could approve the cards of a newer one.
+    if (typeof input.rev !== "string") throw new KbError("rev: must be the revision of the audit that the page shows");
     return json(applyAudit(store, input.scope, input));
   }
-  // Undo takes back the last Apply of the scope, also one that the page did not make.
+  // Undo takes back the Apply that the page shows, also one that the page did not make.
   if (url.pathname === "/api/audit/undo") {
     if (request.headers.get("x-kb-token") !== key.token) return json({ error: NO_KEY }, 403);
     if (request.method !== "POST") return json({ error: "not found" }, 404);
@@ -111,6 +113,7 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     const scope = input?.scope;
     if (typeof scope !== "string") throw new KbError("scope: must be a repo id or global");
     // The id of the Apply that the page shows. Without it, a stale page could take back a newer Apply.
+    // A newer Apply of the same note keeps that note: the undo compares its bytes.
     if (typeof input?.applyId !== "string") throw new KbError("applyId: must be the id of the Apply that the page shows");
     const outcome = undoAudit(store, scope, input.applyId);
     return json({ ...outcome, text: undoText(outcome) });

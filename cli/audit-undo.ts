@@ -1,6 +1,6 @@
-// `kb audit undo`: take back the last Apply of a scope. The Apply kept a receipt: for each note it
-// changed, the file before and after, with its place (notes/ or trash/). The undo does not look in
-// the store's history for the Apply, because a sync can squash or rewrite that commit.
+// `kb audit undo`: take back an Apply, the last one of a scope or the one with an id. Each Apply kept
+// a receipt: for each note it changed, the file before and after, with its place (notes/ or trash/).
+// The undo does not look in the store's history for the Apply, because a sync can squash or rewrite that commit.
 //
 // The undo converges, one note at a time. It reads each file of a note once and sorts it: as the
 // Apply found it, as the Apply left it, or other. A note as the Apply left it goes back. A note as
@@ -13,18 +13,17 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { type Applied, type AppliedNote, type NoteFile, bytesOf, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
+import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
-/** The page asked to undo an Apply that is not the last one of the scope. The server answers 409. */
-export class StaleApplyError extends KbError {}
+export { StaleApplyError };
 
 /** The receipt once it is used: it keeps no note text, so the notes of the Apply do not stay in the audits file. */
-const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, notes: [], undone });
+const used = (applied: Applied, undone: AuditUndone): Applied => ({ id: applied.id, at: applied.at, ...(applied.seq ? { seq: applied.seq } : {}), ...(applied.auto ? { auto: true as const } : {}), notes: [], undone });
 
 const inTrash = (state: NoteFile) => state.path.startsWith(`trash${sep}`);
 
@@ -47,19 +46,35 @@ interface Seen {
  */
 type NoteOutcome = { done: "back" | "done" } | { kept: string } | { open: string; step?: string };
 
-export function undoAudit(store: Store, scope: string, applyId?: string): UndoOutcome {
-  return underLock(store, `undo the Apply of ${scope}`, () => undoLocked(store, scope, applyId));
+/**
+ * Take back an Apply. With only a scope, the last Apply of that scope. With an id, that Apply: in
+ * the scope when one is given (the page), or in any scope (`kb audit undo <id>`, from any folder).
+ */
+export function undoAudit(store: Store, scope: string | null, applyId?: string): UndoOutcome {
+  return underLock(store, `undo the Apply ${applyId ?? `of ${scope}`}`, () => undoLocked(store, scope, applyId));
 }
 
-function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome {
+function undoLocked(store: Store, given: string | null, applyId?: string): UndoOutcome {
   const all = readAll(store);
-  const audit = all[scope];
-  const applied = audit?.applied;
+  let audit: Audit | undefined;
+  let applied: Applied | undefined;
+  if (applyId === undefined) {
+    audit = given === null ? undefined : all[given];
+    applied = lastReceipt(audit);
+  } else {
+    ({ audit, applied } = findReceipt(all, applyId) ?? {});
+    if (given !== null && audit?.scope !== given) throw new StaleApplyError(`kb no longer keeps the Apply that this page shows for ${given}. Reload the page.`);
+  }
+  const scope = audit?.scope ?? given ?? "global";
   const nothing = (reason: string): UndoOutcome => ({ status: "nothing", scope, reason });
-  if (!audit || !applied) return nothing(`nothing to undo for ${scope}: kb has no Apply of its audit to take back`);
-  if (applyId !== undefined && applyId !== applied.id) throw new StaleApplyError(`the Apply that this page shows is not the last Apply of ${scope}. Reload the page.`);
-  if (applied.undone) return nothing(`nothing to undo for ${scope}: the last Apply was taken back at ${applied.undone.at}`);
+  if (!audit || !applied) return nothing(applyId === undefined ? `nothing to undo for ${scope}: kb has no Apply of its audit to take back` : `nothing to undo: kb keeps no Apply ${applyId}. A receipt lives ${store.config().trashDays} days.`);
+  if (applied.undone) return nothing(`nothing to undo for ${scope}: ${applyId === undefined ? "the last Apply" : `the Apply ${applyId}`} was taken back at ${applied.undone.at}`);
   refuseGitBusy(store, `undo the Apply of ${scope}`);
+  const receipts = audit.receipts!;
+  const place = receipts.indexOf(applied);
+  // A newer Apply that is not taken back may have written a note of this one again, even to the bytes this one left, also
+  // after a move to another scope. Its undo goes first: else this undo writes over it, and it cannot be taken back. Only those notes wait.
+  const blocking = laterApplies(all, audit, applied);
 
   const byId = new Map<string, Place[]>();
   for (const file of [...store.notes(), ...store.notes({ trashed: true })]) byId.set(file.id, [...(byId.get(file.id) ?? []), file]);
@@ -89,7 +104,11 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   const open: AppliedNote[] = [];
   const steps = new Map<string, string>();
   for (const note of applied.notes) {
-    const outcome = undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
+    const first = blocking([note.id])[0]?.id;
+    // A note that a newer Apply changed too waits for its undo, also when it looks as before this Apply: the newer
+    // Apply may have written these bytes back, and its undo then brings back the bytes that this one must take back.
+    const outcome: NoteOutcome =
+      first !== undefined ? { open: `the newer Apply ${first} changed it too`, step: waitStep(first) } : undoNote(store, note, byId.get(note.id) ?? [], { write, remove, create });
     if (!("open" in outcome)) rmSync(noLinkCopy(store, note.id), { force: true });
     if ("done" in outcome) {
       undone.notes.push(note.id);
@@ -106,7 +125,8 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   const rules = applied.instructions;
   let rulesLeft = false;
   let rulesStayed: Splice[] = [];
-  if (rules) {
+  // A receipt that only names the file of a rule the user wrote has nothing to take out.
+  if (rules && rules.splices.length > 0) {
     try {
       ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, applied, rules, open));
     } catch (error) {
@@ -120,17 +140,28 @@ function undoLocked(store: Store, scope: string, applyId?: string): UndoOutcome 
   if (open.length > 0 || rulesLeft) {
     // The receipt stays, with only what is left, and a new Apply waits for it.
     const settle = open.filter((note) => !steps.has(note.id));
+    // Every newer Apply that still blocks a note waits, newest first: a finished undo takes only its own step out.
+    const waiting = open.filter((note) => blocking([note.id]).length > 0).map((note) => note.id);
     const left = [
-      ...steps.values(),
+      ...blocking(waiting).map((other) => waitStep(other.id)),
+      ...new Set(open.filter((note) => steps.has(note.id) && !waiting.includes(note.id)).map((note) => steps.get(note.id)!)),
       ...(settle.length > 0 ? [`settle the files of ${settle.map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];
-    undone.left = `${left.join(", and ")}, then run kb audit undo again.`;
     const instructions = rulesLeft ? rules : rulesStayed.length > 0 ? { ...rules!, splices: rulesStayed } : undefined;
-    audit.applied = { ...applied, notes: open, instructions, left: undone.left };
+    receipts[place] = { ...applied, notes: open, instructions, ...whatIsLeft(applied.id, left) };
+    undone.left = receipts[place].left;
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
-    audit.applied = used(applied, undone);
+    receipts[place] = used(applied, undone);
+    // An older undo that waited for this one no longer does: its steps, its text and its next command lose this undo together.
+    const finished = waitStep(applied.id);
+    for (const each of Object.values(all)) {
+      each.receipts?.forEach((other, i) => {
+        if (!other.steps?.includes(finished)) return;
+        each.receipts![i] = { ...other, ...whatIsLeft(other.id, other.steps.filter((step) => step !== finished)) };
+      });
+    }
   }
   writeAll(store, all);
   logWrites(store, "restore", restored);
@@ -235,18 +266,36 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   const elsewhere = resolvesTo(rules.path);
   if (elsewhere !== rules.path) throw new KbError(`it leads to ${elsewhere === undefined ? "nothing" : shortPath(elsewhere)} now, not to the file that the Apply wrote`);
   const text = existsSync(rules.path) ? readFileSync(rules.path, "utf8") : "";
-  // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's.
+  // A pending Apply may have stopped before it wrote the file: a rule there now may be the user's. A carried
+  // rule is kb's all the same: an earlier Apply wrote it.
   if (applied.pending && !rules.written) {
-    const there = rules.splices.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
-    return { report: { file: rules.name, removed: 0, gone: rules.splices.length - there, kept: 0, ...(there > 0 ? { unmarked: there } : {}) }, stayed: [] };
+    const fresh = rules.splices.filter((splice) => !splice.carried);
+    const there = fresh.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
+    const unmarked = { gone: fresh.length - there, ...(there > 0 ? { unmarked: there } : {}) };
+    if (fresh.length === rules.splices.length) return { report: { file: rules.name, removed: 0, kept: 0, ...unmarked }, stayed: [] };
+    const carried = undoRules(store, { ...applied, pending: undefined }, { ...rules, splices: rules.splices.filter((splice) => splice.carried) }, open);
+    return { report: { ...carried.report, gone: carried.report.gone + unmarked.gone, ...(there > 0 ? { unmarked: there } : {}) }, stayed: carried.stayed };
   }
   // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
   // A note in the trash counts too: a restore brings it back still marked as moved.
   const marked = [...store.notes(), ...store.notes({ trashed: true })].filter((note) => note.promoted_to);
   const promoted = new Set(marked.map((note) => note.id));
-  // The receipt names only the notes of this Apply. Any note marked as moved to a file of this name
-  // needs its rule too, from any scope and any Apply: a removal must leave each of its lines in the file.
-  const needs: Need[] = marked.filter((note) => note.promoted_to === basename(rules.name) && note.promoted_rule).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
+  // The receipt names only the notes of this Apply. Any note marked as moved to this file needs its rule
+  // too, from any scope and any Apply: a removal must leave each of its lines in the file. The receipts
+  // of this machine say to which file a note's rule went. A note that none names (an Apply that is
+  // gone, or another machine's) counts for every file of its name: the name it was promoted through, or
+  // the name of the file at the end of the link. A link and the file it leads to are one file.
+  const files = new Map<string, Set<string>>();
+  for (const audit of Object.values(readAll(store))) {
+    for (const each of audit.receipts ?? []) {
+      if (each.undone || !each.instructions) continue;
+      const ids = [...each.instructions.splices.flatMap((splice) => splice.notes ?? []), ...(each.instructions.reused ?? [])];
+      for (const id of ids) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
+    }
+  }
+  const names = [basename(rules.name), basename(rules.path)];
+  const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? names.includes(note.promoted_to!);
+  const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
   const held = rules.splices.filter((splice) => holds(splice).length > 0);
   const settled = held.filter((splice) => holds(splice).some((id) => !open.some((note) => note.id === id)));

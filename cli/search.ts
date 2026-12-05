@@ -2,8 +2,7 @@
 // A word also finds its other forms: "retry" finds "retries", and "migrations" finds "migration".
 // A form never widens a query to another word: "note" does not find "not".
 
-import { readFileSync } from "node:fs";
-import type { Store, StoredNote } from "./store.ts";
+import { type Store, type StoredNote, noteText } from "./store.ts";
 import { STOP_WORDS, fold, meaningWords, stem } from "./words.ts";
 
 export interface Hit {
@@ -26,6 +25,8 @@ export interface SearchResult {
   hits: Hit[];
   /** False when no note has every word. The hits are then the notes with the most words. */
   complete: boolean;
+  /** The notes of the hits, as they were read, so a caller can record the text that the hits came from. */
+  notes: StoredNote[];
 }
 
 /** A stem under this length is too short to stand for a word: it would match by chance. */
@@ -55,7 +56,7 @@ export function searchNotes(store: Store, query: string, options: SearchOptions 
   const notes = [...store.notes(), ...(options.trash ? store.notes({ trashed: true }) : [])].filter(
     (n) => !options.scope || n.scope === options.scope,
   );
-  if (words.length === 0) return { hits: [], complete: true };
+  if (words.length === 0) return { hits: [], complete: true, notes: [] };
   const stemOf = new Map(words.flatMap((word) => {
     const found = queryStem(word);
     return found === undefined ? [] : [[word, found] as const];
@@ -63,7 +64,7 @@ export function searchNotes(store: Store, query: string, options: SearchOptions 
 
   const found: { note: StoredNote; matched: number; hits: Hit[] }[] = [];
   for (const note of notes) {
-    const lines = readFileSync(note.path, "utf8").split("\n");
+    const lines = noteText(note).split("\n");
     // In the frontmatter only the title line counts, so an id or scope never makes a hit.
     const bodyStart = lines.indexOf("---", 1) + 1;
     const matched = new Set<string>();
@@ -87,12 +88,10 @@ export function searchNotes(store: Store, query: string, options: SearchOptions 
   const near = (h: Hit) => (h.trashed ? 3 : h.scope === options.first ? 0 : h.scope === "global" ? 1 : 2);
   const best = Math.max(0, ...found.map((f) => f.matched));
   const complete = best === words.length;
-  if (!complete && best < 2) return { hits: [], complete: true };
-  const hits = found
-    .filter((f) => f.matched === best)
-    .flatMap((f) => f.hits)
-    .sort((a, b) => near(a) - near(b) || a.id.localeCompare(b.id) || a.line - b.line);
-  return { hits, complete };
+  if (!complete && best < 2) return { hits: [], complete: true, notes: [] };
+  const kept = found.filter((f) => f.matched === best);
+  const hits = kept.flatMap((f) => f.hits).sort((a, b) => near(a) - near(b) || a.id.localeCompare(b.id) || a.line - b.line);
+  return { hits, complete, notes: kept.map((f) => f.note) };
 }
 
 export const search = (store: Store, query: string, options: SearchOptions = {}): Hit[] => searchNotes(store, query, options).hits;

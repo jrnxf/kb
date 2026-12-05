@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
-import { dropExpiredReceipts } from "./audit.ts";
+import { dropExpiredReceipts, heldInTrash, underLock } from "./audit.ts";
 import { type WriteOp, logEvent, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
@@ -128,32 +128,71 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * `op` names the receipt, which `kb revert` takes. When the receipt or the lock fails, nothing is written.
  * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
  * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
- * `confirm`: a person made the change, in the page, so it ends the mark.
+ * `confirm`: a person made the change, in the page, so it ends the mark, and the mark of an automatic audit rewrite (Note.rewritten_by_audit).
  */
 export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
-  let written: { id: string; path: string; op?: string };
-  if (!auto) {
-    const { note } = buildUpdate(store, given, repo, asOf, undefined, confirm);
-    written = { id: note.id, path: store.writeNote(note) };
-  } else {
-    const held = store.withGitLock(() => {
-      const { note, existing } = buildUpdate(store, given, repo, asOf, auto);
-      if (unchanged && !changesContent(note, existing)) throw unchanged(existing.id);
-      const before = readFileSync(existing.path);
+  let written: { id: string; path: string; op?: string } | undefined;
+  // The hashes of the anchors run git, and its filters, which may be slow: kb finds them before it takes the lock.
+  // Under the lock the note must still be the one they were found for. Else kb finds them again.
+  for (let tries = 0; written === undefined; tries++) {
+    const seen = store.notes().find((n) => n.id === given.id);
+    if (!seen) throw new KbError(`no active note with id "${given.id}"`);
+    if (tries === 3) throw new KbError(`${given.id} changed while kb wrote it, three times. Nothing changed. Try again.`);
+    const checks = anchorChecks(seen, given, repo, asOf);
+    // Under the lock, from the read of the note to its write: an Apply or an undo that writes the note in between would lose this edit, or this edit theirs.
+    const held = store.withGitLock((): { id: string; path: string; op?: string } | null => {
+      const existing = store.notes().find((n) => n.id === given.id);
+      // Old text must not go under a check that landed while this write waited for the lock.
+      if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
+      if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
+      const { note } = buildUpdate(store, given, repo, asOf, auto, confirm, checks);
+      if (!auto) return { id: note.id, path: store.writeNote(note) };
+      const stored = existing!;
+      if (unchanged && !changesContent(note, stored)) throw unchanged(stored.id);
+      const before = readFileSync(stored.path);
       const after = Buffer.from(serializeNote(note), "utf8");
       const op = saveReceipt(store, note.id, before, after);
       onReceipt?.(note.id, op);
-      writeAtomic(existing.path, after);
-      store.track(existing.path);
-      return { id: note.id, path: existing.path, op };
+      writeAtomic(stored.path, after);
+      store.track(stored.path);
+      return { id: note.id, path: stored.path, op };
     });
     if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
-    written = held;
+    if (held !== null) written = held;
   }
   // The commit takes the git lock itself, so it runs after the lock above is free.
   afterWrite(store, `kb: update ${written.id}`);
   logWrites(store, "update", [written.id], [], from);
   return written;
+}
+
+/** The note was checked after the time of `--as-of`, so kb changed nothing. */
+export class NewerNoteError extends KbError {
+  constructor(
+    readonly id: string,
+    readonly lastVerified: string,
+  ) {
+    super(`newer ${id}: the note was checked at ${lastVerified}, after the time of --as-of. Nothing changed.`);
+  }
+}
+
+/** The scope and the anchors that an update leaves, as one string to compare. */
+const anchorsOf = (existing: Note, given: Record<string, unknown>) => `${existing.scope} ${JSON.stringify("anchors" in given ? given.anchors : existing.anchors)}`;
+
+/** What a change of content records of the code: the commit, and the hashes of the anchors. Found before the lock. */
+interface AnchorChecks {
+  anchors: string;
+  commit: string | null;
+  hashes?: AnchorHashes;
+}
+
+function anchorChecks(existing: StoredNote, given: Record<string, unknown>, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined): AnchorChecks | undefined {
+  if (!["title", "body", "anchors"].some((key) => key in given)) return undefined;
+  const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
+  const anchors = "anchors" in given ? given.anchors : existing.anchors;
+  // In the repo of the note, the check saw the files: their hashes go with it.
+  const hashes = repo.scope === existing.scope && repo.root ? checkedHashes(anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
+  return { anchors: anchorsOf(existing, given), commit, hashes };
 }
 
 /** The fields of a note that hold what it says and when it loads. */
@@ -163,9 +202,9 @@ export const CONTENT_FIELDS = ["title", "body", "kind", "anchors", "triggers", "
 const changesContent = (note: Note, existing: Note) => CONTENT_FIELDS.some((field) => JSON.stringify(note[field]) !== JSON.stringify(existing[field]));
 
 /** The note that an update makes: the given fields merged over the active note. Nothing is written. */
-function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false): { note: Note; existing: StoredNote } {
+function buildUpdate(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined, auto?: { by?: string }, confirm = false, checks?: AnchorChecks): { note: Note; existing: StoredNote } {
   // Only kb sets or ends the mark of a note that no person read: the mark from a writer is left out.
-  const { unconfirmed: _mark, unconfirmed_by: _by, ...input } = given;
+  const { unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...input } = given;
   const existing = store.notes().find((n) => n.id === input.id);
   if (!existing) throw new KbError(`no active note with id "${input.id}"`);
   rejectSecrets({ title: input.title, body: input.body, anchors: input.anchors, triggers: input.triggers }, `the new text of ${existing.id}`);
@@ -180,17 +219,17 @@ function buildUpdate(store: Store, given: Record<string, unknown> & { id: string
   } else if (confirm) {
     delete merged.unconfirmed;
     delete merged.unconfirmed_by;
+    delete merged.rewritten_by_audit;
   }
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
   // Only a change of content says that somebody looked at the fact again. A trigger says when the
   // note loads, not what is true, so new triggers alone verify nothing.
-  if (["title", "body", "anchors"].some((key) => key in input)) {
+  if (checks) {
     merged.last_verified = asOf ?? nowIso();
-    const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
-    if (repo.scope === existing.scope && commit) merged.verified_at_commit = commit;
+    if (repo.scope === existing.scope && checks.commit) merged.verified_at_commit = checks.commit;
     // In the repo of the note, the check saw the files: their hashes go with it. A change from
     // another place (the page, another folder) saw no file, so each anchor keeps the hash it has.
-    if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checkedHashes(merged.anchors, repo.root, asOf === undefined ? undefined : commit);
+    if (repo.scope === existing.scope && repo.root) merged.anchor_hashes = checks.hashes;
   }
   return { note: validateNote(merged), existing };
 }
@@ -243,12 +282,20 @@ export function moveNotes(store: Store, ids: string[], toTrash: boolean): string
   return moved;
 }
 
-function removeNotes(store: Store, notes: StoredNote[], message: string): string[] {
-  for (const note of notes) store.remove(note);
-  const deleted = notes.map((n) => n.id);
-  afterWrite(store, message);
-  logWrites(store, "delete", deleted);
-  return deleted;
+/**
+ * Remove the notes that `find` gives, for good. The lookup and the removal run under the store's lock:
+ * an Apply that holds it writes from a plan of the notes, and would put back a file that went in between.
+ */
+function removeNotes(store: Store, find: () => StoredNote[], message: (notes: StoredNote[]) => string): string[] {
+  return underLock(store, "delete notes", () => {
+    const notes = find();
+    if (notes.length === 0) return [];
+    for (const note of notes) store.remove(note);
+    const deleted = notes.map((n) => n.id);
+    afterWrite(store, message(notes));
+    logWrites(store, "delete", deleted);
+    return deleted;
+  });
 }
 
 /**
@@ -256,15 +303,20 @@ function removeNotes(store: Store, notes: StoredNote[], message: string): string
  * finished work, which goes to the trash. Every id is checked before the first file goes.
  */
 export function deleteNotes(store: Store, ids: string[]): string[] {
-  const notes = [...new Set(ids)].map((id) => requireNote(store, id));
-  return removeNotes(store, notes, `kb: delete ${notes.map((n) => n.id).join(" ")}`);
+  return removeNotes(
+    store,
+    () => [...new Set(ids)].map((id) => requireNote(store, id)),
+    (notes) => `kb: delete ${notes.map((n) => n.id).join(" ")}`,
+  );
 }
 
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
-  const notes = store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope);
-  if (notes.length === 0) return [];
-  return removeNotes(store, notes, scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`);
+  return removeNotes(
+    store,
+    () => store.notes({ trashed: true }).filter((n) => scope === undefined || n.scope === scope),
+    (notes) => (scope === undefined ? `kb: empty the trash (${notes.length})` : `kb: empty the trash of ${scope} (${notes.length})`),
+  );
 }
 
 // ---- a project: every note of one repo scope ----
@@ -391,9 +443,11 @@ function pruneEmpty(dir: string, root: string): void {
 
 /** Remove every note of a project for good, active and in the trash. Only when the user wants the project gone now. */
 export function deleteProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const notes = [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
-  return removeNotes(store, notes, `kb: delete the project ${scope} (${notes.length})`).sort();
+  const find = () => {
+    requireProject(store, scope);
+    return [...store.notes(), ...store.notes({ trashed: true })].filter((n) => n.scope === scope);
+  };
+  return removeNotes(store, find, (notes) => `kb: delete the project ${scope} (${notes.length})`).sort();
 }
 
 const DAY_MS = 86_400_000;
@@ -411,19 +465,35 @@ export function clearsAt(trashedAt: string, days: number): string {
 export function tidyTrash(store: Store, now = nowIso()): string[] {
   const days = store.config().trashDays;
   const expired: StoredNote[] = [];
-  let stamped = 0;
-  for (const note of store.notes({ trashed: true })) {
-    if (!note.trashed_at) {
+  const trash = store.notes({ trashed: true });
+  // The stamp writes under the lock, after kb reads the trash again: a note that another command deleted in between stays deleted.
+  const stamp = () => {
+    let n = 0;
+    for (const note of store.notes({ trashed: true })) {
+      if (note.trashed_at) continue;
       const { path, trashed: _trashed, ...rest } = note;
       writeAtomic(path, serializeNote({ ...rest, trashed_at: now }));
       store.track(path);
-      stamped++;
-    // A conflict copy waits for the user: it holds an edit that no machine kept.
-    } else if (!note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
-  }
+      n++;
+    }
+    return n;
+  };
+  const stamped = trash.some((note) => !note.trashed_at) ? (store.withGitLock(stamp) ?? 0) : 0;
+  // A conflict copy waits for the user: it holds an edit that no machine kept.
+  for (const note of trash) if (note.trashed_at && !note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
   let cleared: string[] = [];
-  if (expired.length > 0) cleared = removeNotes(store, expired, `kb: clear ${expired.length} from the trash after ${days} days: ${expired.map((n) => n.id).join(" ")}`);
-  else if (stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
+  if (expired.length > 0) {
+    // A note that an unfinished Apply or undo needs stays until an undo finishes it. The check and the delete hold the
+    // lock that an Apply holds from its receipt to its last write, so no Apply starts to need a note in between.
+    // Under the lock kb reads the trash again: a note restored and trashed again since has a new time there.
+    const ids = new Set(expired.map((note) => note.id));
+    const going = () => {
+      const held = heldInTrash(store);
+      return store.notes({ trashed: true }).filter((note) => ids.has(note.id) && !held.has(note.id) && !note.conflict_of && note.trashed_at && clearsAt(note.trashed_at, days) <= now);
+    };
+    cleared = store.withGitLock(() => removeNotes(store, going, (notes) => `kb: clear ${notes.length} from the trash after ${days} days: ${notes.map((n) => n.id).join(" ")}`)) ?? [];
+  }
+  if (cleared.length === 0 && stamped > 0) afterWrite(store, "kb: record when trashed notes went to the trash");
   try {
     pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
     pruneVersions(store, days, Date.parse(now)); // so do the old texts that `kb revert` takes

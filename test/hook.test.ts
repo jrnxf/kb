@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, closeSync, copyFileSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, ftruncateSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { SAVE_RULE } from "../cli/context.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "../hooks/checkpoint-rule.ts";
@@ -367,11 +367,17 @@ describe("SessionStart hook", () => {
     expect(out.length).toBeLessThan(10000);
   });
 
-  test("finishes well under a second with a large store", () => {
+  test("finishes well under a second with a large store", async () => {
     const store = tempStore();
     for (let i = 0; i < 500; i++) putNote(store, { id: `note-${i}`, scope: i % 2 ? "global" : "github.com/acme/billing", body: "line\n".repeat(10) });
     const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
-    runHook({ home: store.home, stdin: input(repo) }); // warm the caches
+    // Warm the caches. The index hides notes, so each warm start begins the weekly audit of one scope.
+    // Its runner works after the hook ended: the timed start waits until both runners ended, then checks the gate.
+    const log = store.statePath("audit-auto.log");
+    for (const scope of ["github.com/acme/billing", "global"]) {
+      runHook({ home: store.home, stdin: input(repo) });
+      for (let i = 0; i < 200 && !(existsSync(log) && readFileSync(log, "utf8").includes(` ${scope}: `)); i++) await Bun.sleep(25);
+    }
     // The best of three runs, so a busy machine does not fail the test: one run took 0.9 s with three suites at once.
     const runs = [1, 2, 3].map(() => runHook({ home: store.home, stdin: input(repo) }));
     for (const result of runs) {
@@ -380,6 +386,20 @@ describe("SessionStart hook", () => {
       expect(result.stdout.length).toBeLessThanOrEqual(9500);
     }
     expect(Math.min(...runs.map((run) => run.ms))).toBeLessThan(500);
+  });
+
+  test("a plugin copy with no audit skill still gives the notes at the start", () => {
+    // A half-done update can lack a skill file. Only an audit needs that file, so the start must not.
+    const plugin = tempDir("kb-plugin-");
+    for (const dir of ["cli", "hooks", "bin", "skills"]) cpSync(join(ROOT, dir), join(plugin, dir), { recursive: true });
+    copyFileSync(join(ROOT, "package.json"), join(plugin, "package.json"));
+    rmSync(join(plugin, "skills", "audit", "SKILL.md"));
+    const store = tempStore();
+    putNote(store, { id: "kept-note", title: "A note the start must show" });
+    machineConfig(store, { sync: false });
+    const result = runHook({ home: store.home, stdin: input(plain()), hook: join(plugin, "hooks", "session-start.sh") });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("kept-note");
   });
 });
 
@@ -407,7 +427,8 @@ describe("plugin files", () => {
     for await (const file of glob.scan(ROOT)) {
       const source = readFileSync(join(ROOT, file), "utf8");
       // One name, in one file: an agent runs `kb show` with no flag, and the log must name its session.
-      const allowed = file.endsWith("log.ts") ? source.replaceAll("CLAUDE_CODE_SESSION_ID", "") : source;
+      // The audit agent gets bash as its shell: kb sets that variable for its child and never reads it.
+      const allowed = file.endsWith("log.ts") ? source.replaceAll("CLAUDE_CODE_SESSION_ID", "") : file.endsWith("audit-run.ts") ? source.replaceAll("CLAUDE_CODE_SHELL:", "") : source;
       expect(allowed, file).not.toMatch(/CLAUDE_/);
     }
     expect(readFileSync(join(ROOT, "cli", "log.ts"), "utf8").split("CLAUDE_CODE_SESSION_ID")).toHaveLength(2);
@@ -1888,8 +1909,9 @@ describe("session notices", () => {
     expect(status(store, tempRepo())).toContain("Nothing waits for you.");
   });
 
-  test("more than 5 stale notes make an item, from the cache, and the cache fills in the background", async () => {
+  test("with the weekly audit off, more than 5 stale notes make an item, from the cache, and the cache fills in the background", async () => {
     const store = tempStore();
+    machineConfig(store, { auditEveryDays: 0 });
     const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
     for (let i = 0; i < 6; i++) putNote(store, { id: `old-${i}`, scope: "github.com/acme/billing", last_verified: "2020-01-01T00:00:00Z" });
     // The first start has no cache: no line, but it starts the checks.
@@ -1901,6 +1923,10 @@ describe("session notices", () => {
     expect(out).toContain(WAITS(1));
     expect(out).not.toContain("may be stale");
     expect(status(store, repo)).toContain("- 6 notes of this scope may be stale.\n  do it: /kb:audit\n");
+    // The weekly audit takes the stale notes itself, so they wait for no one.
+    machineConfig(store, { auditEveryDays: 7 });
+    expect(status(store, repo)).not.toContain("may be stale");
+    machineConfig(store, { auditEveryDays: 0 });
     // 5 or fewer: no item. A write clears the cache.
     kb(store, ["trash", "old-0"]);
     expect(existsSync(cache)).toBe(false);
@@ -1908,8 +1934,25 @@ describe("session notices", () => {
     expect(status(store, repo)).not.toContain("may be stale");
   });
 
+  test("a broken audits file does not stop the start: one copy of the rules, and the sync starts", () => {
+    const store = tempStore();
+    const remote = tempDir("kb-remote-");
+    sh(remote, "git", "init", "-q", "--bare");
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    sh(store.home, "git", "remote", "add", "origin", remote);
+    machineConfig(store, { auditEveryDays: 7, sync: true });
+    const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
+    for (let i = 0; i < 6; i++) putNote(store, { id: `old-${i}`, scope: "github.com/acme/billing", last_verified: "2020-01-01T00:00:00Z" });
+    kb(store, ["stale"], { cwd: repo });
+    writeFileSync(store.statePath("audits.json"), "null");
+    const out = runHook({ home: store.home, stdin: startInput(repo, "startup"), env: { KB_NO_SYNC: undefined } }).stdout;
+    expect(out.split(SAVE_RULE)).toHaveLength(2);
+    expect(existsSync(store.statePath("sync-last"))).toBe(true);
+  });
+
   test("kb status labels a stale count that it made anew, because the session start counts only a fresh cache", async () => {
     const store = tempStore();
+    machineConfig(store, { auditEveryDays: 0 });
     const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
     for (let i = 0; i < 6; i++) putNote(store, { id: `old-${i}`, scope: "github.com/acme/billing", last_verified: "2020-01-01T00:00:00Z" });
     kb(store, ["stale"], { cwd: repo });
