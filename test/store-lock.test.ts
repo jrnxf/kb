@@ -44,6 +44,19 @@ function raceFirstWrite(store: Store, other: Store): { error?: unknown } {
   return race;
 }
 
+/** Run `fn` once, just before `store` first asks for its lock: after the reads that kb makes before the lock. */
+function beforeLock(store: Store, fn: () => void): void {
+  const withGitLock = store.withGitLock.bind(store);
+  let done = false;
+  store.withGitLock = (inner) => {
+    if (!done) {
+      done = true;
+      fn();
+    }
+    return withGitLock(inner);
+  };
+}
+
 const find = (store: Store) => () => [store.find("n")].filter((note): note is StoredNote => note !== undefined);
 
 const writers: [string, (store: Store) => unknown, (store: Store) => StoredNote | undefined][] = [
@@ -95,6 +108,18 @@ describe("the undo of a recovery and an edit of another kb command at the same t
       expect(store.find("n")!.trashed).toBe(false);
       expect(store.find("n")!.body).toBe(EDIT);
     }
+  });
+});
+
+describe("a check that another kb command overtakes", () => {
+  test("kb verify refuses a note that an automatic write changed after kb read it, and keeps its mark", () => {
+    const { store, other } = setup();
+    putNote(store, { id: "n", scope: "global", kind: "convention", body: "the old body" });
+    beforeLock(store, () => updateNote(other, { id: "n", body: EDIT }, { scope: null, head: null }, undefined, undefined, { auto: { by: "s9" } }));
+    expect(() => verifyNotes(store, find(store), { head: null, root: null }, undefined)).toThrow("changed while kb verified it");
+    const note = store.find("n")!;
+    expect(note.body).toBe(EDIT);
+    expect(note.unconfirmed).toBe(true);
   });
 });
 

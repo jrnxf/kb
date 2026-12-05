@@ -824,9 +824,9 @@ function cmdVerify(store: Store, args: Args): Output {
     const notes = resolved();
     return notes.filter((note, i) => notes.findIndex((n) => n.id === note.id) === i);
   };
-  const { ids, kept } = verifyNotes(store, find, repo, sessionOf(args.flags.get("session")));
+  const { ids, kept, commit } = verifyNotes(store, find, repo, sessionOf(args.flags.get("session")));
   const lines = [...(ids.length > 0 ? [`verified ${ids.join(", ")}`] : []), ...(kept.length > 0 ? [`not verified: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"} by itself, so only another session or a person can check ${kept.length === 1 ? "it" : "them"}. Nothing was written to ${kept.length === 1 ? "it" : "them"}.`] : [])];
-  return { json: { verified: ids, commit: repo.head, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text: lines.join("\n") };
+  return { json: { verified: ids, commit, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text: lines.join("\n") };
 }
 
 function cmdBudget(store: Store, args: Args): Output {
