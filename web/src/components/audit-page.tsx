@@ -793,6 +793,15 @@ function Result({ result, scope }: { result: AuditResult; scope: string }) {
             </ul>
           </div>
         )}
+        {result.stopped && result.stopped.length > 0 && (
+          <ul className="mt-3 grid gap-1 text-[12.5px] text-muted-foreground">
+            {result.stopped.map((line) => (
+              <li key={line} className="break-words">
+                {line}
+              </li>
+            ))}
+          </ul>
+        )}
         {result.requests.length > 0 && (
           <div className="mt-4 rounded-lg bg-muted px-3.5 py-2.5 text-[13.5px]">
             <b className="font-semibold">Tell the agent it is applied.</b> It reads the result with <code>kb audit</code> and rewrites the {result.requests.length === 1 ? "note" : `${result.requests.length} notes`} you sent back:

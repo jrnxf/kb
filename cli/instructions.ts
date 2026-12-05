@@ -3,7 +3,7 @@
 // audit into the global file, a repo audit into the repo's own file.
 
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
@@ -105,6 +105,7 @@ export function writeInstructions(file: InstructionsFile, content: string): bool
     return true;
   }
   // The whole text goes to a file next to it, which a hard link then puts at the path. The link fails where a file is.
+  // The text in that file also shows that the folder has room for it before the path gets a file.
   const temp = join(dirname(file.path), `.${basename(file.path)}.kb-${process.pid}-${randomBytes(4).toString("hex")}`);
   writeFileSync(temp, content, { flag: "wx" });
   try {
@@ -112,16 +113,34 @@ export function writeInstructions(file: InstructionsFile, content: string): bool
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    // A file system with no hard links still creates only where no file is.
-    try {
-      writeFileSync(file.path, content, { flag: "wx" });
-      return true;
-    } catch (again) {
-      if ((again as NodeJS.ErrnoException).code === "EEXIST") return false;
-      throw again;
-    }
+    return createWhole(file.path, Buffer.from(content));
   } finally {
     rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * Create a file on a file system with no hard links: only where no file is, with the whole text, or no file at all. A write
+ * that fails takes the new file away again. A process that ends between the create and the end of the write leaves a short file.
+ */
+function createWhole(path: string, bytes: Buffer): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+  let open = true;
+  try {
+    for (let at = 0; at < bytes.length; ) at += writeSync(fd, bytes, at, bytes.length - at);
+    open = false;
+    closeSync(fd);
+    return true;
+  } catch (error) {
+    if (open) closeSync(fd);
+    rmSync(path, { force: true });
+    throw error;
   }
 }
 

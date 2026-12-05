@@ -14,7 +14,7 @@ import { type InstructionsFile, type Splice, checkWritable, fileName, instructio
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
-import { type Store, type StoredNote, git, noteText, writeAtomic } from "./store.ts";
+import { type Store, type StoredNote, git, noteBytes, noteText, writeAtomic } from "./store.ts";
 import type { AuditAction, AuditCard, AuditData, AuditNote, AuditPick, AuditPromote, AuditResult, AuditUndone } from "./wire.ts";
 import { afterWrite, checkedHashes, logWrites, nowIso } from "./write.ts";
 
@@ -120,6 +120,8 @@ export interface Applied {
   left?: string;
   /** Set with `left`: the command the user runs first, the undo of a newer Apply or this undo again. */
   next?: string;
+  /** Set with `left`: the steps that it names. A finished undo of a newer Apply takes its step out of `left` and `next` together. */
+  steps?: string[];
 }
 
 const FILE = "audits.json";
@@ -150,16 +152,13 @@ const readRaw = (store: Store): Record<string, Stored> => {
 
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((each) => typeof each === "string");
-/** Note bytes that decode as they were written: strict base64 of UTF-8 text that is not empty. A note file is never empty. */
+/**
+ * Note bytes that decode as they were written: strict base64 that is not empty. A note file is never empty. The bytes
+ * need not be UTF-8: a receipt holds the raw bytes of the file, and a note with a byte that is not UTF-8 must go back as it was.
+ */
 const isNoteBytes = (bytes: string): boolean => {
   const decoded = Buffer.from(bytes, "base64");
-  if (decoded.length === 0 || decoded.toString("base64") !== bytes) return false;
-  try {
-    new TextDecoder("utf-8", { fatal: true }).decode(decoded);
-    return true;
-  } catch {
-    return false;
-  }
+  return decoded.length > 0 && decoded.toString("base64") === bytes;
 };
 const isFile = (value: unknown): value is NoteFile => isObject(value) && typeof value.path === "string" && typeof value.bytes === "string" && isNoteBytes(value.bytes);
 const isSplice = (value: unknown): value is Splice =>
@@ -288,6 +287,27 @@ function leaveOut(result: AuditResult, changed: string[], unwritten: Set<string>
   result.checked = result.checked.filter((id) => !out(id));
   result.promoted = result.promoted?.filter((id) => !out(id));
   result.skipped = [...(result.skipped ?? []), ...changed.map((id) => ({ id, why: "it changed while kb applied the audit, so it stays as it is now" }))];
+}
+
+/**
+ * The line for a pick that stopped part way: a note of it changed after kb wrote another. It names each note that kb
+ * wrote or skipped, and the undo that takes the written notes back. A pick that wrote nothing gives no line.
+ */
+function stoppedPart(pick: { pick: AuditPick; note: Note }, mine: AppliedNote[], wrote: AppliedNote[], changed: string[], leaves: Set<AppliedNote>, applyId: string): string | undefined {
+  const done = mine.filter((one) => wrote.includes(one));
+  if (done.length === 0) return undefined;
+  const ids = (list: AppliedNote[]) => list.map((one) => one.id).join(", ");
+  const kept = done.filter((one) => !leaves.has(one));
+  const trashed = done.filter((one) => leaves.has(one));
+  const skipped = mine.filter((one) => !wrote.includes(one));
+  const wroteText = [...(kept.length > 0 ? [`wrote ${ids(kept)}`] : []), ...(trashed.length > 0 ? [`moved ${ids(trashed)} to the trash`] : [])].join(" and ");
+  const moved = skipped.filter((one) => changed.includes(one.id));
+  return [
+    `The ${pick.pick.action} of ${pick.note.id} stopped part way, because ${ids(moved)} changed while kb applied it.`,
+    `kb ${wroteText}.`,
+    `kb skipped ${ids(skipped)}, which ${skipped.length === 1 ? "stays as it is" : "stay as they are"} now.`,
+    `Run kb audit undo ${applyId} to take back what kb wrote.`,
+  ].join(" ");
 }
 
 /** Run `fn` under the store's git lock, or stop when another kb command holds it for the whole wait. */
@@ -715,14 +735,18 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
   const notes: AppliedNote[] = [];
   // The pick of each changed note, so a note that changes under the Apply stops the rest of its pick too.
   const pickOf = new Map<AppliedNote, (typeof plan)[number]>();
+  // The notes that the Apply moves to the trash.
+  const leaves = new Set<AppliedNote>();
   let current: (typeof plan)[number];
-  // The bytes before are the text that the plan parsed and checked, not a new read: an edit since then must fail the check before the write.
-  const add = (was: StoredNote, after: NoteFile) => {
-    const before = { path: rel(was.path), bytes: Buffer.from(noteText(was)).toString("base64") };
+  // The bytes before are the raw bytes that the plan parsed and checked, not a new read: an edit since then must fail the
+  // check before the write. Raw, not the parsed text: a byte that is not UTF-8 is no edit.
+  const add = (was: StoredNote, after: NoteFile, leaving = false) => {
+    const before = { path: rel(was.path), bytes: noteBytes(was).toString("base64") };
     if (before.path !== after.path || before.bytes !== after.bytes) {
       const each = { id: was.id, before, after };
       notes.push(each);
       pickOf.set(each, current);
+      if (leaving) leaves.add(each);
     }
   };
   for (current of plan) {
@@ -731,7 +755,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
     for (const note of leaving) {
       const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
-      add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now }) });
+      add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now }) }, true);
     }
   }
 
@@ -819,14 +843,25 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     if (rules) {
       // The file must still be the text the rules went into. Else the Apply stops before its first write, and takes its receipt back.
       // A file the plan creates must still be missing: a file the user made since is theirs, and the create writes only where no file is.
-      const stale = () => {
+      // A write that fails leaves the file as it was, or no file where the plan creates one: the receipt goes too.
+      const takeBack = () => {
         receipts.splice(at, 1);
         if (receipts.length === 0) delete audit.receipts;
         writeAll(store, all);
+      };
+      const stale = () => {
+        takeBack();
         return new StaleApplyError(`${shortPath(rules.file.path)} changed while kb applied the audit of ${scope}. Nothing changed. Reload the page, and pick again.`);
       };
       if (rules.file.create ? present(rules.file.path) : readInstructions(rules.file) !== rules.original) throw stale();
-      if (!writeInstructions(rules.file, rules.content)) throw stale();
+      let made: boolean;
+      try {
+        made = writeInstructions(rules.file, rules.content);
+      } catch (error) {
+        takeBack();
+        throw error;
+      }
+      if (!made) throw stale();
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);
@@ -852,20 +887,12 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
           continue;
         }
       }
-      // A note can still change between the check of its pick and its own write. Then the pick stops, and its notes written so far go back.
+      // A note can still change between the check of its pick and its own write. Then the rest of the pick stops. The notes
+      // it wrote stay written: no put-back is safe against an editor that writes at the same time. The receipt holds them,
+      // and the result names the undo that takes them back.
       if (!sameBytes(join(store.home, before.path), before.bytes)) {
         stopped.add(pick);
         changed.push(each.id);
-        for (const one of wrote.filter((one) => pickOf.get(one) === pick)) {
-          if (!sameBytes(join(store.home, one.after.path), one.after.bytes)) continue;
-          writeAtomic(join(store.home, one.before.path), bytesOf(one.before));
-          store.track(join(store.home, one.before.path));
-          if (one.before.path !== one.after.path) {
-            rmSync(join(store.home, one.after.path), { force: true });
-            store.track(join(store.home, one.after.path));
-          }
-          wrote.splice(wrote.indexOf(one), 1);
-        }
         continue;
       }
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
@@ -880,6 +907,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     if (changed.length > 0) {
       applied.notes = wrote;
       leaveOut(result, changed, new Set(notes.filter((each) => !wrote.includes(each)).map((each) => each.id)));
+      const partly = [...stopped].map((pick) => stoppedPart(pick, notes.filter((one) => pickOf.get(one) === pick), wrote, changed, leaves, applied.id)).filter((line) => line !== undefined);
+      if (partly.length > 0) result.stopped = partly;
     }
     afterWrite(store, `kb: ${auto ? "apply the weekly audit" : "apply the audit"} of ${scope}\n\nkb-apply: ${applied.id}`);
     receipts[at] = applied;

@@ -1,6 +1,7 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
-import { describe, expect, setSystemTime, test } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { describe, expect, mock, setSystemTime, test } from "bun:test";
+import * as fs from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
@@ -394,23 +395,92 @@ describe("an edit while an Apply writes", () => {
     expect(lastReceipt(readAudit(store, scope))).toBeUndefined();
   });
 
-  test("a merge whose partner the user edits after the note that keeps it all was written takes that write back", () => {
+  test("a promote that creates CLAUDE.md where hard links fail and the disk fills part way leaves no CLAUDE.md and no receipt", () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    const scope = "example.com/team/app";
+    const root = tempRepo();
+    const target = join(root, "CLAUDE.md");
+    putNote(store, { id: "v", scope, kind: "convention", body: "body of v" });
+    proposeAudit(store, { items: [{ id: "v", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root, head: sh(root, "git", "rev-parse", "HEAD") } as unknown as RepoInfo);
+    // The file system has no hard links, and the disk is full after the first bytes of CLAUDE.md, by whichever call writes them.
+    const real = { ...fs };
+    const full = () => Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    let fd: number | undefined;
+    mock.module("node:fs", () => ({
+      ...real,
+      linkSync: (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === target) throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+        return real.linkSync(from, to);
+      },
+      openSync: (path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+        const opened = real.openSync(path, flags ?? "r", mode);
+        if (path === target) fd = opened;
+        return opened;
+      },
+      writeSync: (to: number, ...rest: unknown[]) => {
+        if (to !== fd) return (real.writeSync as (...args: unknown[]) => number)(to, ...rest);
+        if (real.statSync(target).size > 0) throw full();
+        return real.writeSync(to, Buffer.from("# Ru"));
+      },
+      writeFileSync: (path: fs.PathOrFileDescriptor, data: string, options?: fs.WriteFileOptions) => {
+        if (path !== target) return real.writeFileSync(path, data, options);
+        real.writeFileSync(path, data.slice(0, 4), options);
+        throw full();
+      },
+    }));
+    try {
+      expect(() => applyAudit(store, scope, { picks: [{ id: "v", action: "promote" }] })).toThrow(/ENOSPC/);
+    } finally {
+      mock.module("node:fs", () => real);
+    }
+    expect(existsSync(target)).toBe(false);
+    expect(fs.readdirSync(root).filter((name) => name.includes("CLAUDE"))).toEqual([]);
+    expect(store.find("v")!.promoted_to).toBeUndefined();
+    expect(readAudit(store, scope)!.receipts).toBeUndefined();
+  });
+
+  test("a merge that stops part way keeps what it wrote and the user's edit, names both, and its undo takes the writes back", () => {
     const { store } = setup();
-    proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b"], why: "x", body: "the merged body of a and b" }] }, GLOBAL);
-    const before = readFileSync(store.find("a")!.path, "utf8");
+    proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b", "c"], why: "x", body: "the merged body of a, b and c" }] }, GLOBAL);
+    const [a, b] = [readFileSync(store.find("a")!.path), readFileSync(store.find("b")!.path)];
+    const [bPath, cPath] = [store.find("b")!.path, store.find("c")!.path];
     const track = store.track.bind(store);
     store.track = (path: string) => {
       track(path);
-      // a is written: the user saves an edit of b before the Apply moves it to the trash.
-      if (path === store.notePath(store.find("a")!) && !readFileSync(store.find("b")!.path, "utf8").includes("the user's edit")) {
-        writeFileSync(store.find("b")!.path, readFileSync(store.find("b")!.path, "utf8").replace("body of b", "the user's edit of b"));
-      }
+      // b is in the trash now: the user saves an edit of c before the Apply moves it there too.
+      if (path === bPath && !readFileSync(cPath, "utf8").includes("the user's edit")) writeFileSync(cPath, readFileSync(cPath, "utf8").replace("body of c", "the user's edit of c"));
     };
     const result = applyAudit(store, "global", { picks: [{ id: "a", action: "merge" }] });
-    expect(readFileSync(store.find("a")!.path, "utf8")).toBe(before);
-    expect(store.find("b")!.body).toBe("the user's edit of b");
+    store.track = track;
+    expect(store.find("a")!.body).toBe("the merged body of a, b and c");
+    expect(store.find("b")!.trashed).toBe(true);
+    expect(store.find("c")!).toMatchObject({ body: "the user's edit of c", trashed: false });
+    expect(result.merged).toEqual([{ kept: "a", trashed: ["b"] }]);
+    expect(result.skipped).toEqual([{ id: "c", why: expect.stringContaining("changed while") }]);
+    expect(result.stopped).toEqual([
+      `The merge of a stopped part way, because c changed while kb applied it. kb wrote a and moved b to the trash. kb skipped c, which stays as it is now. Run kb audit undo ${result.applyId} to take back what kb wrote.`,
+    ]);
+
+    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["a", "b"] } });
+    expect(readFileSync(store.find("a")!.path)).toEqual(a);
     expect(store.find("b")!.trashed).toBe(false);
-    expect(result.merged).toEqual([]);
-    expect(result.skipped).toEqual([{ id: "b", why: expect.stringContaining("changed while") }]);
+    expect(readFileSync(store.find("b")!.path)).toEqual(b);
+    expect(store.find("c")!.body).toBe("the user's edit of c");
+  });
+
+  test("a note with a byte that is not UTF-8 is no edit: the Apply rewrites it, and the undo puts back its exact bytes", () => {
+    const { store } = setup();
+    const path = store.find("a")!.path;
+    const raw = Buffer.concat([readFileSync(path).subarray(0, -1), Buffer.from([0x20, 0xe9, 0x0a])]);
+    writeFileSync(path, raw);
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "new a" }] }, GLOBAL);
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }] });
+    expect(result.rewritten).toEqual(["a"]);
+    expect(result.skipped).toBeUndefined();
+    expect(store.find("a")!.body).toBe("new a");
+    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["a"] } });
+    expect(readFileSync(path)).toEqual(raw);
   });
 });

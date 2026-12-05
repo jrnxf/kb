@@ -1190,6 +1190,7 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
   const r = audit.result;
   const lines = [`the audit of ${scope} was applied at ${r.at}`, ...resultGroups(r).filter(([, ids]) => ids.length).map(([name, ids]) => `${name}: ${ids.join(", ")}`)];
   if (r.requests.length) lines.push("sent back for a rewrite:", ...r.requests.map((q) => `  ${q.id}: ${q.request}`));
+  if (r.stopped?.length) lines.push(...r.stopped);
   return { json: { scope, status: "applied", ...r }, text: lines.join("\n") };
 }
 
