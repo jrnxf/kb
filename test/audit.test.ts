@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { type Browser, chromium } from "playwright";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAudit, auditData, openAudits, proposeAudit, readAudit } from "../cli/audit.ts";
+import { applyAudit, auditData, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
 import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
 import { kickSync } from "../cli/sync.ts";
 import { buildContext, contextBudget, contextFor, indexLine } from "../cli/context.ts";
@@ -305,7 +305,7 @@ describe("the global audit", () => {
     proposeAudit(store, { items: [MOVE] }, GLOBAL);
     const [card] = auditData(store, "global").cards;
     expect(card!.merge!.map((n) => n.id)).toEqual(["g3"]);
-    expect(card!.promote).toEqual({ file: expect.stringContaining("CLAUDE.md"), path: expect.stringContaining("AGENTS.md"), link: true, section: "Style", above: ["## Style", "", "- Never use the em dash."], added: ["- Write short sentences in the active voice."], rule: MOVE.rule });
+    expect(card!.promote).toEqual({ file: expect.stringContaining("CLAUDE.md"), path: expect.stringContaining("AGENTS.md"), link: true, section: "Style", above: ["## Style", "", "- Never use the em dash."], added: ["- Write short sentences in the active voice."], rule: MOVE.rule, hash: expect.any(String) });
     expect(readFileSync(real, "utf8")).toBe(RULES);
   });
 
@@ -723,7 +723,7 @@ describe("the deck", () => {
     expect(choices(card({ action: "trash" }))).toEqual(["trash", "keep"]);
     expect(choices(card({ action: "rewrite", proposed: { title: "T", body: "new" } }))).toEqual(["rewrite", "keep", "trash"]);
     expect(choices(card({ action: "merge", merge: [card({}).note] }))).toEqual(["merge", "keep", "trash"]);
-    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r" };
+    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r", hash: "h" };
     expect(choices(card({ action: "promote", promote }))).toEqual(["promote", "keep", "trash"]);
     expect(choices(card({ action: "promote", promote, merge: [card({}).note] }))).toEqual(["promote", "keep", "trash"]);
     expect(choiceForKey(card({ action: "promote", promote, merge: [card({}).note] }), "r")).toBe("ask");
@@ -774,15 +774,15 @@ describe("the deck", () => {
   });
 
   test("a moved rule takes its notes and the notes that move with it out of the index", () => {
-    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r" };
+    const promote = { file: "~/.claude/CLAUDE.md", path: "~/dotfiles/AGENTS.md", link: true, above: [], added: ["- r"], rule: "- r", hash: "h" };
     const moving = card({ action: "promote", promote, merge: [card({}).note, { ...card({}).note, place: "hidden" }] });
     expect(leaving([moving], [{ action: "promote" }])).toHaveLength(3);
     // The summary counts notes, not cards: the move changes all three notes on its card.
     expect(changes([moving, card({})], [{ action: "promote" }, { action: "keep" }])).toEqual({ changed: 3, total: 4 });
     expect(changes([moving], [{ action: "keep" }])).toEqual({ changed: 0, total: 3 });
     expect(summary([moving], [{ action: "promote", rule: "mine" }]).map((g) => g.label)).toEqual(["move to CLAUDE.md with your text"]);
-    // The pick names the file that the card showed, so the Apply refuses a target that changed since.
-    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine", file: "~/dotfiles/AGENTS.md" }]);
+    // The pick names the file that the card showed, and its text, so the Apply refuses a target that changed since.
+    expect(toPicks([moving], [{ action: "promote", rule: "mine" }])).toEqual([{ id: "x", action: "promote", rule: "mine", file: "~/dotfiles/AGENTS.md", fileHash: "h" }]);
   });
 
   test("trash on a card with several notes takes, counts and names every note on it", () => {
@@ -923,6 +923,33 @@ describe("the audit page in a browser", () => {
       for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     }
   }, 30000);
+
+  test("picks saved for one proposal do not come back on a new proposal saved in the same second", async () => {
+    const store = setup();
+    proposeAudit(store, { items: [ITEMS[0], ITEMS[3]] }, repo());
+    const created = readAudit(store, SCOPE)!.created;
+    served = serve(store, { port: 0 });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    page.setDefaultTimeout(3000);
+    await page.goto(`${served.link}&audit=${encodeURIComponent(SCOPE)}`);
+    await page.locator('[data-card="v"]').waitFor();
+    await page.keyboard.press("t"); // v: trash, in the first proposal
+    await page.locator('[data-card="t"]').waitFor();
+    // A new proposal of the same cards, saved in the second of the first one.
+    proposeAudit(store, { items: [ITEMS[0], { ...ITEMS[3]!, action: "keep" }] }, repo());
+    const all = readAll(store);
+    all[SCOPE]!.created = created;
+    writeAll(store, all);
+    await page.reload();
+    await page.locator('[data-card="v"]').waitFor();
+    await page.keyboard.press("Shift+A");
+    await page.getByRole("heading", { name: "Ready to apply" }).waitFor();
+    await page.keyboard.press("Enter");
+    await page.getByRole("heading", { name: "Applied" }).waitFor();
+    expect(readAudit(store, SCOPE)!.result!.trashed).toEqual([]);
+    expect(store.find("v")).toBeDefined();
+    await page.close();
+  });
 
   test("the sidebar links to an open audit, and the page goes there and back", async () => {
     const store = setup();

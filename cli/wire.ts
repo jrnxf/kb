@@ -122,6 +122,8 @@ export interface AuditPromote {
   present?: boolean;
   /** The agent's text alone, for the edit box. */
   rule: string;
+  /** A hash of the file as the preview read it. Apply refuses when the file changed since, also at the same path. */
+  hash: string;
 }
 
 export interface AuditResult {
@@ -199,6 +201,8 @@ export interface AuditPick {
   rule?: string;
   /** For promote: the path of the instruction file that the card showed. Apply refuses when the rule would go to another file. */
   file?: string;
+  /** For promote: the hash of that file as the card showed it. Apply refuses when the file has other text now. */
+  fileHash?: string;
 }
 
 /** The result as named groups of note ids, in a fixed order. The CLI and the page both print it this way. */

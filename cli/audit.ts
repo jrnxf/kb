@@ -241,6 +241,9 @@ export function readAudit(store: Store, scope: string): Audit | undefined {
 /** A hash of the note's file. Any edit since the proposal changes it, also one made outside kb. */
 const rev = (note: StoredNote): string => createHash("sha256").update(readFileSync(note.path)).digest("hex").slice(0, 16);
 
+/** A hash of an instruction file's text, as the page's preview read it. */
+const textHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
 /** The revision of each active note of the scope now: what an agent that starts now reads. */
 export const noteRevs = (store: Store, scope: string): Record<string, string> =>
   Object.fromEntries(store.notes().filter((n) => n.scope === scope).map((n) => [n.id, rev(n)]));
@@ -388,10 +391,12 @@ export function auditData(store: Store, scope: string): AuditData {
   // read once, and only when a card needs it.
   const previews = new Map<string, { above: string[]; added: string[]; present?: true }>();
   let file: InstructionsFile | undefined;
+  let hash = "";
   const promoting = items.filter((item) => item.action === "promote");
   if (promoting.length > 0) {
     file = instructionsFor(store, audit.scope, audit.root);
     let content = readInstructions(file);
+    hash = textHash(content);
     for (const item of promoting) {
       const { content: after, above, added } = insertRule(content, item.rule!, item.section);
       const present = hasRule(content, item.rule!);
@@ -407,6 +412,7 @@ export function auditData(store: Store, scope: string): AuditData {
     ...(item.section ? { section: item.section } : {}),
     ...previews.get(item.id)!,
     rule: item.rule!,
+    hash,
   });
   const cards: AuditCard[] = items
     .map((item) => ({
@@ -510,6 +516,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
 
   // The instruction file of the scope, resolved when the first promote pick needs it.
   let target: InstructionsFile | undefined;
+  let targetHash: string | undefined;
   const promotedTo = () => fileName((target ??= instructionsFor(store, audit.scope, audit.root)));
 
   const planned = (picks as AuditPick[]).map((pick, i) => {
@@ -541,7 +548,11 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     if (pick.rule !== undefined && (pick.action !== "promote" || typeof pick.rule !== "string" || !pick.rule.trim())) throw new KbError(`picks[${i}].rule: only a promote has it, and it must be text`);
     const rule = pick.action === "promote" ? (pick.rule ?? item.rule)!.trim() : undefined;
     // A page approves a rule for the file it showed. The file of the scope may be another one now.
-    if (pick.action === "promote" && shown !== undefined && pick.file !== shortPath((target ??= instructionsFor(store, audit.scope, audit.root)).path)) throw stale;
+    // It approves the rule for the file's text that it showed too: at the same path, other text may change where the rule lands.
+    if (pick.action === "promote" && shown !== undefined) {
+      if (pick.file !== shortPath((target ??= instructionsFor(store, audit.scope, audit.root)).path)) throw stale;
+      if (pick.fileHash !== (targetHash ??= textHash(readInstructions(target)))) throw stale;
+    }
     // New text reaches the synced store or the instructions file only without a secret in it.
     if (pick.action === "rewrite" || pick.action === "merge") rejectSecrets(text, `the new text of ${note.id}`);
     if (rule !== undefined) rejectSecrets({ rule }, `the rule of ${note.id}`);

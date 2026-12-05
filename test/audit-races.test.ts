@@ -47,8 +47,25 @@ describe("an audit page or an undo that is out of date", () => {
     machineConfig(store, { globalInstructions: other });
     expect(() => applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path }] })).toThrow(/changed after this page loaded/);
     machineConfig(store, { globalInstructions: file });
-    applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path }] });
+    applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path, fileHash: fresh.cards[0]!.promote!.hash }] });
     expect(readFileSync(file, "utf8")).toContain("- Use the replacement rule.");
+  });
+
+  test("a page cannot approve a rule after its instruction file changed in place", () => {
+    const { store, file } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "promote", why: "x", rule: "- Use the original rule.", section: "Style" }] }, GLOBAL);
+    const page = auditData(store, "global");
+    const promote = page.cards[0]!.promote!;
+    // The same path with new text: the preview no longer shows where the rule goes.
+    const edited = "# Rules\n\n## Style\n\n- Never use the original rule.\n";
+    writeFileSync(file, edited);
+    const pick = { id: "a", action: "promote", file: promote.path, fileHash: promote.hash };
+    expect(() => applyAudit(store, "global", { rev: page.rev, picks: [pick] })).toThrow(/changed after this page loaded/);
+    expect(readFileSync(file, "utf8")).toBe(edited);
+    expect(store.find("a")!.promoted_to).toBeUndefined();
+    const fresh = auditData(store, "global").cards[0]!.promote!;
+    applyAudit(store, "global", { rev: page.rev, picks: [{ ...pick, fileHash: fresh.hash }] });
+    expect(readFileSync(file, "utf8")).toContain("- Use the original rule.");
   });
 
   test("an older Apply waits for the undo of a newer Apply of the same note, and then undoes", () => {

@@ -19,7 +19,8 @@ import { Banner, Dot } from "./bits";
 /** What the card shows instead of its keys: a box for the user's text, or for what is wrong. */
 type Mode = null | "edit" | "ask";
 
-const storageKey = (data: AuditData) => `kb-audit:${data.scope}:${data.created}`;
+// By the revision of the proposal: two proposals can share a second, and the picks of one must not reach the other.
+const storageKey = (data: AuditData) => `kb-audit:${data.scope}:${data.rev}`;
 
 /** What survives a reload: each card's pick and whether the user has seen it, by note id. */
 /** A keep the user picks on the card itself says they looked, so the note records the check. A group keep does not. */
@@ -73,7 +74,8 @@ export function AuditPage({ scope }: { scope: string }) {
       ) : data.cards.length === 0 ? (
         <p className="min-h-0 flex-1 overflow-y-auto p-8 text-sm text-muted-foreground">Every note in this audit changed since the agent proposed it. Run /kb:audit again.</p>
       ) : (
-        <Deck data={data} />
+        // A new proposal gets a new deck: the picks of the old one are by card place, so they must not carry over.
+        <Deck key={data.rev} data={data} />
       )}
       <Toaster theme={resolved} position="bottom-center" />
     </div>
