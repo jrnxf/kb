@@ -500,6 +500,27 @@ describe("kb sync", () => {
     expect(a.find("same")!.deleted_with_edit).toBeUndefined();
   });
 
+  test("a rename into another note that harms no change makes no conflict copy elsewhere", () => {
+    const { a, b } = twoMachines();
+    const body = (first: string, last: string) => [first, ...lines("The original line").split("\n").slice(1, 39), last].join("\n");
+    putNote(a, { id: "same", body: body("first", "last") });
+    putNote(a, { id: "old", body: lines("Words of the old note") });
+    syncNow(a);
+    syncNow(b);
+    // A trashes one note and edits it there. It also replaces a note that B leaves alone.
+    expect(kb(a, ["trash", "same"]).code).toBe(0);
+    a.writeNote({ ...a.find("same")!, body: body("first, from A", "last") }, true);
+    rmSync(a.find("old")!.path!);
+    putNote(a, { id: "new", body: lines("Words of the old note") });
+    a.commit("replace", { all: true });
+    syncNow(a);
+    putNote(b, { id: "same", body: body("first", "last, from B") });
+    const result = syncNow(b);
+    expect(result.status).toBe("ok");
+    expect(result.merged).toBeUndefined();
+    expect(b.find("same")).toMatchObject({ trashed: true, body: body("first, from A", "last, from B") });
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });

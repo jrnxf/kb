@@ -253,13 +253,14 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   };
   // The rebase replays one commit at a time, and can find a rename in one that a later commit
   // hides. As one commit, only the two ends are left, and the check below reads them.
+  const harms = base ? renameCheck(store, base, upstream) : () => false;
   const commits = run(store, "rev-list", `${upstream}..${before}`).out.split("\n").filter(Boolean);
-  if (commits.length > 1 && commits.some((commit) => renamedToAnotherNote(store, `${commit}^`, commit))) {
+  if (commits.length > 1 && commits.some((commit) => harms(`${commit}^`, commit))) {
     if (!squash(store, upstream)) return { files: [] };
     squashed = true;
   }
   // Without renames, a move shows as a removed and an added file, which planFile reads too.
-  const renames = falseRename(store, upstream) ? ["-X", "no-renames"] : [];
+  const renames = harms(base, "HEAD") ? ["-X", "no-renames"] : [];
   for (;;) {
     const step = run(store, "rebase", "-q", "--autostash", ...renames, upstream);
     if (step.ok) return finish([], []);
@@ -304,21 +305,24 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
 }
 
 /**
- * True when git reads a note that one side removed, and another note that it added, as one renamed
- * file. A rebase would then write the other side's change of the removed note into the other note.
- * A note keeps its id, and so its file name, wherever it moves.
+ * A check for one step of this side's history, against all that the upstream changed. True when git
+ * reads a note that one side removed, and another note that it added, as one renamed file, and the
+ * other side changed the removed note: a rebase would write that change into the other note. A note
+ * keeps its id, and so its file name, wherever it moves. With no such harm, renames stay on, as
+ * they merge a change into a note that moved.
  */
-function falseRename(store: Store, upstream: string): boolean {
-  const base = run(store, "merge-base", "HEAD", upstream).out;
-  if (!base) return false;
-  return [upstream, "HEAD"].some((side) => renamedToAnotherNote(store, base, side));
-}
-
-/** True when git pairs a removed file with an added file of another name, between two commits. */
-function renamedToAnotherNote(store: Store, from: string, to: string): boolean {
-  // Three fields for each rename: the score, the old path and the new one.
-  const fields = run(store, "diff", "--name-status", "-z", "--find-renames", "--diff-filter=R", from, to, "--", "notes", "trash").out.split("\0").filter(Boolean);
-  return fields.some((path, i) => i % 3 === 1 && basename(path) !== basename(fields[i + 1]!));
+function renameCheck(store: Store, base: string, upstream: string): (from: string, to: string) => boolean {
+  const paths = (from: string, to: string, ...options: string[]) => run(store, "diff", "-z", ...options, from, to, "--", "notes", "trash").out.split("\0").filter(Boolean);
+  const changed = (from: string, to: string) => paths(from, to, "--name-only", "--no-renames");
+  // The old paths of the files that git pairs with a file of another name.
+  const renamedToAnother = (from: string, to: string) => {
+    // Three fields for each rename: the score, the old path and the new one.
+    const fields = paths(from, to, "--name-status", "--find-renames", "--diff-filter=R");
+    return fields.filter((path, i) => i % 3 === 1 && basename(path) !== basename(fields[i + 1]!));
+  };
+  const theirs = renamedToAnother(base, upstream);
+  const touched = new Set(changed(base, upstream));
+  return (from, to) => renamedToAnother(from, to).some((path) => touched.has(path)) || (theirs.length > 0 && changed(from, to).some((path) => theirs.includes(path)));
 }
 
 /**
