@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import { recordInLedger, sha256, undoRecovery } from "../cli/recovery.ts";
 import type { RepoInfo } from "../cli/scope.ts";
+import { readLog } from "../cli/log.ts";
 import { Store, type StoredNote } from "../cli/store.ts";
-import { checkedHashes, confirmNotes, moveNotes, moveScope, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
+import { checkedHashes, confirmNotes, moveNotes, moveScope, recordVerdict, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
 import { machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const SCOPE = "example.com/team/app";
@@ -160,6 +161,19 @@ describe("a check that another kb command overtakes", () => {
     });
   head("kb verify", (store, repo) => verifyNotes(store, find(store), repo, undefined));
   head("kb add of an update", (store, repo) => updateNote(store, { id: "n", body: "the new body" }, repo));
+});
+
+describe("a verdict and a new note while another kb command holds the lock", () => {
+  test("kb verdict helped records nothing when it cannot get the lock", () => {
+    const { store, other } = setup();
+    store.gitLockWaitMs = 50;
+    other.withGitLock(() => {
+      expect(() => recordVerdict(store, "helped", ["n"], undefined)).toThrow("holds the store");
+      return true;
+    });
+    expect(readLog(store).filter((event) => event.ev === "verdict")).toEqual([]);
+    expect(store.find("n")!.unconfirmed).toBe(true);
+  });
 });
 
 describe("an Apply whose anchor hashes are out of date when it takes the lock", () => {

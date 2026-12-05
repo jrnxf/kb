@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:f
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
 import { dropExpiredReceipts, heldInTrash, underLock, underLockPrepared } from "./audit.ts";
-import { type WriteOp, logEvent, rollUp } from "./log.ts";
+import { VERDICTS, type Verdict, type WriteOp, logEvent, readLog, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
 import { type RepoInfo, commitAt, headOf } from "./scope.ts";
@@ -294,6 +294,41 @@ export function confirmNotes(store: Store, ids: string[], session: string | unde
     }
     return own.map((n) => n.id);
   });
+}
+
+/**
+ * `kb verdict`: record a verdict of each note among `ids`, active or in the trash. A helped verdict also confirms the note
+ * (confirmNotes). Its log and its confirm run in one hold of the store's lock: a verdict that cannot get the lock logs nothing.
+ * The log comes first, so a log that fails confirms nothing.
+ */
+export function recordVerdict(store: Store, verdict: string | undefined, ids: string[], session: string | undefined): { notes: string[]; unknown: string[]; kept: string[] } {
+  if (!VERDICTS.includes(verdict as Verdict) || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
+  const record = () => {
+    // A session may judge a note that it trashed a moment ago, for example a note that was wrong.
+    const known = new Set([...store.notes(), ...store.notes({ trashed: true })].map((n) => n.id));
+    const notes = [...new Set(ids.filter((id) => known.has(id)))];
+    const unknown = ids.filter((id) => !known.has(id));
+    if (notes.length === 0) throw new KbError(`no note with id: ${unknown.join(", ")}`);
+    // "not-needed" says that a trigger loaded a note for nothing. A note that every session gets at
+    // its start has no bearing on most sessions, so three of them would send it to the audit.
+    if (verdict === "not-needed" && session !== undefined) {
+      const fired = new Set(readLog(store, { session }).flatMap((event) => (event.ev === "fire" ? [event.note] : [])));
+      const never = notes.filter((id) => !fired.has(id));
+      if (never.length > 0) {
+        throw new KbError(`not-needed is only for a note that a trigger loaded in the session: "fired" in \`kb log --session\`. Session ${session} has no fire of: ${never.join(", ")}. A note from the session start gets helped, wrong or no verdict. Nothing was recorded.`);
+      }
+    }
+    // The log is all a verdict writes, so here a log that fails is an error.
+    if (!logEvent(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+    // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
+    // The session that wrote the note cannot confirm it: it reads its own write back.
+    const kept = verdict === "helped" ? confirmNotes(store, notes, session) : [];
+    // A verdict changes what `kb stale` says, so the count that a session start reads is old now.
+    clearStaleCache(store);
+    return { notes, unknown, kept };
+  };
+  // Only a helped verdict writes notes. Another verdict writes only the log, and needs no lock.
+  return verdict === "helped" ? underLock(store, "record the verdict", record) : record();
 }
 
 /**
