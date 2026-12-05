@@ -611,6 +611,25 @@ describe("kb sync", () => {
     expect(result.detail).toContain(`reset --keep ${head.trim()}`);
   });
 
+  test("the rename check sees as many renames as the rebase, whatever git's rename limit for a diff is", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    putNote(a, { id: "spare", body: lines("Words of the spare note") });
+    syncNow(a);
+    syncNow(b);
+    // Above the limit, git looks for no rename of a changed file. The merge of a rebase has its own limit.
+    sh(a.home, "git", "config", "diff.renameLimit", "1");
+    sh(a.home, "git", "config", "merge.renameLimit", "7000");
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    rmSync(b.find("same")!.path!);
+    rmSync(b.find("spare")!.path!);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    putNote(b, { id: "extra", title: "Title of spare", body: lines("Words of the spare note") });
+    syncNow(b);
+    expect(syncNow(a)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(a.find("other")!.body).not.toContain("A line that A added.");
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });

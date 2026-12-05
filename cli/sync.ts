@@ -320,7 +320,8 @@ function renameCheck(store: Store, base: string, upstream: string): (from: strin
   // The old paths of the files that git pairs with a file of another name.
   const renamedToAnother = (from: string, to: string) => {
     // Three fields for each rename: the score, the old path and the new one.
-    const fields = paths(from, to, "--name-status", "--find-renames", "--diff-filter=R");
+    // -l7000 is the limit of the rebase's own merge. A diff stops at 1000 and would miss renames that the rebase finds.
+    const fields = paths(from, to, "--name-status", "--find-renames", "-l7000", "--diff-filter=R");
     return fields.filter((path, i) => i % 3 === 1 && basename(path) !== basename(fields[i + 1]!));
   };
   const theirs = renamedToAnother(base, upstream);
