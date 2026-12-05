@@ -184,16 +184,20 @@ const judgeable = (store: Store, scope: string) => new Map(store.notes().filter(
 /**
  * The notes that loaded in the session and that it gave no verdict on, as the log says: the ones a
  * live save judges (step 5 of the save skill). A body or a brief at a start, a `kb show` for a
- * task, and a trigger. An index line is no load, and a search names no note. Of a session that
- * saved and went on, only what loaded after the save. Only what `judgeable` names.
+ * task, and a trigger. An index line is no load, and a search names no note. Only what loaded in
+ * the part that the run reads: up to the end of the mark, and of a session that saved and went on,
+ * from the save. Only what `judgeable` names.
  */
 export function loadedNotes(store: Store, mark: UnsavedSession, scope: string): { id: string; title: string }[] {
   const events = readLog(store, { session: mark.session });
   const judged = new Set(events.flatMap((e) => (e.ev === "verdict" ? [e.note] : [])));
-  const from = mark.since ? Date.parse(mark.since) : 0;
+  // The log has whole seconds, and a mark may have more. An event in the second of an edge counts.
+  const second = (time: string) => Math.floor(Date.parse(time) / 1000);
+  const from = mark.since ? second(mark.since) : 0;
+  const to = second(mark.ended);
   const ids = new Set(
     events
-      .filter((e) => !(Date.parse(e.t) < from))
+      .filter((e) => second(e.t) >= from && second(e.t) <= to)
       .flatMap((e) => (e.ev === "fire" || (e.ev === "show" && e.why === "task" && !e.trashed) ? [e.note] : e.ev === "start" ? [...(e.bodies ?? []), ...(e.briefs ?? [])] : [])),
   );
   const own = judgeable(store, scope);

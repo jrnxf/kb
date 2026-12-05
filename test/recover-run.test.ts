@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { judgments, readLog, summarize } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim } from "../cli/recovery.ts";
+import { CLAIM_MS, loadedNotes, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
@@ -444,6 +444,18 @@ describe("the verdicts of a recovery", () => {
     const mark = { session: "s2", transcript: "", cwd: dir, ended: "2026-01-05T10:00:00Z" };
     expect(recordRecoveryVerdicts(store, mark, "run-2", here, [{ id: "foreign", verdict: "wrong" }])).toBe(0);
     expect(readLog(store, { session: "s2" })).toEqual([]);
+  });
+
+  // The list must be of the part that the run reads. The log has whole seconds and a mark has more.
+  test("lists what loaded between the checkpoint and the end, with both seconds", () => {
+    const store = tempStore();
+    const loads: [string, string][] = [["before", "2026-01-05T08:59:59Z"], ["at-checkpoint", "2026-01-05T09:00:00Z"], ["at-end", "2026-01-05T10:00:00Z"], ["after", "2026-01-05T10:00:01Z"]];
+    for (const [note, at] of loads) {
+      putNote(store, { id: note });
+      logAt(store, at, { ev: "show", session: "s1", note, why: "task" });
+    }
+    const mark = { session: "s1", transcript: "", cwd: "", since: "2026-01-05T09:00:00.500Z", ended: "2026-01-05T10:00:00.250Z" };
+    expect(loadedNotes(store, mark, "global").map((n) => n.id)).toEqual(["at-checkpoint", "at-end"]);
   });
 });
 

@@ -397,7 +397,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   - The run also judges the notes that loaded in the old session. The runner takes them from the
     log, as `/kb:save` would see them: a body or a brief at a start, a `kb show` for a task and a
     trigger, with no verdict yet. An index line and a search count for nothing. Only notes of the
-    repo of that session and global notes count, and the runner checks this again at the record. The conversation
+    repo of that session and global notes count, and the runner checks this again at the record. A load
+    counts from the second of the last save to the second of the end, both included. The conversation
     file lists each with its title, and the answer of the run names those that `helped` and those
     that were `wrong`. Every other note gets no verdict, and so does a note that the answer names
     as both. The runner records them only when the run saved the session. The log has each in the
