@@ -198,8 +198,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   an open-work note of the repo had no check for more than 14 days. Outside any repo, it is the
   global open work. The line names the oldest such note. The agent checks it with git and `gh`,
   then runs `kb verify`, updates its `Next:` line with `kb add`, or moves it to the trash with
-  `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The agent says what it
-  did in one line. The hook itself runs no git and no `gh`. A note that was handed out is not
+  `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The line says what done
+  means: its PR merged or closed and no step of `Next:` is left. An open PR, an unmerged branch or
+  a failing check is not done. The agent says what it did in one line. The hook itself runs no git and no `gh`. A note that was handed out is not
   handed out again on that machine for 7 days. A note that no person read is not handed out.
   A headless run, a subagent, a resume, a compaction and a fork get no such line. In T3 Code, only
   a thread that you start gets it. A thread that an agent made (a delegate, a subagent, a thread

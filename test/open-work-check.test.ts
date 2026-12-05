@@ -45,9 +45,12 @@ describe("the check of old open work at a session start", () => {
     const { store, repo } = seeded();
     const first = start(store.home, repo);
     expect(asked(first)).toEqual(["old"]);
-    expect(first).toContain("`kb verify <id>`");
+    // The agent can run each command with no question, so the line says what done is.
+    expect(first).toContain("Done means its PR merged or closed and no step of Next is left. An open PR, an unmerged branch or a failing check is not done: keep it, or update Next.");
+    expect(first).toContain("`kb show old`");
+    expect(first).toContain("`kb verify old`");
     // Only --auto lists the trash in `kb status`, with its undo.
-    expect(first).toContain("`kb trash --auto <id>`");
+    expect(first).toContain("`kb trash --auto old`");
 
     // As if the first start was yesterday.
     const marks = join(store.home, ".state", "open-work-checks.json");
