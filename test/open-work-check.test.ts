@@ -25,8 +25,9 @@ function seeded() {
   return { store, repo };
 }
 
-function start(home: string, cwd: string, o: { source?: string; agent?: string; entrypoint?: string; env?: Record<string, string> } = {}): string {
-  const r = Bun.spawnSync([HOOK], {
+function start(home: string, cwd: string, o: { source?: string; agent?: string; entrypoint?: string; env?: Record<string, string>; unwritable?: boolean } = {}): string {
+  // With `unwritable`, stdout is open for read only, so the write of the output fails.
+  const r = Bun.spawnSync(o.unwritable ? ["sh", "-c", 'exec "$0" 1</dev/null', HOOK] : [HOOK], {
     cwd: plain(),
     env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_CODE_ENTRYPOINT: o.entrypoint ?? "cli", KB_HOME: home, ...o.env },
     stdin: Buffer.from(JSON.stringify({ session_id: "s", cwd, hook_event_name: "SessionStart", source: o.source ?? "startup", ...(o.agent ? { agent_id: o.agent } : {}) })),
@@ -88,9 +89,23 @@ describe("the check of old open work at a session start", () => {
     expect(asked(start(store.home, repo, { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }))).toEqual(["old"]);
   });
 
+  test("a start whose output cannot be written leaves its note due", () => {
+    const { store, repo } = seeded();
+    start(store.home, repo, { unwritable: true });
+    expect(asked(start(store.home, repo))).toEqual(["old"]);
+  });
+
   test("a line with no room in the output leaves its note due", () => {
     const { store } = seeded();
     expect(handOutCheck(store, SCOPE, 100)).toBeNull();
-    expect(handOutCheck(store, SCOPE, 9000)).toStartWith("kb: open work old ");
+    expect(handOutCheck(store, SCOPE, 9000)?.line).toStartWith("kb: open work old ");
+  });
+
+  test("two starts that overlap never get the same note", () => {
+    const { store } = seeded();
+    const first = handOutCheck(store, SCOPE, 9000)!;
+    expect(handOutCheck(store, SCOPE, 9000)).toBeNull();
+    first.settle(true);
+    expect(handOutCheck(store, SCOPE, 9000)?.line).toStartWith("kb: open work less-old ");
   });
 });

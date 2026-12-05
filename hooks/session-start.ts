@@ -19,7 +19,7 @@ import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { startRecovery, wanted } from "./recover-run.ts";
 import { dueScope, startAutoAudit } from "./audit-auto.ts";
-import { agentMadeT3Thread, handOutCheck } from "./open-work-check.ts";
+import { type Check, agentMadeT3Thread, handOutCheck } from "./open-work-check.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
 import { workAfter } from "./transcript.ts";
 
@@ -144,10 +144,11 @@ try {
   // At the new start of a session a person watches, the agent checks one old open-work note. In T3
   // Code that is a thread the user started. The line comes last, so it never takes the room of the
   // notes or of the digest line. A recovery run or an audit agent gets none.
+  let check: Check | null = null;
   if (fresh && store.exists() && !agentMadeT3Thread() && !process.env[RECOVER_ENV] && !process.env[RUN_ENV]) {
     try {
-      const check = handOutCheck(store, repo.scope, OUTPUT_LIMIT - output.length - 2);
-      if (check) output = `${output}\n${check}\n`;
+      check = handOutCheck(store, repo.scope, OUTPUT_LIMIT - output.length - 2);
+      if (check) output = `${output}\n${check.line}\n`;
     } catch {
       // the next start tries again
     }
@@ -156,6 +157,8 @@ try {
   // The reservation is final only when the output is written. A start that dies first gives it back.
   // So does a start whose line has no room for what it counted: the next start counts it.
   const wrote = await new Promise<boolean>((done) => process.stdout.write(output, (error) => done(!error)));
+  // The note of the check is marked only now, so a start whose output is lost leaves it due.
+  check?.settle(wrote);
   if (window) settle(store, key, window, wrote && countedFits, Math.max(0, HOOK_MS - performance.now() - AFTER_SETTLE_MS));
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;

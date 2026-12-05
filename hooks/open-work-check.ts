@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { localDate } from "../cli/note.ts";
-import { type Store, withLock, writeAtomic } from "../cli/store.ts";
+import { type Store, dropLock, takeLock, writeAtomic } from "../cli/store.ts";
 
 /** Open work with no check for longer than this is handed out. */
 export const CHECK_AFTER_DAYS = 14;
@@ -37,34 +37,52 @@ function readMarks(path: string): Map<string, string> {
   }
 }
 
+export interface Check {
+  line: string;
+  /**
+   * Call it once, after the write of the output. It marks the note as handed out only when `wrote`
+   * is true, and it gives the lock back. It does not throw.
+   */
+  settle(wrote: boolean): void;
+}
+
 /**
- * The line for the oldest open work of the scope that is due, or null. The note is marked as handed
- * out only when its line has at most `room` characters. `scope` null: outside any repo, where the
- * briefs are the global open work. A note that no person read is in no session start, so it is not
- * here either.
+ * The check of the oldest open work of the scope that is due, or null. Also null when its line has
+ * more than `room` characters. `scope` null: outside any repo, where the briefs are the global open
+ * work. A note that no person read is in no session start, so it is not here either.
+ *
+ * The caller holds a lock from here to `settle`: of two sessions that start together, the one that
+ * finds the lock taken gets no note, so they never get the same one. The lock of a start that died
+ * goes to the next one, which finds the note still due.
  */
-export function handOutCheck(store: Store, scope: string | null, room: number, now = Date.now()): string | null {
+export function handOutCheck(store: Store, scope: string | null, room: number, now = Date.now()): Check | null {
   const own = scope ?? "global";
   const old = store
     .notes()
     .filter((n) => n.kind === "open-work" && n.scope === own && !n.promoted_to && !n.unconfirmed && now - Date.parse(n.last_verified) > CHECK_AFTER_DAYS * DAY_MS)
     .sort((a, b) => a.last_verified.localeCompare(b.last_verified) || a.id.localeCompare(b.id));
   if (old.length === 0) return null;
+  const lock = store.statePath("open-work-lock");
+  const token = takeLock(lock, { waitMs: 0, staleMs: 10_000 });
+  if (token === undefined) return null;
   const path = store.statePath(MARKS);
-  // Two sessions that start together must not get one note. The one that finds the lock taken gets none.
-  const line = withLock(
-    store.statePath("open-work-lock"),
-    () => {
-      const marks = new Map([...readMarks(path)].filter(([, at]) => now - Date.parse(at) < ASK_AGAIN_DAYS * DAY_MS));
-      const note = old.find((n) => !marks.has(n.id));
-      if (!note) return null;
-      const text = checkLine(note.id, note.last_verified);
-      if (text.length > room) return null;
-      marks.set(note.id, new Date(now).toISOString());
-      writeAtomic(path, `${JSON.stringify(Object.fromEntries(marks))}\n`);
-      return text;
+  const marks = new Map([...readMarks(path)].filter(([, at]) => now - Date.parse(at) < ASK_AGAIN_DAYS * DAY_MS));
+  const note = old.find((n) => !marks.has(n.id));
+  const line = note && checkLine(note.id, note.last_verified);
+  if (!note || !line || line.length > room) {
+    dropLock(lock, token);
+    return null;
+  }
+  return {
+    line,
+    settle(wrote) {
+      try {
+        if (wrote) writeAtomic(path, `${JSON.stringify(Object.fromEntries(marks.set(note.id, new Date(now).toISOString())))}\n`);
+      } catch {
+        // no mark: the note stays due, and a later start hands it out again
+      } finally {
+        dropLock(lock, token);
+      }
     },
-    { waitMs: 0, staleMs: 10_000 },
-  );
-  return line ?? null;
+  };
 }
