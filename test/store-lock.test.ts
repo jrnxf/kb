@@ -225,5 +225,6 @@ describe("an Apply whose anchor hashes are out of date when it takes the lock", 
     const note = store.find("r")!;
     expect(note.body).toBe("the new body of r");
     expect(note.verified_at_commit).toBe(second);
+    expect(note.anchor_hashes).toEqual(checkedHashes(["src/a.ts"], root, second));
   });
 });
