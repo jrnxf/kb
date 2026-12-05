@@ -587,8 +587,21 @@ describe("kb audit starts an agent", () => {
       const first = await start();
       await endProcess(first.shell);
       expect(runState(store, SCOPE)!.status).toBe("running");
-      expect(startRun(store, SCOPE, dir).started).toBe(first.started);
+      const again = startRun(store, SCOPE, dir);
+      // The read of the shell comes first: it ends the group of a second agent after the test.
       expect(shell()).toBe(first.shell);
+      expect(again.started).toBe(first.started);
+    }));
+
+  // The agent answers once more after its proposal, and the user can apply the picks and press Audit meanwhile.
+  test("a second start returns a run that saved its proposal while its agent still works", () =>
+    slowRuns(async ({ store, dir, shell, start }) => {
+      const first = await start();
+      proposeAudit(store, { items: ITEMS.slice(0, 1) }, repo());
+      expect(runState(store, SCOPE)!.status).toBe("proposed");
+      const again = startRun(store, SCOPE, dir);
+      expect(shell()).toBe(first.shell);
+      expect(again.started).toBe(first.started);
     }));
 
   // Two starts at once would each start an agent, and one record would take the place of the other.
