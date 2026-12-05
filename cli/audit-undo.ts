@@ -16,7 +16,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, lastReceipt, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -137,7 +137,8 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   const rules = applied.instructions;
   let rulesLeft = false;
   let rulesStayed: Splice[] = [];
-  if (rules) {
+  // A receipt that only names the file of a rule the user wrote has nothing to take out.
+  if (rules && rules.splices.length > 0) {
     try {
       ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, applied, rules, open));
     } catch (error) {
@@ -289,16 +290,19 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   // The receipt names only the notes of this Apply. Any note marked as moved to this file needs its rule
   // too, from any scope and any Apply: a removal must leave each of its lines in the file. The receipts
   // of this machine say to which file a note's rule went. A note that none names (an Apply that is
-  // gone, or another machine's) counts for every file of its name.
+  // gone, or another machine's) counts for every file of its name: the name it was promoted through, or
+  // the name of the file at the end of the link. A link and the file it leads to are one file.
   const files = new Map<string, Set<string>>();
   for (const audit of Object.values(readAll(store))) {
     for (const each of audit.receipts ?? []) {
       if (each.undone || !each.instructions) continue;
-      for (const id of each.instructions.splices.flatMap((splice) => splice.notes ?? [])) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
+      const ids = [...each.instructions.splices.flatMap((splice) => splice.notes ?? []), ...(each.instructions.reused ?? [])];
+      for (const id of ids) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
     }
   }
-  const here = (id: string) => files.get(id)?.has(rules.path) ?? true;
-  const needs: Need[] = marked.filter((note) => note.promoted_to === basename(rules.name) && note.promoted_rule && here(note.id)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
+  const names = [basename(rules.name), basename(rules.path)];
+  const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? names.includes(note.promoted_to!);
+  const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
   const held = rules.splices.filter((splice) => holds(splice).length > 0);
   const settled = held.filter((splice) => holds(splice).some((id) => !open.some((note) => note.id === id)));

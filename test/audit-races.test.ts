@@ -1,6 +1,6 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
@@ -138,6 +138,42 @@ describe("an audit page or an undo that is out of date", () => {
     expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
     undoAudit(store, null, second);
     expect(readFileSync(file, "utf8")).toBe(RULES);
+  });
+
+  test("a rule promoted once through a CLAUDE.md link and once through the AGENTS.md it leads to stays for the note that still needs it", () => {
+    const { store } = setup();
+    const dir = tempDir();
+    const agents = join(dir, "AGENTS.md");
+    writeFileSync(agents, RULES);
+    const rule = "- Keep sentences short.";
+    const promote = (id: string) => {
+      proposeAudit(store, { items: [{ id, action: "promote", why: "x", rule, section: "Style" }] }, GLOBAL);
+      return applyAudit(store, "global", { picks: [{ id, action: "promote" }] }).applyId!;
+    };
+    // The first rule goes straight into AGENTS.md, and a second note reuses it through a link.
+    machineConfig(store, { globalInstructions: agents });
+    const first = promote("c");
+    symlinkSync("AGENTS.md", join(dir, "CLAUDE.md"));
+    machineConfig(store, { globalInstructions: join(dir, "CLAUDE.md") });
+    const second = promote("d");
+    expect([store.find("c")!.promoted_to, store.find("d")!.promoted_to]).toEqual(["AGENTS.md", "CLAUDE.md"]);
+
+    undoAudit(store, null, second);
+    // c is still moved to the same file: its rule stays.
+    expect(readFileSync(agents, "utf8")).toContain(rule);
+    undoAudit(store, null, first);
+    expect(readFileSync(agents, "utf8")).toBe(RULES);
+
+    // A note that reused the user's own line: its receipt names its file too, so a later Apply's
+    // copy of the line stays for it after the user took their line out.
+    writeFileSync(agents, `${RULES}\n${rule}\n`);
+    machineConfig(store, { globalInstructions: agents });
+    promote("a");
+    expect(lastReceipt(readAudit(store, "global"))!.instructions).toMatchObject({ path: agents, reused: ["a"] });
+    writeFileSync(agents, RULES);
+    machineConfig(store, { globalInstructions: join(dir, "CLAUDE.md") });
+    undoAudit(store, null, promote("b"));
+    expect(readFileSync(agents, "utf8")).toContain(rule);
   });
 
   test("two scopes that promote one rule into two files: each undo takes the rule out of its own file", () => {

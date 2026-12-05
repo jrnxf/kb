@@ -111,7 +111,8 @@ export interface Applied {
    * The rules that the Apply added to an instruction file, which the store's git does not hold. Each has only its lines,
    * their neighbours and the notes it holds. `written` is set once the file is written: before that, a rule in the file may be the user's.
    */
-  instructions?: { name: string; path: string; created?: true; written?: true; splices: Splice[] };
+  /** `reused` names the notes whose rule the file held already, not from kb: the undo then knows the file of each one. */
+  instructions?: { name: string; path: string; created?: true; written?: true; splices: Splice[]; reused?: string[] };
   /** Set by `kb audit undo` when it is done. A second undo then has nothing to take back. */
   undone?: AuditUndone;
   /** Set by an undo that could not finish: what the user must do before the next undo finishes it. A new Apply waits for it. */
@@ -654,6 +655,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
       .filter((applied) => !applied.undone && applied.instructions?.path === file.path)
       .flatMap((applied) => applied.instructions!.splices.filter((splice) => applied.instructions!.written || splice.carried));
     const carried: Splice[] = [];
+    const reused: string[] = [];
     for (const { rule, item, written } of promotes) {
       if (hasRule(content, rule!)) {
         if (hasRule(original, rule!)) {
@@ -663,6 +665,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
           if (same) same.notes = [...new Set([...(same.notes ?? []), ...ids])];
           // kb wrote it, so the copy is kb's from the start: also in a receipt that an Apply left pending.
           else if (from) carried.push({ ...from, notes: ids, carried: true });
+          // The user's own line: kb takes it out at no undo, but records the file this note's rule is in.
+          else reused.push(...ids);
           continue;
         }
         const holders = splices.filter((splice) => hasRule(splice.inserted.join(""), rule!));
@@ -674,7 +678,9 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
       content = after;
     }
     if (splices.length > 0) rules = { file, content };
-    if (splices.length > 0 || carried.length > 0) instructions = { name: file.name, path: file.path, ...(file.create && splices.length > 0 ? { created: true as const } : {}), splices: [...carried, ...splices] };
+    if (splices.length > 0 || carried.length > 0 || reused.length > 0) {
+      instructions = { name: file.name, path: file.path, ...(file.create && splices.length > 0 ? { created: true as const } : {}), splices: [...carried, ...splices], ...(reused.length > 0 ? { reused } : {}) };
+    }
   }
 
   for (const { pick, item, note, checked, written, leaving } of plan) {
