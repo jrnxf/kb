@@ -688,6 +688,25 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["r"] }] } } });
   });
 
+  test("a rule that a note moved to a link to the file on another machine stays", () => {
+    const { store } = setup();
+    const dir = tempRepo({ remote: "https://example.com/team/app.git" });
+    const file = join(dir, "AGENTS.md");
+    writeFileSync(file, "# Agents\n");
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: dir, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    // The other machine promoted s through the link. Its note syncs to this machine, and its receipt does not.
+    symlinkSync("AGENTS.md", join(dir, "CLAUDE.md"));
+    putNote(store, { id: "s", scope, kind: "convention", body: "body of s", promoted_to: "CLAUDE.md", promoted_rule: ["- Keep sentences short."] });
+
+    const outcome = undoAudit(store, scope);
+    expect(store.find("r")!.promoted_to).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
   test("the last copy of a line that another promoted note needs stays, also inside a longer rule of the Apply", () => {
     const { store, file } = setup();
     writeFileSync(file, "# Rules\n\n- Never use the em dash.\n\n## Style\n\n- Be brief.\n");

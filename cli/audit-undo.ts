@@ -14,9 +14,10 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
-import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
+import { type Need, REPO_FILES, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
+import { repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, type StoredNote, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -128,7 +129,7 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   // A receipt that only names the file of a rule the user wrote has nothing to take out.
   if (rules && rules.splices.length > 0) {
     try {
-      ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, applied, rules, open));
+      ({ report: undone.instructions, stayed: rulesStayed } = undoRules(store, audit.root, applied, rules, open));
     } catch (error) {
       // The notes are done. Only the rules wait, for a file that kb can read and write again.
       undone.instructions = { file: rules.name, removed: 0, gone: 0, kept: 0, error: `cannot change ${shortPath(rules.path)}: ${(error as Error).message}` };
@@ -261,7 +262,7 @@ function undoNote(store: Store, note: AppliedNote, found: Place[], { write, remo
 const quote = (path: string) => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** Take the rules of the Apply out of the instruction file, except the rules that are not surely kb's. */
-function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["instructions"]>, open: AppliedNote[]): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
+function undoRules(store: Store, root: string | null, applied: Applied, rules: NonNullable<Applied["instructions"]>, open: AppliedNote[]): { report: NonNullable<AuditUndone["instructions"]>; stayed: Splice[] } {
   // The receipt has the file at the end of every link. A link put at that path, or above it, since the Apply leads to another file: kb writes neither.
   const elsewhere = resolvesTo(rules.path);
   if (elsewhere !== rules.path) throw new KbError(`it leads to ${elsewhere === undefined ? "nothing" : shortPath(elsewhere)} now, not to the file that the Apply wrote`);
@@ -273,7 +274,7 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
     const there = fresh.filter((splice) => hasRule(text, (splice.rule ?? splice.inserted).join("\n"))).length;
     const unmarked = { gone: fresh.length - there, ...(there > 0 ? { unmarked: there } : {}) };
     if (fresh.length === rules.splices.length) return { report: { file: rules.name, removed: 0, kept: 0, ...unmarked }, stayed: [] };
-    const carried = undoRules(store, { ...applied, pending: undefined }, { ...rules, splices: rules.splices.filter((splice) => splice.carried) }, open);
+    const carried = undoRules(store, root, { ...applied, pending: undefined }, { ...rules, splices: rules.splices.filter((splice) => splice.carried) }, open);
     return { report: { ...carried.report, gone: carried.report.gone + unmarked.gone, ...(there > 0 ? { unmarked: there } : {}) }, stayed: carried.stayed };
   }
   // A rule stays while a note it holds stays promoted: else no session gets that note or the rule.
@@ -283,8 +284,8 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   // The receipt names only the notes of this Apply. Any note marked as moved to this file needs its rule
   // too, from any scope and any Apply: a removal must leave each of its lines in the file. The receipts
   // of this machine say to which file a note's rule went. A note that none names (an Apply that is
-  // gone, or another machine's) counts for every file of its name: the name it was promoted through, or
-  // the name of the file at the end of the link. A link and the file it leads to are one file.
+  // gone, or another machine's) counts for every file of its name: the name of this Apply, of the file
+  // at the end of its link, or of any other link to that file. A link and the file it leads to are one file.
   const files = new Map<string, Set<string>>();
   for (const audit of Object.values(readAll(store))) {
     for (const each of audit.receipts ?? []) {
@@ -293,7 +294,9 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
       for (const id of ids) files.set(id, (files.get(id) ?? new Set()).add(each.instructions.path));
     }
   }
-  const names = [basename(rules.name), basename(rules.path)];
+  // The links are looked for next to the file, in the checkout of the audit and in the checkout of each marked note.
+  const roots = [dirname(rules.path), root, ...new Set(marked.map((note) => repoRoot(store, note.scope)))];
+  const names = [basename(rules.name), basename(rules.path), ...linksTo(store, rules.path, roots)];
   const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? names.includes(note.promoted_to!);
   const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
@@ -313,6 +316,16 @@ function undoRules(store: Store, applied: Applied, rules: NonNullable<Applied["i
   const waiting = moved.length - blocked.length;
   const named = [...held.map((splice) => ({ rule: ruleOf(splice), notes: holds(splice) })), ...needed.map(({ splice, notes }) => ({ rule: ruleOf(splice), notes }))];
   return { report: { file: rules.name, removed, gone, kept: blocked.length, ...(waiting > 0 ? { waiting } : {}), ...(named.length > 0 ? { held: named } : {}) }, stayed };
+}
+
+/**
+ * The names of the instruction files that lead to `path`: the global file, and the files of each root. A note records only
+ * the name it was promoted through, such as CLAUDE.md for a link to AGENTS.md, and only the machine that moved it has a
+ * receipt with the path.
+ */
+function linksTo(store: Store, path: string, roots: (string | null | undefined)[]): string[] {
+  const files = [tilde(store.config().globalInstructions), ...roots.flatMap((root) => (root ? REPO_FILES.map((name) => join(root, name)) : []))];
+  return files.filter((file) => resolvesTo(file) === path).map((file) => basename(file));
 }
 
 /** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
