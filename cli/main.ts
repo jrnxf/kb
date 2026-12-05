@@ -11,11 +11,11 @@ import { undoAudit, undoText } from "./audit-undo.ts";
 import { BASE_ENV, checkWeeklyCommand, costNotice, READ_FILE, RUN_ENV, startRun, TOKEN_ENV, waitRun } from "./audit-run.ts";
 import { rememberRepo } from "./repos.ts";
 import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
-import { REPO_FILES, globalInstructions } from "./instructions.ts";
+import { REPO_FILES, globalInstructions, ruleTarget } from "./instructions.ts";
 import { MAX_NEIGHBORS, NOT_WRITTEN, type Neighbor, findNeighbors } from "./neighbors.ts";
 import { FORGET_WHYS, type ForgetWhy, type Logged, type NoteLog, VERDICTS, type Verdict, type Why, emptyNoteLog, idsWithHistory, lastActivity, logEvent, readLog, saysWorth, sessionOf, setActor, summarize } from "./log.ts";
 import { BODY_CHARS, CONFIDENCES, KINDS, KbError, byTrashedAt, type Note, isValidScope, serializeNote, titleId, titleKey, validateNote } from "./note.ts";
-import { commitAt, resolveRepo } from "./scope.ts";
+import { commitAt, linkedWorktree, resolveRepo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { searchNotes } from "./search.ts";
 import { DEFAULT_PORT, isKbServer, kbServerAt, linkToRunning, runningPort, serve, storeId } from "./serve.ts";
@@ -118,7 +118,8 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          when it runs again. An undo that cannot settle a note or the
                                          file keeps the receipt and says what to fix first
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
-                                         one, and the repo's CLAUDE.md and AGENTS.md
+                                         one, and the repo's CLAUDE.md and AGENTS.md. The "rules" line
+                                         is the repo file a rule goes into
   kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
                                          --ended <time>, the end it read: a session that ran again
                                          since then is not marked. --check fails when the session
@@ -1232,7 +1233,16 @@ function cmdInstructions(store: Store, args: Args): Output {
   const lines = [`global  ${"path" in global ? `${global.path}${global.link ? ` (${global.file} links here)` : ""}` : global.error}`];
   if (repo.root) for (const f of files) lines.push(`repo    ${f.path}${f.exists ? "" : " (does not exist yet)"}`);
   else lines.push("repo    none: this directory is not in a git repo");
-  return { json: { global, repo: repo.root ? { scope: repo.scope, root: repo.root, files } : null }, text: lines.join("\n") };
+  let target: ReturnType<typeof ruleTarget> | { error: string } | undefined;
+  if (repo.root) {
+    try {
+      target = ruleTarget(repo.root);
+    } catch (error) {
+      target = { error: (error as Error).message };
+    }
+    lines.push(`rules   ${"path" in target ? `${target.path}${target.outside ? " (outside the repo)" : ""}` : target.error}`);
+  }
+  return { json: { global, repo: repo.root ? { scope: repo.scope, root: repo.root, linkedWorktree: linkedWorktree(repo.root), target, files } : null }, text: lines.join("\n") };
 }
 
 function cmdSync(store: Store): Output {

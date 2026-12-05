@@ -9,6 +9,7 @@ allowed-tools: Bash(kb *), Bash(kb-transcript --remove-memory *), Bash(kb-transc
 # kb clear
 
 Read `<this skill's base directory>/../save/SKILL.md` and follow every step of it, with these arguments: $ARGUMENTS
+That file reaches you with its placeholders not filled in. The session id in it is `${CLAUDE_SESSION_ID}`, and the project folder is `${CLAUDE_PROJECT_DIR}`.
 
 When this turn ends, kb runs `/clear` by itself if all of these are true:
 

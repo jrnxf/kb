@@ -165,11 +165,14 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   names the files. A global rule goes into the global file, which `globalInstructions` in
   `local.json` names (`~/.claude/CLAUDE.md`). kb writes the file at the end of its links, so
   a dotfiles repo that links it gets the change. A
-  repo rule goes into the repo's `CLAUDE.md` or `AGENTS.md`. The agent writes either one at once,
-  with no question, and then says one line, such as
-  `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. A rule that the file holds
-  already is not written again. kb never commits or stages the file: you commit the line or drop
-  it. A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
+  repo rule goes into the repo's `CLAUDE.md`, `.claude/CLAUDE.md` or `AGENTS.md`: the first that
+  exists, or the one that file only imports. An audit moves rules into the same file. The agent
+  writes a rule you state at once, with no question, and says one line, such as
+  `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. The line says when git ignores or
+  does not track the file,. A file that links out of
+  the repo is not written. A rule that the file holds already is not written again. kb never
+  commits or stages the file.
+  A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
 - **One line, and `kb status` for the rest.** Hook output reaches the agent only, so kb never asks
   the agent for a sentence in its first reply. A session start gives the agent facts, and the
   work that only you can do is recorded as an item. A new session (a first start or a /clear)
@@ -337,8 +340,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     and cost. Two runs on Opus over a repo with 4 notes took 24 s and 31 s and cost $0.22 and $0.21.
 - **Rules move to an instruction file.** A rule you stated belongs where every session loads it
   whole. The audit card offers to move it: a repo audit moves a repo rule to the repo's `CLAUDE.md`
-  (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, and it creates
-  `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
+  (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, or the file that
+  one only imports, and it creates `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
   adds. Apply writes the file and does not commit it. This is the only write `kb` makes inside a
   repo. A moved note is no longer injected.
 - **A missed checkpoint is recovered by itself.** Nothing can run before a session ends, but the

@@ -27,7 +27,7 @@ When it fails, the session did nothing since its last save. Stop: write `kb: not
 - In "Write a rule", write only a rule about this repo. A rule for the global file waits for a save that the user types.
 - Never ask the user a question. Skip a candidate that needs an answer.
 - In step 5, run no `kb verify`. Give verdicts only. A note that this session wrote stays unconfirmed, whatever the verdict.
-- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>, wrote <n> rules to <file> (not committed, see git diff)`. Leave out a part whose count is 0: a save of one rule and no note says `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. For a file that git does not track yet, end with `(not committed, new file)`. When nothing was worth a note and you wrote no rule, write `kb: nothing new to save`. Then go on with the work of the session.
+- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>`, with the rule part of "Write a rule" after it. Leave out a part whose count is 0: a save of one rule and no note says `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. Write `1 note` and `1 rule`, not `1 notes`. When nothing was worth a note and you wrote no rule, write `kb: nothing new to save`. Then go on with the work of the session.
 
 ## 1. Find what is worth a note
 
@@ -84,11 +84,23 @@ Remove nothing when the write failed, and leave the files you skipped. Never lea
 
 ### Write a rule
 
-Run `kb instructions`. A rule about the user or how they work everywhere goes to the global file it prints. A rule about this repo only goes to the repo's file: the one that exists. When both exist and `CLAUDE.md` only imports `AGENTS.md`, use `AGENTS.md`. When neither exists, use `CLAUDE.md`.
-Read the whole file. When it says the rule already, write nothing. Else change a rule that says something close, or add one short line at the end of the section that fits.
-Write a rule that the user stated in this session at once, with no question. Never commit or stage the change: the user reads it in `git diff`, then commits it or drops it.
 A rule from auto memory is old, and it may no longer hold. When it is about this repo, write it only after the user says yes to the line.
-If a kb note holds the same rule, run `kb trash <id>`.
+
+Run this. The path in it is the session's project, so a `cd` earlier in the session changes nothing:
+
+```bash
+kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json
+```
+
+A rule about the user or how they work everywhere goes to the global file, `global.path`. A rule about this repo only goes to `repo.target.path`. kb chooses that file, so write no other one. With no `repo`, or with `repo.target.error`, or when `repo.target.outside` is true (a link that leads out of the repo), write no repo rule.
+Read the whole file. When it says the rule already, write nothing. Else change a rule that says something close, or add one short line at the end of the section that fits.
+Write a rule that the user stated in this session at once, with no question. Never commit or stage the change: the user reads it, then commits it or drops it.
+If a kb note holds the same rule and a file holds it now, run `kb trash <id>`.
+
+For the rules that went to a repo file, the part of the line or of the report is `wrote 1 rule to AGENTS.md (not committed, see git diff)`, or `wrote 2 rules to AGENTS.md (...)`. Take the name from `repo.target.file`.
+
+- The end depends on `repo.target`. `ignored` true: `(not committed, git ignores this file)`. Else `tracked` false: `(not committed, git does not track this file)`. Else `(not committed, see git diff)`.
+- `outside` true: `wrote no rule: AGENTS.md leads outside the repo, to <repo.target.path>: <the rule>`.
 
 ## 3. Write
 
@@ -219,7 +231,7 @@ End with this, and nothing after it. Write it as Markdown, not in a code block, 
 
 **Rules**
 - **<rule>**
-  <the file that holds it now; for a repo file that this save wrote, add "(not committed, see git diff)", or "(not committed, new file)" when git does not track it yet>
+  <the file that holds it now; for a repo file that this save wrote, add the checkout and the end that "Write a rule" gives; for a rule you could not write, say why>
 
 **Closed**
 - **<title>**
@@ -234,7 +246,7 @@ Copies of the removed memory files: <each folder that holds `backup` paths, as `
 **Skipped:** <candidate> (<reason>), <candidate> (<reason>).
 ```
 
-- The first line is the verdict. Write `**Safe to clear**`, or `**Not safe to clear** - <what is unsaved>` when a `kb` command failed, or when open work exists that no note describes. Never add "yes" or "no".
+- The first line is the verdict. Write `**Safe to clear**`, or `**Not safe to clear** - <what is unsaved>` when a `kb` command failed, when a rule could not be written, or when open work exists that no note describes. Never add "yes" or "no".
 - Print the `Copies of the removed memory files` line only when `--remove-memory` removed a file in this run, and name each folder: the part of a `backup` path before the file name. A run can write to more than one folder (one per project and per day), so list them all, separated by commas. Leave the line out otherwise.
 - Show the title of a note, not its id. Keep each reason to one short sentence.
 - Under a saved gotcha or how-to that has no trigger and no anchor, add one line: `No trigger: <why none fits>`.

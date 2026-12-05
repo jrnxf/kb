@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { type Browser, chromium } from "playwright";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
 import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
@@ -12,7 +12,7 @@ import { type Served, runningPort, serve } from "../cli/serve.ts";
 import type { Store } from "../cli/store.ts";
 import type { AuditCard, AuditData, AuditNote } from "../cli/wire.ts";
 import { type Pick, changes, choiceForKey, choiceLabel, choices, leaving, steps, stillHidden, summary, toPicks } from "../web/src/lib/audit.ts";
-import { MAIN, machineConfig, putNote, sh, tempDir, tempRepo, tempStore, watchPolicy } from "./helpers.ts";
+import { MAIN, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore, watchPolicy } from "./helpers.ts";
 
 const SCOPE = "example.com/team/app";
 const repo = (head = "abc1234"): RepoInfo => ({ scope: SCOPE, root: null, head });
@@ -407,6 +407,22 @@ describe("a repo audit moves a rule to the repo's own file", () => {
     expect(auditData(linked.store, SCOPE).cards[0]!.promote).toMatchObject({ file: "CLAUDE.md", link: true, path: expect.stringContaining("AGENTS.md") });
     applyAudit(linked.store, SCOPE, { picks: [{ id: "v", action: "promote" }] });
     expect(readFileSync(join(linked.root, "AGENTS.md"), "utf8")).toContain(MOVE.rule);
+  });
+
+  // The skills wrote AGENTS.md for such a repo, and a promote wrote CLAUDE.md: two files held the rules.
+  test("a CLAUDE.md that only imports AGENTS.md sends a promote and `kb instructions` to AGENTS.md", () => {
+    const { store, root } = repoSetup((root) => {
+      sh(root, "git", "init", "-q");
+      writeFileSync(join(root, "AGENTS.md"), "# Agents\n");
+      writeFileSync(join(root, "CLAUDE.md"), "# Repo\n\n<!-- the rules are in one file -->\n@AGENTS.md\n");
+    });
+    expect(kb(store, ["instructions", "--repo", root, "--json"]).json.repo.target).toMatchObject({ file: "AGENTS.md", path: join(realpathSync(root), "AGENTS.md") });
+    applyAudit(store, SCOPE, { picks: [{ id: "v", action: "promote" }] });
+    expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain(MOVE.rule);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).not.toContain(MOVE.rule);
+    // With a rule of its own, CLAUDE.md is the file again.
+    writeFileSync(join(root, "CLAUDE.md"), "@AGENTS.md\n\n- One rule of its own.\n");
+    expect(kb(store, ["instructions", "--repo", root, "--json"]).json.repo.target.file).toBe("CLAUDE.md");
   });
 
   test("Apply writes the checkout the audit ran in, also after a session in another worktree", () => {
