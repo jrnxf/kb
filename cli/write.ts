@@ -12,7 +12,7 @@ import { rejectSecrets } from "./secrets.ts";
 import { pruneFolder, pruneMemoryBackups } from "./session.ts";
 import { pruneVersions, revertReceipt, saveReceipt } from "./versions.ts";
 import { clearStaleCache } from "./stale.ts";
-import { type Store, type StoredNote, writeAtomic } from "./store.ts";
+import { type Store, type StoredNote, noteRev, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
 import { requireTriggers } from "./trigger.ts";
 
@@ -129,8 +129,9 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
  * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
  * `confirm`: a person made the change, in the page, so it ends the mark, and the mark of an automatic audit rewrite (Note.rewritten_by_audit).
+ * `rev`: the revision of the note that the writer saw (noteRev). A note that changed since then is refused with ChangedNoteError.
  */
-export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged, rev }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError; rev?: string } = {}): { id: string; path: string; op?: string } {
   // The hashes of the anchors run git, and its filters, which may be slow: kb finds them before it takes the lock.
   // Under the lock the note must still be the one they were found for. Else kb finds them again.
   const prepare = () => {
@@ -141,6 +142,8 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
   // Under the lock, from the read of the note to its write and commit: a writer in between would lose this edit, or this edit theirs.
   return underLockPrepared(store, `update ${given.id}`, prepare, (checks): { id: string; path: string; op?: string } | null => {
     const existing = store.notes().find((n) => n.id === given.id);
+    // The writer saw an older text: a save of the whole form would put it back over the newer one.
+    if (existing && rev !== undefined && noteRev(existing) !== rev) throw new ChangedNoteError(existing.id);
     // Old text must not go under a check that landed while this write waited for the lock.
     if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
     if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
@@ -171,6 +174,13 @@ export class NewerNoteError extends KbError {
     readonly lastVerified: string,
   ) {
     super(`newer ${id}: the note was checked at ${lastVerified}, after the time of --as-of. Nothing changed.`);
+  }
+}
+
+/** The note changed after the writer read it, so kb changed nothing. The page answers 409. */
+export class ChangedNoteError extends KbError {
+  constructor(readonly id: string) {
+    super(`${id} changed after this page loaded it. Reload to see the newer text, then make your change again. Nothing was saved.`);
   }
 }
 

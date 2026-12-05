@@ -225,7 +225,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   not decoded text, and the receipt keeps them in base64. The receipts are kept per machine and
   clear with the trash. Every `kb` command that writes a note holds the store lock from its first
   read to its last write and commit. A hand edit takes no lock, so only a hand edit can land
-  between the compare and the write of a revert.
+  between the compare and the write of a revert. A save in `kb serve` sends the revision of the note
+  that its form opened with, and kb refuses the save when the note changed since then: reload the
+  page to see the newer text.
 - **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
   kb commands and the save skill. A shell line counts as kb only when each part between `&&`,
