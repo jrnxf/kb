@@ -465,16 +465,22 @@ export function clearsAt(trashedAt: string, days: number): string {
 export function tidyTrash(store: Store, now = nowIso()): string[] {
   const days = store.config().trashDays;
   const expired: StoredNote[] = [];
-  let stamped = 0;
-  for (const note of store.notes({ trashed: true })) {
-    if (!note.trashed_at) {
+  const trash = store.notes({ trashed: true });
+  // The stamp writes under the lock, after kb reads the trash again: a note that another command deleted in between stays deleted.
+  const stamp = () => {
+    let n = 0;
+    for (const note of store.notes({ trashed: true })) {
+      if (note.trashed_at) continue;
       const { path, trashed: _trashed, ...rest } = note;
       writeAtomic(path, serializeNote({ ...rest, trashed_at: now }));
       store.track(path);
-      stamped++;
-    // A conflict copy waits for the user: it holds an edit that no machine kept.
-    } else if (!note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
-  }
+      n++;
+    }
+    return n;
+  };
+  const stamped = trash.some((note) => !note.trashed_at) ? (store.withGitLock(stamp) ?? 0) : 0;
+  // A conflict copy waits for the user: it holds an edit that no machine kept.
+  for (const note of trash) if (note.trashed_at && !note.conflict_of && clearsAt(note.trashed_at, days) <= now) expired.push(note);
   let cleared: string[] = [];
   if (expired.length > 0) {
     // A note that an unfinished Apply or undo needs stays until an undo finishes it. The check and the delete hold the

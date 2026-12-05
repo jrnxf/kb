@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync, chmodSync, existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { moveNotes, tidyTrash } from "../cli/write.ts";
+import { emptyTrash, moveNotes, tidyTrash } from "../cli/write.ts";
 import { Store, withLock } from "../cli/store.ts";
 import { syncNow } from "../cli/sync.ts";
 import { kb, putNote, sh, tempDir, tempStore } from "./helpers.ts";
@@ -165,6 +165,32 @@ describe("the lock", () => {
     };
     expect(tidyTrash(store)).toEqual([]);
     expect(store.find("old")?.trashed).toBe(true);
+  });
+
+  test("the trash stamp of a note moved there by hand does not bring back a note that another command deleted", () => {
+    const store = tempStore();
+    const note = putNote(store, { id: "by-hand" }, true);
+    sh(store.home, "git", "add", "-A");
+    sh(store.home, "git", "commit", "-q", "-m", "hand move");
+    // Another kb process empties the trash right after this one read it.
+    const other = new Store(store.home);
+    other.gitLockWaitMs = 50;
+    const notes = store.notes.bind(store);
+    let deleted: boolean | undefined;
+    store.notes = ((options) => {
+      const found = notes(options);
+      if (deleted === undefined && options?.trashed) {
+        try {
+          deleted = emptyTrash(other).includes("by-hand");
+        } catch {
+          deleted = false;
+        }
+      }
+      return found;
+    }) as Store["notes"];
+    tidyTrash(store);
+    expect(deleted).toBeDefined();
+    expect(existsSync(store.notePath(note, true))).toBe(!deleted);
   });
 
   test("the trash stamp of a note moved there by hand is committed", () => {
