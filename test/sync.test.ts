@@ -577,6 +577,26 @@ describe("kb sync", () => {
     expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
   });
 
+  /** A hook that refuses the commit of a trash move, and no other. Returns its path. */
+  function refuseTrashCommit(store: Store, first = ":"): string {
+    const hook = join(store.home, ".git/hooks/commit-msg");
+    writeFileSync(hook, `#!/bin/sh\ngrep -q "so in the trash" "$1" || exit 0\n${first}\nexit 1\n`, { mode: 0o755 });
+    return hook;
+  }
+
+  test("a trash move that cannot commit gives a plain error, with no steps that would bring the note back", () => {
+    const { b } = deletedAgainstMoved();
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    const hook = refuseTrashCommit(b);
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain("could not commit the trash move");
+    expect(result.detail).not.toContain("rebase");
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(head);
+    rmSync(hook);
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });

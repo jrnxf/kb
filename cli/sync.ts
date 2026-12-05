@@ -116,6 +116,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
       // A write that holds the lock for a long time is not a conflict: nothing is wrong, and the next sync tries again.
       if (!rebase) return { status: "busy", detail: "a write holds the store's git lock" };
       if ("blocked" in rebase) return fail("error", `a file is at ${short(store)}/${rebase.blocked}, on this machine or on the remote, where this sync must write a note. Move it away there, then run \`kb sync\`.`);
+      if ("error" in rebase) return fail("error", rebase.error);
       if ("files" in rebase) {
         const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
         return { ...result, files: rebase.files };
@@ -209,7 +210,7 @@ interface Plan {
  * names what conflicts. Several local commits that changed one note conflict once for each, so on
  * the first conflict they replay as one commit, and the note gets one decision and one copy.
  */
-type Rebased = { merged: MergedNote[]; deleted: string[] } | { files: string[] } | { blocked: string };
+type Rebased = { merged: MergedNote[]; deleted: string[] } | { files: string[] } | { blocked: string } | { error: string };
 
 function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const before = run(store, "rev-parse", "HEAD").out;
@@ -250,7 +251,8 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
     run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
     removeMade();
     run(store, "reset", "-q", "--keep", before);
-    return { files: live.map(({ path }) => path) };
+    // No rebase by hand here: it would move the merge base past the delete, and the note would stay active.
+    return { error: "kb could not commit the trash move. Run `kb sync` again." };
   };
   // The rebase replays one commit at a time, and can find a rename in one that a later commit
   // hides. As one commit, only the two ends are left, and the check below reads them.
