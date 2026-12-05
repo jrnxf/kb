@@ -40,14 +40,18 @@ function savedBefore(store: Store, ids: string[] = [], least = false): string {
   return lines.length > 0 ? lines.join("\n") : "none";
 }
 
+/** The line over the notes that loaded in the session. The prompt of the run names it. */
+export const LOADED_HEAD = "Notes that loaded in this session:";
+
 /**
  * The text a recovery reads, and how much the session holds. Throws when the transcript cannot be
  * read. The caller must not name its path: the raw transcript holds tool output.
  * With `least`, for the automatic recovery: the number of commits and not their subjects, the ids
  * of the notes saved before and not their titles (the run reads one with `kb show`), and no next
  * tool call after an error.
+ * `loaded`: the notes that loaded in the session, with their titles, for the run to judge.
  */
-export function conversationOf(store: Store, mark: UnsavedSession, { least = false } = {}): { text: string; prompts: number; chars: number; failed: number } {
+export function conversationOf(store: Store, mark: UnsavedSession, { least = false, loaded = [] }: { least?: boolean; loaded?: { id: string; title: string }[] } = {}): { text: string; prompts: number; chars: number; failed: number } {
   // A session that went on after a checkpoint: what came before it is saved, so only the rest is read.
   const conversation = readConversation(mark.transcript, false, mark, { nextCall: !least });
   // A commit subject is text that kb did not write, so the head is masked as the turns are.
@@ -57,6 +61,7 @@ export function conversationOf(store: Store, mark: UnsavedSession, { least = fal
       ...(mark.since ? [`It ran /kb:save at ${mark.since}, and what came before is saved. Below is only what it said after.\n`] : []),
       `${commitsSince(mark, least)}\n`,
       `Notes that an earlier recovery of this session saved:\n${savedBefore(store, mark.notes, least)}\n`,
+      ...(loaded.length > 0 ? [`${LOADED_HEAD}\n${loaded.map((n) => `${n.id} | ${n.title}`).join("\n")}\n`] : []),
     ].join("\n"),
   );
   return { text: `${head}\n${conversation.text}`, prompts: conversation.prompts, chars: conversation.chars, failed: conversation.failed };
