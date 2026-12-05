@@ -166,6 +166,15 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   } else {
     // Every note is as before the Apply now, or it changed since and stays. The receipt is used.
     receipts[place] = used(applied, undone);
+    // An older undo that waited for this one is the next step now: its receipt no longer names this undo.
+    const finished = `kb audit undo ${applied.id}`;
+    for (const each of Object.values(all)) {
+      each.receipts?.forEach((other, i) => {
+        if (other.next !== finished) return;
+        const { next: _next, ...rest } = other;
+        each.receipts![i] = rest;
+      });
+    }
   }
   writeAll(store, all);
   logWrites(store, "restore", restored);

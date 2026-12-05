@@ -126,6 +126,10 @@ describe("an audit page or an undo that is out of date", () => {
     expect(store.find("a")!.body).toBe("two");
     const blocked = KINDS.find((kind) => kind.id === "audit-blocked")!.find({ store, repo: GLOBAL } as unknown as Look);
     expect(blocked).toEqual([expect.objectContaining({ what: expect.stringContaining(`run kb audit undo ${second} first`), command: `kb audit undo ${second}` })]);
+    // The user runs that undo. kb status then sends them back to the older undo, not to the finished one.
+    expect(undoAudit(store, null, second).status).toBe("undone");
+    const after = KINDS.find((kind) => kind.id === "audit-blocked")!.find({ store, repo: GLOBAL } as unknown as Look);
+    expect(after).toEqual([expect.objectContaining({ command: `kb audit undo ${first}` })]);
   });
 
   test("an older undo waits for a newer Apply of the same note in another scope, after the note moved there and back", () => {
