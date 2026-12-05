@@ -27,7 +27,7 @@ export const agentMadeT3Thread = (env: Record<string, string | undefined> = proc
 
 /** The one line for one note. `kb trash --auto` lists the move in `kb status`, with the restore that takes it back. */
 const checkLine = (id: string, lastVerified: string) =>
-  `kb: open work ${id} had no check since ${localDate(lastVerified)}. Read it with \`kb show ${id}\`, then check it with git (log, branch, anchored files) and gh (the PRs and issues it names). Done means its PR merged or closed and no step of Next is left. An open PR, an unmerged branch or a failing check is not done: keep it, or update Next. Still true: \`kb verify ${id}\`. Moved on: update its Next line with \`kb add\`. Done: \`kb trash --auto ${id}\`. Cannot tell: change nothing. Then say in one line what you did, and go on with the task.`;
+  `kb: open work ${id} had no check since ${localDate(lastVerified)}. Read it with \`kb show ${id}\`, then check it with git (log, branch, anchored files) and gh (the PRs and issues it names). Done means its PR merged or closed and no step of Next is left. An open PR, an unmerged branch or a failing check is not done: keep it, or update Next. Still true: \`kb verify ${id}\`. Moved on: update its Next line with \`kb add\`. Done: \`kb trash --auto ${id}\`. Cannot tell: change nothing. Then tell the user in a line of its own what you did with this note, and go on with the task.`;
 
 function readMarks(path: string): Map<string, string> {
   try {

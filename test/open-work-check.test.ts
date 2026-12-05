@@ -52,6 +52,8 @@ describe("the check of old open work at a session start", () => {
     expect(first).toContain("`kb verify old`");
     // Only --auto lists the trash in `kb status`, with its undo.
     expect(first).toContain("`kb trash --auto old`");
+    // The digest line lets the agent add nothing to it, so this asks for a line of its own.
+    expect(first).toContain("Then tell the user in a line of its own what you did with this note, and go on with the task.");
 
     // As if the first start was yesterday.
     const marks = join(store.home, ".state", "open-work-checks.json");
