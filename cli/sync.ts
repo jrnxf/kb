@@ -373,11 +373,15 @@ function sayDeleted(store: Store, ids: string[]): void {
 /** A machine with no git identity still keeps its history. */
 const identity = (store: Store) => (run(store, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"]);
 
-/** Put the local commits that the remote lacks into one commit. False when git refuses. */
+/** Put the local commits that the remote lacks into one commit. False when git refuses, and then the history stays. */
 function squash(store: Store, upstream: string): boolean {
   const base = run(store, "merge-base", "HEAD", upstream).out;
+  const head = run(store, "rev-parse", "HEAD").out;
   if (!base || !run(store, "reset", "-q", "--soft", base).ok) return false;
-  return run(store, ...identity(store), "commit", "-q", "-m", "kb: sync").ok;
+  // The commits can undo each other. The one commit is then empty, and that is no failure.
+  if (run(store, ...identity(store), "commit", "-q", "--allow-empty", "-m", "kb: sync").ok) return true;
+  run(store, "reset", "-q", "--soft", head);
+  return false;
 }
 
 /** Every id that a copy must not take: a note in any scope, active or in the trash, and any id with a history. */

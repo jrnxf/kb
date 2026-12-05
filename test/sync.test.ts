@@ -521,6 +521,35 @@ describe("kb sync", () => {
     expect(b.find("same")).toMatchObject({ trashed: true, body: body("first, from A", "last, from B") });
   });
 
+  /** B holds two commits to a note that A changed too, so a sync on B must squash them. */
+  function twoCommitsToSquash(second: string): { b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: "original" });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: "edited on A" });
+    syncNow(a);
+    putNote(b, { id: "same", body: "edited on B" });
+    b.commit("first", { all: true });
+    b.writeNote({ ...b.find("same")!, body: second }, false);
+    b.commit("second", { all: true });
+    return { b };
+  }
+
+  test("a sync whose squash cannot commit leaves the local commits as they were", () => {
+    const { b } = twoCommitsToSquash("edited on B again");
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    writeFileSync(join(b.home, ".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    expect(syncNow(b).status).toBe("conflict");
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(head);
+  });
+
+  test("a sync whose local commits undo each other still takes the other machine's change", () => {
+    const { b } = twoCommitsToSquash("original");
+    expect(syncNow(b).status).toBe("ok");
+    expect(b.find("same")!.body).toBe("edited on A");
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });
