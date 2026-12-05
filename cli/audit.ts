@@ -925,10 +925,12 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
         throw error;
       }
       if (made === "exists") throw stale();
-      if (made === "no-link") {
+      if (typeof made === "object") {
         takeBack();
+        const code = made.linkFailed;
+        const why = ["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(code) ? "because its folder takes no hard link" : `because the hard link failed with ${code}`;
         throw new StaleApplyError(
-          `kb could not create ${shortPath(rules.file.path)} here without risk to a file you save at the same time, because its folder takes no hard link. Nothing changed. Make the file yourself, or leave out the promote, and Apply again.`,
+          `kb could not create ${shortPath(rules.file.path)} here without risk to a file you save at the same time, ${why}. Nothing changed. Make the file yourself, or leave out the promote, and Apply again.`,
         );
       }
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.

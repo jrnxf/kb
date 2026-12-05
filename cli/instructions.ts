@@ -97,9 +97,9 @@ export function checkWritable(file: InstructionsFile): void {
 
 /**
  * What a write did. "written": the file has the new text. "exists": a file is at the path of a create now, so kb left it.
- * "no-link": the folder takes no hard link, so kb created no file.
+ * `{ linkFailed }`: the hard link failed with this error code, so kb created no file.
  */
-export type Written = "written" | "exists" | "no-link";
+export type Written = "written" | "exists" | { linkFailed: string };
 
 /**
  * Write the file of a resolved path, so a link to it stays a link and the file gets the new bytes.
@@ -126,7 +126,8 @@ export function writeInstructions(file: InstructionsFile, content: string): Writ
     try {
       linkSync(temp, file.path);
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "EEXIST" ? "exists" : "no-link";
+      const code = (error as NodeJS.ErrnoException).code ?? "an unknown error";
+      return code === "EEXIST" ? "exists" : { linkFailed: code };
     }
     return "written";
   } finally {
