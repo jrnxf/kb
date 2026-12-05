@@ -1,0 +1,76 @@
+// The line of a session start that hands the agent an old open-work note to check (hooks/open-work-check.ts).
+import { describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { handOutCheck } from "../hooks/open-work-check.ts";
+import { ROOT, daysAgo, machineConfig, plain, putNote, tempDir, tempRepo, tempStore } from "./helpers.ts";
+
+const HOOK = join(ROOT, "hooks", "session-start.sh");
+const SCOPE = "github.com/acme/billing";
+const CONFIG = tempDir("kb-claude-");
+writeFileSync(join(CONFIG, "settings.json"), JSON.stringify({ autoMemoryEnabled: false }));
+
+/** A seeded store with one old open-work note, and the others that a start must pass over. */
+function seeded() {
+  const store = tempStore();
+  machineConfig(store, { sync: false, recoverPerDay: 0, auditEveryDays: 0 });
+  const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
+  const open = { kind: "open-work" as const, scope: SCOPE, body: "Next: ship it." };
+  putNote(store, { ...open, id: "old", last_verified: daysAgo(30) });
+  putNote(store, { ...open, id: "less-old", last_verified: daysAgo(15) });
+  putNote(store, { ...open, id: "fresh", last_verified: daysAgo(13) });
+  putNote(store, { ...open, id: "unread", last_verified: daysAgo(90), unconfirmed: true });
+  putNote(store, { ...open, id: "elsewhere", scope: "github.com/acme/web", last_verified: daysAgo(90) });
+  putNote(store, { id: "rule", scope: SCOPE, last_verified: daysAgo(90) });
+  return { store, repo };
+}
+
+function start(home: string, cwd: string, o: { source?: string; agent?: string; entrypoint?: string } = {}): string {
+  const r = Bun.spawnSync([HOOK], {
+    cwd: plain(),
+    env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, CLAUDE_PROJECT_DIR: undefined, CLAUDE_CONFIG_DIR: CONFIG, CLAUDE_CODE_ENTRYPOINT: o.entrypoint ?? "cli", KB_HOME: home },
+    stdin: Buffer.from(JSON.stringify({ session_id: "s", cwd, hook_event_name: "SessionStart", source: o.source ?? "startup", ...(o.agent ? { agent_id: o.agent } : {}) })),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(r.exitCode).toBe(0);
+  return r.stdout.toString();
+}
+
+/** The ids that the output asks the agent to check. */
+const asked = (out: string) => [...out.matchAll(/^kb: open work (\S+) had no check since /gm)].map((m) => m[1]);
+
+describe("the check of old open work at a session start", () => {
+  test("hands out the oldest due note, not again within the wait, then again after it", () => {
+    const { store, repo } = seeded();
+    const first = start(store.home, repo);
+    expect(asked(first)).toEqual(["old"]);
+    expect(first).toContain("`kb verify <id>`");
+    // Only --auto lists the trash in `kb status`, with its undo.
+    expect(first).toContain("`kb trash --auto <id>`");
+
+    // As if the first start was yesterday.
+    const marks = join(store.home, ".state", "open-work-checks.json");
+    const handedOut = (days: number) => writeFileSync(marks, JSON.stringify(Object.fromEntries(Object.keys(JSON.parse(readFileSync(marks, "utf8"))).map((id) => [id, daysAgo(days)]))));
+    handedOut(1);
+    expect(asked(start(store.home, repo))).toEqual(["less-old"]);
+    expect(asked(start(store.home, repo, { source: "clear" }))).toEqual([]);
+
+    handedOut(8);
+    expect(asked(start(store.home, repo))).toEqual(["old"]);
+  });
+
+  test("a start that no person watches gets no line and marks no note", () => {
+    const { store, repo } = seeded();
+    for (const options of [{ entrypoint: "sdk-cli" }, { agent: "a1" }, { source: "resume" }, { source: "compact" }, { source: "fork" }]) {
+      expect({ options, asked: asked(start(store.home, repo, options)) }).toEqual({ options, asked: [] });
+    }
+    expect(asked(start(store.home, repo))).toEqual(["old"]);
+  });
+
+  test("a line with no room in the output leaves its note due", () => {
+    const { store } = seeded();
+    expect(handOutCheck(store, SCOPE, 100)).toBeNull();
+    expect(handOutCheck(store, SCOPE, 9000)).toStartWith("kb: open work old ");
+  });
+});

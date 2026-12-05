@@ -193,6 +193,15 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
   moved from (`kb scope move`). One item kind is one entry in `KINDS` in `hooks/status.ts`.
+- **The agent checks old open work.** Open work is closed only when a session sees that it is
+  done. So a new session (a first start or a /clear) that a person watches gets one more line when
+  an open-work note of the repo had no check for more than 14 days. Outside any repo, it is the
+  global open work. The line names the oldest such note. The agent checks it with git and `gh`,
+  then runs `kb verify`, updates its `Next:` line with `kb add`, or moves it to the trash with
+  `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The agent says what it
+  did in one line. The hook itself runs no git and no `gh`. A note that was handed out is not
+  handed out again on that machine for 7 days. A note that no person read is not handed out.
+  A headless run, a subagent, a resume, a compaction and a fork get no such line.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
@@ -781,7 +790,7 @@ Then two settings in `~/.claude/settings.json`:
 ```json
 {
   "autoMemoryEnabled": false,
-  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)"] }
+  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)", "Bash(kb verify *)", "Bash(kb trash --auto *)"] }
 }
 ```
 
@@ -792,8 +801,9 @@ Then two settings in `~/.claude/settings.json`:
   read in `.state/memory-backup/<day>/` of the store, and the report says where. A copy goes with the trash:
   the next kb command clears the copies that are older than `trashDays` (30). `scripts/move-auto-memory.sh` also saves every memory folder to a tar file
   that only you can read.
-- The allow rules let the agent read and save notes with no question. The session start and the
-  hooks tell it to run these commands. The skills allow their own commands. Without the rules, the
+- The allow rules let the agent read, save and check notes with no question. The session start and the
+  hooks tell it to run these commands. `kb trash --auto` moves a note to the trash only, and
+  `kb restore` takes it back. The skills allow their own commands. Without the rules, the
   default permission mode asks before each one.
 
 With auto-update on for the marketplace, each machine follows the default branch. The plugin
