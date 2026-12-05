@@ -447,6 +447,15 @@ describe("plugin files", () => {
     expect(existsSync(join(ROOT, "skills", "recover", "..", "save", "SKILL.md"))).toBe(true);
   });
 
+  // The save by itself skipped every rule, and a repo rule waited for a yes that interrupted the user.
+  test("a save by itself writes a repo rule, and both skills say that it is not committed", () => {
+    const skill = (name: string) => readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf8");
+    const auto = skill("save").slice(skill("save").indexOf("\n## A save you started yourself"), skill("save").indexOf("\n## 1. "));
+    expect(auto).toContain('In "Write a rule", write only a rule about this repo.');
+    expect(auto).not.toMatch(/Skip[^\n]*"Write a rule"/);
+    for (const name of ["save", "note"]) expect(skill(name), name).toContain("`kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`");
+  });
+
   // /kb:clear runs the steps of /kb:save, so the two cannot drift apart.
   test("the clear skill follows the save skill, which ends with a verdict the clear reads", () => {
     const save = readFileSync(join(ROOT, "skills", "save", "SKILL.md"), "utf8");

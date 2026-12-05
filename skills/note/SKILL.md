@@ -30,9 +30,9 @@ Write the rule as one short line in the style of the file around it: an instruct
 Keep it short. The file loads into every session, so each word costs context.
 Never write a secret, token, password or credential.
 
-For a repo file, show the user the line and the file first, and write only after they say yes. The repo file is shared with everyone who works in the repo. The global file belongs to the user: write it with no question.
+Write the line at once, with no question, in the global file and in a repo file.
 
-Do not commit the change. The user commits it with their other work.
+Never commit or stage the change. A repo file is shared with everyone who works in the repo, so the user reads the line in `git diff`, then commits it or drops it.
 
 ## 3. Clear old notes
 
@@ -41,4 +41,4 @@ If a kb note holds the same rule, run `kb trash <id>`, so the rule lives in one 
 
 ## 4. Confirm
 
-Say in one line which file now holds the rule. Then follow the rule from this turn on.
+Say one line. For a repo file, name the file you wrote: `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. For a file that git does not track yet, end with `(not committed, new file)`, because `git diff` does not show it. For the global file, say that it now holds the rule. Then follow the rule from this turn on.

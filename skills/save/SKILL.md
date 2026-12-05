@@ -23,10 +23,11 @@ kb saved ${CLAUDE_SESSION_ID} --check
 When it fails, the session did nothing since its last save. Stop: write `kb: nothing new to save`, and nothing else. Else follow every step below, with these changes:
 
 - Add `--auto` to every `kb add` and every `kb trash`. kb then marks the note unconfirmed, and lists each write with the command that takes it back.
-- Skip "Move Claude Code's auto memory into kb" and "Write a rule". They wait for a save that the user types.
+- Skip "Move Claude Code's auto memory into kb". It waits for a save that the user types.
+- In "Write a rule", write only a rule about this repo. A rule for the global file waits for a save that the user types.
 - Never ask the user a question. Skip a candidate that needs an answer.
 - In step 5, run no `kb verify`. Give verdicts only. A note that this session wrote stays unconfirmed, whatever the verdict.
-- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>`. Leave out a count that is 0. When nothing was worth a note, write `kb: nothing new to save`. Then go on with the work of the session.
+- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>, wrote <n> rules to <file> (not committed, see git diff)`. Leave out a part whose count is 0: a save of one rule and no note says `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. For a file that git does not track yet, end with `(not committed, new file)`. When nothing was worth a note and you wrote no rule, write `kb: nothing new to save`. Then go on with the work of the session.
 
 ## 1. Find what is worth a note
 
@@ -35,7 +36,7 @@ Sweep the whole session. Candidates:
 - **gotcha** - something that surprised you or cost time, and will again.
 - **decision** - a choice, with the reason and the alternative that lost.
 - **convention** - a pattern of the code that a reader would miss, which you found in this session.
-- **rule** - a rule the user stated or corrected you on. It goes to an instruction file, not to kb: see "Write a rule" below. Skip it when this session wrote it there already.
+- **rule** - a rule the user stated or corrected you on. It goes to an instruction file, not to kb: see "Write a rule" below. Skip it when this session wrote it there already, also when the line is gone since: the user dropped it.
 - **how-to** - a non-obvious procedure that worked.
 - **open-work** - unfinished work. Write enough that a fresh session can resume: current state, the next step, the files, and what done looks like.
   - Open work goes to the repo it belongs to: save it there with the scope `"repo"`. Outside any repo it is `"global"`.
@@ -83,8 +84,10 @@ Remove nothing when the write failed, and leave the files you skipped. Never lea
 
 ### Write a rule
 
-Run `kb instructions`. A rule about the user or how they work everywhere goes to the global file it prints. A rule about this repo only goes to the repo's `CLAUDE.md` or `AGENTS.md`, after the user says yes to the line.
-Read the whole file. Change a rule that says something close, or add one short line at the end of the section that fits. Do not commit the change.
+Run `kb instructions`. A rule about the user or how they work everywhere goes to the global file it prints. A rule about this repo only goes to the repo's file: the one that exists. When both exist and `CLAUDE.md` only imports `AGENTS.md`, use `AGENTS.md`. When neither exists, use `CLAUDE.md`.
+Read the whole file. When it says the rule already, write nothing. Else change a rule that says something close, or add one short line at the end of the section that fits.
+Write a rule that the user stated in this session at once, with no question. Never commit or stage the change: the user reads it in `git diff`, then commits it or drops it.
+A rule from auto memory is old, and it may no longer hold. When it is about this repo, write it only after the user says yes to the line.
 If a kb note holds the same rule, run `kb trash <id>`.
 
 ## 3. Write
@@ -216,7 +219,7 @@ End with this, and nothing after it. Write it as Markdown, not in a code block, 
 
 **Rules**
 - **<rule>**
-  <the file that holds it now>
+  <the file that holds it now; for a repo file that this save wrote, add "(not committed, see git diff)", or "(not committed, new file)" when git does not track it yet>
 
 **Closed**
 - **<title>**
