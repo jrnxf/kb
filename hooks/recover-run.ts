@@ -17,7 +17,8 @@
 // before the spawn (takeClaim). No process signals a process that it did not start: only the
 // runner that started a helper ends it, through its own handle, after RUN_MS. The helper also ends
 // by itself at MAX_TURNS. A runner that dies leaves its helper to run until that turn limit, and
-// its claim blocks a second helper of that session until the claim is stale (CLAIM_MS).
+// its claim blocks a second helper of that session until the claim is stale (CLAIM_MS). The claim
+// names the temp folder of the run, so the runner that takes the claim over removes it.
 //
 // Each write of a helper is fenced (runFence): the claim must still hold the token of its runner
 // and the end that the runner read, and the mark of the session must still have that end. A
@@ -32,11 +33,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { KbError } from "../cli/note.ts";
-import { type Place, RECOVER_DIR_ENV, RECOVER_ENDED_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, candidates, dropClaim, givenUp, inProgress, operationId, placeOf, readAttempts, readClaim, readLedger, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
+import { type Place, RECOVER_DIR_ENV, RECOVER_ENDED_ENV, RECOVER_ENV, RECOVER_REPO_ENV, RECOVER_SESSION_ENV, RECOVER_TOKEN_ENV, candidates, dropClaim, givenUp, inProgress, operationId, placeOf, readAttempts, readClaim, readLedger, recordClaimDir, reserveRun, saveRules, settleSaved, startedToday, takeClaim, unrecoverable, writeAttempts } from "../cli/recovery.ts";
 import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { NO_SYNC_ENV } from "../cli/sync.ts";
+import { RECOVER_TMP } from "../cli/temp.ts";
 import { nowIso } from "../cli/write.ts";
 import { conversationOf } from "./recover-file.ts";
 import { settle } from "./unsaved-notice.ts";
@@ -326,7 +328,8 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     try {
       const text = conversationOf(store, mark, { least: true }).text;
       // A new private folder holds the one conversation, so the run can read nothing of another session.
-      dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
+      dir = realpathSync(mkdtempSync(join(tmpdir(), RECOVER_TMP)));
+      recordClaimDir(store, mark.session, token, dir);
       const file = join(dir, "conversation.md");
       writeFileSync(file, text, { mode: 0o600 });
       copyFileSync(SAVE_SKILL, join(dir, SAVE_COPY));

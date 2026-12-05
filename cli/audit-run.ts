@@ -13,6 +13,7 @@ import { readAudit } from "./audit.ts";
 import { KbError } from "./note.ts";
 import { type Store, writeAtomic } from "./store.ts";
 import { NO_SYNC_ENV } from "./sync.ts";
+import { AUDIT_TMP, removeLeftDir } from "./temp.ts";
 import type { AuditRunState } from "./wire.ts";
 import { nowIso } from "./write.ts";
 
@@ -41,6 +42,8 @@ interface Run {
   exit: string;
   /** Set for the weekly run of a session start. */
   auto?: true;
+  /** The run folder. The next run of the scope removes it when the shell of this one could not. */
+  dir?: string;
 }
 
 export function readJson<T>(store: Store, name: string): Record<string, T> {
@@ -320,12 +323,16 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   const notice = costNotice(store);
   if (now?.status === "running") return { state: { ...now, notice } };
   store.ensure();
+  // The shell removes the run folder when the agent ends. A run whose processes all ended with no
+  // cleanup leaves it. While one process of its group lives, the folder stays.
+  const last = readJson<Run>(store, RUNS)[scope];
+  if (last?.dir && !alive(-last.pid)) removeLeftDir(last.dir, AUDIT_TMP);
   if (scope !== "global" && !root) throw new KbError(`kb does not know where ${scope} is checked out`);
   const started = nowIso();
   const stamp = started.replace(/[^0-9]/g, "");
   const safe = scope.replace(/[^a-z0-9.-]/gi, "_");
   // The real path: a rule with a path that a link leads through matches no file.
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), `kb-audit-${safe}-`)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `${AUDIT_TMP}${safe}-`)));
   const cwd = root ?? dir;
   // Two scopes can have one safe name (a_b/c and a/b_c), so a random part keeps each launch to its own log and exit file.
   const log = store.statePath(`audit-${safe}-${stamp}-${randomBytes(4).toString("hex")}.log`);
@@ -365,7 +372,7 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   }
   if (!auto) child.unref();
   const runs = readJson<Run>(store, RUNS);
-  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
+  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit, dir, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
   return { state: { scope, started, log, status: "running", notice, ...(auto ? { auto: true as const } : {}) }, child, dir };
 }
 

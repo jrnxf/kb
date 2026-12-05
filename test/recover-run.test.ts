@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
+import { CLAIM_MS, readAttempts, readClaim, readLedger, recordClaimDir, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
@@ -141,15 +141,20 @@ describe("the automatic recovery", () => {
     try {
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toMatchObject({ session: "s1" });
+      // The dead runner left its folder with the conversation, and its path on the claim.
+      const left = readClaim(store, "s1")!.dir!;
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
       process.env.FAKE_RECOVER = "save";
       // Past the 10 minutes of a run, the claim still blocks, and the helper runs on.
       for (const minutes of [0, 11]) expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + minutes * 60_000) })).toEqual([]);
       expect(runs(agent)).toBe(true);
+      expect(existsSync(left)).toBe(true);
       // A stale claim is taken over. The old helper ends by its own limits, not by this runner.
       const [done] = await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + CLAIM_MS + 60_000) });
       expect(done).toMatchObject({ session: "s1", saved: true });
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toBeNull();
+      expect(existsSync(left)).toBe(false);
     } finally {
       try {
         process.kill(agent, "SIGKILL");
@@ -160,6 +165,36 @@ describe("the automatic recovery", () => {
       delete process.env.FAKE_SLEEP;
     }
   }, 30_000);
+
+  // The claim is a file. A takeover removes a folder by the path in it, so a wrong path must remove nothing.
+  test("a takeover removes only a real folder of a run in the temp folder, and follows no link out of it", () => {
+    const store = tempStore();
+    const base = tempDir();
+    const system = join(base, "tmp");
+    const outside = join(base, "kb-recover-outside");
+    const kept = join(system, "kept");
+    const nested = join(kept, "kb-recover-nested");
+    const link = join(system, "kb-recover-link");
+    const mine = join(system, "kb-recover-mine");
+    for (const dir of [outside, nested, mine]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(kept, "file"), "text");
+    symlinkSync(kept, link);
+    symlinkSync(kept, join(mine, "out"));
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
+        const mark = { session: `s${i}`, ended: "2026-01-05T10:00:00Z" };
+        const token = takeClaim(store, mark, Date.now())!;
+        recordClaimDir(store, mark.session, token, dir);
+        expect(takeClaim(store, mark, Date.now() + CLAIM_MS + 60_000)).toBeTruthy();
+      }
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
+    for (const path of [outside, nested, link, join(kept, "file")]) expect(existsSync(path), path).toBe(true);
+    expect(existsSync(mine)).toBe(false);
+  });
 
   // A helper that hangs must not hold its session, or the runner, for ever.
   test("the runner ends its own helper after the time of a run, and the helper has a turn limit", async () => {

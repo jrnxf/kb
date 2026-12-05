@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { type Browser, chromium } from "playwright";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
 import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
@@ -518,6 +518,42 @@ describe("kb audit starts an agent", () => {
       const runs = JSON.parse(readFileSync(store.statePath("audit-runs.json"), "utf8"));
       process.kill(-runs[SCOPE].pid, "SIGTERM");
       expect((await waitRun(store, SCOPE, 50)).status).toBe("failed");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    }
+  });
+
+  // The shell removes the run folder. When the OS ends the shell and the agent at once, nothing does.
+  test("the next run of a scope removes the run folder that a killed run left", async () => {
+    const store = setup();
+    const dir = tempRepo({ remote: REMOTE });
+    const env = { [AGENT_ENV]: FAKE, FAKE_AUDIT: "slow", FAKE_OUT: tempDir(), KB_HOME: store.home };
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    const record = () => JSON.parse(readFileSync(store.statePath("audit-runs.json"), "utf8"))[SCOPE] as { pid: number; dir: string };
+    const kill = async () => {
+      const { pid } = record();
+      process.kill(-pid, "SIGKILL");
+      expect((await waitRun(store, SCOPE, 50)).status).toBe("failed");
+      for (let i = 0; i < 100; i++) {
+        try {
+          process.kill(-pid, 0);
+        } catch {
+          return;
+        }
+        await Bun.sleep(20);
+      }
+    };
+    try {
+      startRun(store, SCOPE, dir);
+      const left = record().dir;
+      await kill();
+      expect(existsSync(left)).toBe(true);
+      startRun(store, SCOPE, dir);
+      expect(existsSync(left)).toBe(false);
+      expect(existsSync(record().dir)).toBe(true);
+      await kill();
+      rmSync(record().dir, { recursive: true, force: true });
     } finally {
       for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     }
