@@ -13,7 +13,7 @@
 
 import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
-import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, lastReceipt, readAll, refuseGitBusy, underLock, writeAll } from "./audit.ts";
+import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
 import { KbError } from "./note.ts";
 import { type NewFile, type Store, type StoredNote, writeAtomic, writeNew } from "./store.ts";
@@ -74,19 +74,7 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   const place = receipts.indexOf(applied);
   // A newer Apply that is not taken back may have written a note of this one again, even to the bytes this one left, also
   // after a move to another scope. Its undo goes first: else this undo writes over it, and it cannot be taken back. Only those notes wait.
-  // For each note, the newest such Apply: its undo goes first.
-  const later = new Map<string, { other: Applied; scope: string }>();
-  for (const each of Object.values(all)) {
-    (each.receipts ?? []).forEach((other, i) => {
-      if (other.undone || other === applied) return;
-      if (!(each === audit ? i > place : newer(other, applied))) return;
-      for (const note of other.notes) {
-        const known = later.get(note.id);
-        // Receipts of one scope come oldest first.
-        if (!known || (known.scope === each.scope ? true : newer(other, known.other))) later.set(note.id, { other, scope: each.scope });
-      }
-    });
-  }
+  const later = laterApplies(all, audit, applied);
 
   const byId = new Map<string, Place[]>();
   for (const file of [...store.notes(), ...store.notes({ trashed: true })]) byId.set(file.id, [...(byId.get(file.id) ?? []), file]);
@@ -176,24 +164,6 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   logWrites(store, "restore", restored);
   logWrites(store, "update", updated);
   return { status: "undone", scope, applied: applied.at, undone };
-}
-
-/** The step of an undo that waits for the undo of a newer Apply. */
-const waitStep = (id: string) => `run kb audit undo ${id} first`;
-
-/**
- * What an unfinished undo leaves, from one list of steps: the text, and the command the user runs first. The first newer
- * Apply that the steps wait for goes first, else this undo again.
- */
-function whatIsLeft(id: string, steps: string[]): Pick<Applied, "left" | "next" | "steps"> {
-  const first = steps.map((step) => /^run kb audit undo (\S+) first$/.exec(step)?.[1]).find((each) => each !== undefined);
-  return { left: `${steps.length > 0 ? `${steps.join(", and ")}, then run` : "run"} kb audit undo ${id} again.`, next: `kb audit undo ${first ?? id}`, steps };
-}
-
-/** The receipt `other` was written after `mine`: by its sequence, or by its time for a receipt of an older kb. */
-function newer(other: Applied, mine: Applied): boolean {
-  if (other.seq !== undefined && mine.seq !== undefined) return other.seq > mine.seq;
-  return other.at > mine.at || (other.at === mine.at && other.seq !== undefined && mine.seq === undefined);
 }
 
 /** Where an undo on a file system with no hard links puts a note as before the Apply, for the user to move to its path. */

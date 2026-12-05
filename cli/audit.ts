@@ -207,7 +207,60 @@ export function readAll(store: Store): Record<string, Audit> {
     if (receipts.length > 0) audit.receipts = receipts;
     else delete audit.receipts;
   }
+  // An unfinished undo of an older kb has its steps only in its text. Its waits come from the receipts as they are now, so
+  // the text and the next command never name an undo that finished. The other steps stay as the text gives them.
+  for (const audit of Object.values(all)) {
+    audit.receipts?.forEach((applied, i) => {
+      if (applied.left === undefined || applied.steps !== undefined || applied.undone) return;
+      const rest = applied.left
+        .replace(/,? then run kb audit undo (\S+ )?again\.$/, "")
+        .replace(/(^|, and )run kb audit undo \S+ first(?=, and |$)/g, "")
+        .replace(/^, and /, "");
+      const later = laterApplies(all, audit, applied);
+      const waits = applied.notes.map((note) => later.get(note.id)?.other.id).filter((id) => id !== undefined);
+      audit.receipts![i] = { ...applied, ...whatIsLeft(applied.id, [...new Set(waits.map(waitStep)), ...(rest ? [rest] : [])]) };
+    });
+  }
   return all;
+}
+
+/**
+ * For each note of `applied`, the newest Apply after it that is not taken back and wrote that note too, in any scope. The
+ * undo of that Apply goes first.
+ */
+export function laterApplies(all: Record<string, Audit>, audit: Audit, applied: Applied): Map<string, { other: Applied; scope: string }> {
+  const place = audit.receipts!.indexOf(applied);
+  const later = new Map<string, { other: Applied; scope: string }>();
+  for (const each of Object.values(all)) {
+    (each.receipts ?? []).forEach((other, i) => {
+      if (other.undone || other === applied) return;
+      if (!(each === audit ? i > place : newer(other, applied))) return;
+      for (const note of other.notes) {
+        const known = later.get(note.id);
+        // Receipts of one scope come oldest first.
+        if (!known || (known.scope === each.scope ? true : newer(other, known.other))) later.set(note.id, { other, scope: each.scope });
+      }
+    });
+  }
+  return later;
+}
+
+/** The step of an undo that waits for the undo of a newer Apply. */
+export const waitStep = (id: string) => `run kb audit undo ${id} first`;
+
+/**
+ * What an unfinished undo leaves, from one list of steps: the text, and the command the user runs first. The first newer
+ * Apply that the steps wait for goes first, else this undo again.
+ */
+export function whatIsLeft(id: string, steps: string[]): Pick<Applied, "left" | "next" | "steps"> {
+  const first = steps.map((step) => /^run kb audit undo (\S+) first$/.exec(step)?.[1]).find((each) => each !== undefined);
+  return { left: `${steps.length > 0 ? `${steps.join(", and ")}, then run` : "run"} kb audit undo ${id} again.`, next: `kb audit undo ${first ?? id}`, steps };
+}
+
+/** The receipt `other` was written after `mine`: by its sequence, or by its time for a receipt of an older kb. */
+function newer(other: Applied, mine: Applied): boolean {
+  if (other.seq !== undefined && mine.seq !== undefined) return other.seq > mine.seq;
+  return other.at > mine.at || (other.at === mine.at && other.seq !== undefined && mine.seq === undefined);
 }
 
 /** Delete the expired receipts from the audits file, so their note text does not outlive the trash. */
