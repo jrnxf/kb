@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readLog } from "../cli/log.ts";
 import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
-import { RUN_FOLDERS, sweepFolders } from "../cli/temp.ts";
+import { RUN_FOLDERS, RUN_MARK, sweepFolders, trackFolder } from "../cli/temp.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -185,10 +185,12 @@ describe("the automatic recovery", () => {
     writeFileSync(join(kept, "file"), "text");
     symlinkSync(kept, link);
     symlinkSync(kept, join(mine, "out"));
+    // Each folder holds the nonce of its record, so only the path of the record can save it.
+    for (const dir of [outside, nested, kept, mine]) writeFileSync(join(dir, RUN_MARK), "n");
     const dead = Bun.spawnSync(["true"]).pid;
     mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
     for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
-      writeFileSync(store.statePath(`${RUN_FOLDERS}/${i}.json`), JSON.stringify({ dir, group: dead }));
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/${i}.json`), JSON.stringify({ dir, nonce: "n", group: dead }));
     }
     const before = process.env.TMPDIR;
     process.env.TMPDIR = system;
@@ -199,6 +201,24 @@ describe("the automatic recovery", () => {
     }
     for (const path of [outside, nested, link, join(kept, "file")]) expect(existsSync(path), path).toBe(true);
     expect(existsSync(mine)).toBe(false);
+  });
+
+  // A path on a record can name a folder that another run made since, which may still work in it.
+  test("a record removes only the folder that holds the nonce of its run", () => {
+    const store = tempStore();
+    const system = tempDir();
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      const live = join(realpathSync(system), "kb-audit-global-live");
+      mkdirSync(live);
+      trackFolder(store, live);
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/stale.json`), JSON.stringify({ dir: live, nonce: "of another run", group: Bun.spawnSync(["true"]).pid }));
+      sweepFolders(store);
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
   });
 
   // A helper that hangs must not hold its session, or the runner, for ever.
