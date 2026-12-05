@@ -1673,8 +1673,8 @@ describe("session notices", () => {
     test("kb unsaved and the notice never list the session that asks", () => {
       const store = tempStore();
       const repo = tempRepo();
-      // The list is by end time, so the two ends must differ: a tie falls back to the order of the files.
-      for (const [session, ago] of [["self", 1000], ["old", 0]] as const) recordUnsaved(store, { session, transcript: transcript(session), cwd: repo, ended: new Date(Date.now() - ago).toISOString() });
+      // Distinct end times: the list is in the order of the end, and two records of one millisecond come in the order of their names.
+      for (const [session, seconds] of [["self", 2], ["old", 1]] as const) recordUnsaved(store, { session, transcript: transcript(session), cwd: repo, ended: new Date(Date.now() - seconds * 1000).toISOString() });
       const listed = (args: string[], env: Record<string, string>) => kb(store, ["unsaved", "--json", ...args], { cwd: repo, env }).json.map((entry: { session: string }) => entry.session);
       expect(listed([], {})).toEqual(["self", "old"]);
       // The id comes from the flag, from KB_SESSION, or from the variable that Claude Code sets.
