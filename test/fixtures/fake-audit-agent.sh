@@ -1,5 +1,6 @@
 #!/bin/sh
 # Stands in for `claude -p` in the tests. FAKE_AUDIT says what it does.
+: > "$FAKE_OUT/started"
 # It first runs a bare `kb audit`, as the skill does, to show that an agent never starts another agent.
 kb audit > "$FAKE_OUT/status.txt" 2>&1
 pwd -P > "$FAKE_OUT/cwd.txt"

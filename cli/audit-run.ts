@@ -4,7 +4,7 @@
 // The user picks in the page, or the weekly run applies the picks that one undo takes back. This
 // file starts that agent and says where its run stands.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import type { Subprocess } from "bun";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +13,7 @@ import { readAudit } from "./audit.ts";
 import { KbError } from "./note.ts";
 import { type Store, writeAtomic } from "./store.ts";
 import { NO_SYNC_ENV } from "./sync.ts";
-import { AUDIT_TMP, removeLeftDir } from "./temp.ts";
+import { AUDIT_TMP, GATE, openGate, sweepFolders, trackFolder } from "./temp.ts";
 import type { AuditRunState } from "./wire.ts";
 import { nowIso } from "./write.ts";
 
@@ -42,8 +42,6 @@ interface Run {
   exit: string;
   /** Set for the weekly run of a session start. */
   auto?: true;
-  /** The run folder. The next run of the scope removes it when the shell of this one could not. */
-  dir?: string;
 }
 
 export function readJson<T>(store: Store, name: string): Record<string, T> {
@@ -283,6 +281,9 @@ function agentCommand(prompt: string, model: string, dir: string, auto: boolean)
   return [claude, ...args];
 }
 
+/** The shell of one run. It leads the process group of the run, and its stdin is the gate. */
+export type Agent = Subprocess<"pipe", number, number>;
+
 /** A model name, or a full model id such as a Bedrock or Vertex ARN. It must not read as a flag. */
 const MODEL = /^[A-Za-z0-9][\w.:/[\]-]*$/;
 
@@ -316,17 +317,18 @@ export function startRun(store: Store, scope: string, root?: string): AuditRunSt
 /**
  * Start the agent, and return its state and its process. The weekly run (`auto`) waits for the
  * process and ends it at its time limit. The run folder is made here and removed when the agent ends.
+ * The shell waits at a gate until the folder record and the run record name its process group, so no
+ * agent runs that a later command cannot find. When a record cannot be written, no agent runs.
  */
-export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: ChildProcess; dir?: string } {
+export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: Agent; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
   const now = runState(store, scope);
   const notice = costNotice(store);
   if (now?.status === "running") return { state: { ...now, notice } };
   store.ensure();
   // The shell removes the run folder when the agent ends. A run whose processes all ended with no
-  // cleanup leaves it. While one process of its group lives, the folder stays.
-  const last = readJson<Run>(store, RUNS)[scope];
-  if (last?.dir && !alive(-last.pid)) removeLeftDir(last.dir);
+  // cleanup leaves it, and the sweep removes it. While one process of its group lives, it stays.
+  sweepFolders(store);
   if (scope !== "global" && !root) throw new KbError(`kb does not know where ${scope} is checked out`);
   const started = nowIso();
   const stamp = started.replace(/[^0-9]/g, "");
@@ -337,19 +339,24 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
   // Two scopes can have one safe name (a_b/c and a/b_c), so a random part keeps each launch to its own log and exit file.
   const log = store.statePath(`audit-${safe}-${stamp}-${randomBytes(4).toString("hex")}.log`);
   const exit = `${log}.exit`;
-  let child: ChildProcess;
+  let folder: ReturnType<typeof trackFolder> | undefined;
+  let child: Agent | undefined;
   try {
+    folder = trackFolder(store, dir);
     writeAtomic(log, "");
     rmSync(exit, { force: true });
     const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir, auto !== undefined);
     const out = openSync(log, "a");
     // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
     // from an agent that found nothing to change. It also ends with that code, for a runner that waits for it.
-    const script = `"$@"; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
-    child = spawn("/bin/sh", ["-c", script, "sh", command!, ...args], {
+    const script = `${GATE}; "$@" </dev/null; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
+    // Bun.spawn, not node:child_process: node can lose the word of the gate when the command exits at once.
+    child = Bun.spawn(["/bin/sh", "-c", script, "sh", command!, ...args], {
       cwd,
       detached: true,
-      stdio: ["ignore", out, out],
+      stdin: "pipe",
+      stdout: out,
+      stderr: out,
       // The Bash tool loads the functions and aliases of the user's shell, and a zsh function named
       // `kb` wins over PATH. Bash reads no zsh file, so the `kb` of this plugin runs.
       env: {
@@ -366,13 +373,18 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
       },
     });
     closeSync(out);
+    folder.group(child.pid);
+    const runs = readJson<Run>(store, RUNS);
+    writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
+    openGate(child.stdin);
   } catch (error) {
+    // A closed gate ends the shell before the agent.
+    child?.stdin.end();
     rmSync(dir, { recursive: true, force: true });
+    folder?.drop();
     throw error;
   }
   if (!auto) child.unref();
-  const runs = readJson<Run>(store, RUNS);
-  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit, dir, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
   return { state: { scope, started, log, status: "running", notice, ...(auto ? { auto: true as const } : {}) }, child, dir };
 }
 
