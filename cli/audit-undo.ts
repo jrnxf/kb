@@ -337,8 +337,9 @@ function sameFile(one: string, other: string): boolean {
 
 /** `root` and, when it is in a git repo, the main checkout and every linked worktree of that repo. */
 function worktreesOf(root: string): string[] {
-  const listed = git(root, "worktree", "list", "--porcelain");
-  const lines = listed.ok ? listed.out.split("\n") : [];
+  // With -z each entry ends with a NUL, so a path with a newline is whole.
+  const listed = git(root, "worktree", "list", "--porcelain", "-z");
+  const lines = listed.ok ? listed.out.split("\0") : [];
   return [root, ...lines.filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))];
 }
 

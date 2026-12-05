@@ -747,8 +747,9 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
   test("a rule that a note moved through a link in a linked worktree stays, also after an audit of the main checkout", () => {
     const { store } = setup();
     const main = tempRepo({ remote: "https://example.com/team/app.git" });
-    const worktree = join(tempDir(), "worktree");
-    sh(main, "git", "worktree", "add", "-q", worktree);
+    // A newline in the path must not cut it in the list that git gives.
+    const worktree = join(tempDir(), "work\ntree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
     const file = join(tempDir(), "rules.md");
     writeFileSync(file, "# Agents\n");
     symlinkSync(file, join(worktree, "AGENTS.md"));
