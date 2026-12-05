@@ -250,7 +250,7 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
     run(store, "reset", "-q", "--", ...paths);
     run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
     removeMade();
-    run(store, "reset", "-q", "--keep", before);
+    if (!run(store, "reset", "-q", "--keep", before).ok) return { error: `kb could not commit the trash move, and could not take the rebase back. Run \`git -C ${short(store)} reset --keep ${before}\`, then \`kb sync\`.` };
     // No rebase by hand here: it would move the merge base past the delete, and the note would stay active.
     return { error: "kb could not commit the trash move. Run `kb sync` again." };
   };

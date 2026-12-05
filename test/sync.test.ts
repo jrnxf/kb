@@ -597,6 +597,18 @@ describe("kb sync", () => {
     expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
   });
 
+  test("a rebase that cannot be taken back after a failed trash move is named, with the command that does it", () => {
+    const { a, b } = deletedAgainstMoved();
+    putNote(a, { id: "bystander" });
+    syncNow(a);
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    // The hook changes a file that the rebase brought, so git refuses to reset over it.
+    refuseTrashCommit(b, "echo more >> notes/global/bystander.md");
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain(`reset --keep ${head.trim()}`);
+  });
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });
