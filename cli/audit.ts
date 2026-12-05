@@ -381,7 +381,7 @@ export function underLockPrepared<P, T>(store: Store, what: string, prepare: () 
     const done = underLock(store, what, () => write(prepared));
     if (done !== null) return done;
   }
-  throw new KbError(`cannot ${what}: the store changed while kb read it, three times. Nothing changed. Try again.`);
+  throw new KbError(`cannot ${what}: the store or the checkout changed while kb read it, three times. Nothing changed. Try again.`);
 }
 
 export function readAudit(store: Store, scope: string): Audit | undefined {
