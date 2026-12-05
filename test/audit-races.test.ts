@@ -515,6 +515,37 @@ describe("an edit while an Apply writes", () => {
     expect(store.find("c")!.body).toBe("the user's edit of c");
   });
 
+  test("a merge whose keeper changes while kb writes its revised receipt keeps the keeper's edit", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b", "c"], why: "x", body: "the merged body of a, b and c" }] }, GLOBAL);
+    const [aPath, bPath, cPath] = [store.find("a")!.path, store.find("b")!.path, store.find("c")!.path];
+    const edit = (path: string, id: string) => writeFileSync(path, readFileSync(path, "utf8").replace(`body of ${id}`, `the user's edit of ${id}`));
+    const [track, statePath] = [store.track.bind(store), store.statePath.bind(store)];
+    let armed = false;
+    // b moved: the user edits c, so kb revises the keeper's receipt. The user saves a while kb writes that receipt.
+    store.track = (path: string) => {
+      track(path);
+      if (path === bPath && !armed) {
+        edit(cPath, "c");
+        armed = true;
+      }
+    };
+    store.statePath = (name: string) => {
+      if (armed && name === "audits.json" && !readFileSync(aPath, "utf8").includes("the user's edit")) edit(aPath, "a");
+      return statePath(name);
+    };
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "merge" }] });
+    store.track = track;
+    store.statePath = statePath;
+    expect(store.find("a")!.body).toBe("the user's edit of a");
+    expect(result).toMatchObject({ merged: [], trashed: ["b"] });
+    expect(result.stopped).toEqual([
+      `kb finished the merge of a only in part, because c, a changed while kb applied it. kb moved b to the trash. kb skipped c, a, which stay as they are now. Run kb audit undo ${result.applyId} to take back what kb wrote.`,
+    ]);
+    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["b"] } });
+    expect(store.find("a")!.body).toBe("the user's edit of a");
+  });
+
   test("a merge whose keeper changes after its partners moved keeps the edit, counts the partners as trashed, and its undo puts them back", () => {
     const { store } = setup();
     proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b", "c"], why: "x", body: "the merged body of a, b and c" }] }, GLOBAL);

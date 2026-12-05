@@ -970,6 +970,11 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
         const supersedes = [...new Set([...keeper.was, ...pick.item.merge!.filter((id) => !gone.has(id))])];
         each.after = { ...after, bytes: bytes({ ...keeper.note, supersedes: supersedes.length > 0 ? supersedes : undefined }) };
         writeAll(store, all);
+        // The keeper can change while the receipt is written. Then it stays as it is now, as for any other note.
+        if (!sameBytes(join(store.home, before.path), before.bytes)) {
+          changed.push(each.id);
+          continue;
+        }
       }
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
       writeAtomic(join(store.home, after.path), bytesOf(each.after));
