@@ -226,11 +226,16 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   clear with the trash. A known limit: an update without `--auto` writes before it takes the store
   lock, and a hand edit takes no lock. So a `kb add` without `--auto`, or a hand edit, can land
   between the compare and the write of a revert.
-- **Once per breakpoint is checked.** A save by itself runs `kb saved <session> --check` first. It
+- **Once per breakpoint is checked.** A save by itself runs `kb saved --check` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
   kb commands and the save skill. A shell line counts as kb only when each part between `&&`,
   `||`, `;` and `|` is a kb command. A write of a file that a kb command reads, such as the draft
   of `kb add --file`, is part of the save. `kb add --auto` and `kb trash --auto` refuse the same way.
+- **A save ends with a receipt.** `kb saved` records the save and prints what it wrote. The first
+  line is a summary, such as `kb: saved 2 notes, updated 1`. Each note follows, by title and id,
+  and then the command that takes back each write by itself. A harness shows this output in the
+  tool call, so a user can expand it to see the notes. With no id, `kb saved` takes the session
+  from `KB_SESSION` or the id that Claude Code gives each command.
 - **A trash that clears itself.** `kb trash` moves a note to `trash/`, and `kb restore` brings it
   back. A note in the trash for more than `trashDays` (30) is deleted for good, before the next
   command. `kb delete` removes a note now, and `kb empty-trash` removes the whole trash. A new
@@ -589,7 +594,7 @@ kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id
 kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
 kb audit undo [<apply-id>] [--repo .]   take back the last Apply of the scope, or that Apply, rules in instruction files too
-kb instructions [--repo .]   kb sync      kb saved <session-id> [--ended <time> | --check]
+kb instructions [--repo .]   kb sync      kb saved [<session-id>] [--ended <time> | --check]
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
 kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks
