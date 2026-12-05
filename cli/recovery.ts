@@ -12,6 +12,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, w
 import { dirname, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { logEvent } from "./log.ts";
+import { underLock } from "./audit.ts";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
 import { resolveRepo } from "./scope.ts";
@@ -198,19 +199,23 @@ function undoUnlocked(store: Store, session: string): Undo {
     const note = store.find(entry.id);
     try {
       if (entry.change === "created") {
-        // A note that is in the trash already, that the user deleted, or that never landed needs nothing.
-        if (note && !note.trashed) {
+        // The check and the move hold the store's lock, so no other kb command writes the note between them.
+        const trashed = underLock(store, `trash ${entry.id}`, () => {
+          const now = store.find(entry.id);
+          // A note that is in the trash already, that the user deleted, or that never landed needs nothing.
+          if (!now || now.trashed) return false;
           if (!entry.sha256) throw new KbError(`the recovery kept no receipt of ${entry.id}, so kb keeps it. \`kb trash ${entry.id}\` trashes it.`);
-          let now: Buffer;
+          let bytes: Buffer;
           try {
-            now = readFileSync(note.path);
+            bytes = readFileSync(now.path);
           } catch {
             throw new KbError(`kb could not read ${entry.id}, so it keeps it.`);
           }
-          if (sha256(now) !== entry.sha256) throw new KbError(keptNew(entry.id));
+          if (sha256(bytes) !== entry.sha256) throw new KbError(keptNew(entry.id));
           moveNotes(store, [entry.id], true);
-          result.trashed.push(entry.id);
-        } else result.before.push(entry.id);
+          return true;
+        });
+        (trashed ? result.trashed : result.before).push(entry.id);
       } else if ((!note || note.trashed) && created.has(entry.id)) {
         // The recovery made this note, and it is gone or in the trash: its update needs nothing.
         result.before.push(entry.id);

@@ -370,6 +370,20 @@ export function underLock<T>(store: Store, what: string, fn: () => T): T {
   return box.value as T;
 }
 
+/**
+ * Run `write` under the store's lock with what `prepare` found before kb took it. `prepare` runs the slow reads, such as the
+ * anchor hashes (git and its filters), so no other kb command waits for them. `write` reads the store again under the lock,
+ * and returns null when the store changed since `prepare` read it. Then kb lets the lock go and prepares again, at most three times.
+ */
+export function underLockPrepared<P, T>(store: Store, what: string, prepare: () => P, write: (prepared: P) => T | null): T {
+  for (let tries = 0; tries < 3; tries++) {
+    const prepared = prepare();
+    const done = underLock(store, what, () => write(prepared));
+    if (done !== null) return done;
+  }
+  throw new KbError(`cannot ${what}: the store changed while kb read it, three times. Nothing changed. Try again.`);
+}
+
 export function readAudit(store: Store, scope: string): Audit | undefined {
   return readAll(store)[scope];
 }
@@ -624,27 +638,46 @@ function withUndo(result: AuditResult, receipts: Applied[] | undefined): AuditRe
 export function applyAudit(store: Store, scope: string, input: unknown): AuditResult {
   const picks = (input as { picks?: unknown } | null)?.picks;
   const ids = Array.isArray(picks) ? picks.filter((pick: AuditPick | null) => pick && ["rewrite", "merge", "keep"].includes(pick.action)).map((pick: AuditPick) => pick.id) : [];
-  const hashes = hashesBefore(store, scope, ids);
-  return underLock(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input, undefined, hashes));
+  const hashes = new Map<string, Hashed>();
+  return underLockPrepared(
+    store,
+    `apply the audit of ${scope}`,
+    () => hashesBefore(store, scope, ids, hashes),
+    (found) => missed(() => applyLocked(store, scope, input, undefined, found)),
+  );
 }
 
 /** The anchor hashes of a note at the head of an audit, and the head, root and anchors they were found for. */
 type Hashed = { key: string; hashes: AnchorHashes | undefined };
 const hashKey = (anchors: string[], root: string, head: string) => JSON.stringify([anchors, root, head]);
 
+/** An Apply under the lock needs anchor hashes that kb did not find before the lock. It throws this before its first write. */
+class HashMiss extends Error {}
+
+/** The result of an Apply, or null when it needs hashes that kb finds outside the lock first. */
+function missed<T>(apply: () => T): T | null {
+  try {
+    return apply();
+  } catch (error) {
+    if (error instanceof HashMiss) return null;
+    throw error;
+  }
+}
+
 /**
  * The anchor hashes at the head of the audit for the notes with these ids, found before the lock: git and its
  * filters may be slow, and a filter may change a file, such as the instruction file of a promote, after the Apply checked it.
+ * A note whose hashes `found` has for its anchors, root and head costs no second git call.
  */
-function hashesBefore(store: Store, scope: string, ids: string[]): Map<string, Hashed> {
-  const found = new Map<string, Hashed>();
+function hashesBefore(store: Store, scope: string, ids: string[], found: Map<string, Hashed>): Map<string, Hashed> {
   const audit = readAll(store)[scope];
   if (!audit?.root || !audit.head || scope === "global") return found;
   const notes = new Map(store.notes().map((note) => [note.id, note]));
   for (const id of new Set(ids)) {
     const note = notes.get(id);
     if (note?.scope !== audit.scope || note.anchors.length === 0) continue;
-    found.set(id, { key: hashKey(note.anchors, audit.root, audit.head), hashes: checkedHashes(note.anchors, audit.root, audit.head) });
+    const key = hashKey(note.anchors, audit.root, audit.head);
+    if (found.get(id)?.key !== key) found.set(id, { key, hashes: checkedHashes(note.anchors, audit.root, audit.head) });
   }
   return found;
 }
@@ -660,14 +693,19 @@ const AUTO_WAITS: readonly AuditAction[] = ["trash", "merge", "promote"];
  * note that no person read.
  */
 export function applyAuto(store: Store, scope: string, token: string): AuditResult {
-  const before = readAll(store)[scope];
-  const hashes = hashesBefore(store, scope, (before?.items ?? []).filter((item) => AUTO_APPLIES.includes(item.action)).map((item) => item.id));
-  return underLock(store, `apply the audit of ${scope}`, () => {
-    const audit = readAll(store)[scope];
-    if (audit?.auto !== token || audit.result) throw new KbError(`the audit of ${scope} changed after the automatic run proposed it`);
-    const picks = audit.items.filter((item) => AUTO_APPLIES.includes(item.action)).map((item) => ({ id: item.id, action: item.action }));
-    return applyLocked(store, scope, { picks }, token, hashes);
-  });
+  const picked = (audit: Audit | undefined) => (audit?.items ?? []).filter((item) => AUTO_APPLIES.includes(item.action));
+  const hashes = new Map<string, Hashed>();
+  return underLockPrepared(
+    store,
+    `apply the audit of ${scope}`,
+    () => hashesBefore(store, scope, picked(readAll(store)[scope]).map((item) => item.id), hashes),
+    (found) => {
+      const audit = readAll(store)[scope];
+      if (audit?.auto !== token || audit.result) throw new KbError(`the audit of ${scope} changed after the automatic run proposed it`);
+      const picks = picked(audit).map((item) => ({ id: item.id, action: item.action }));
+      return missed(() => applyLocked(store, scope, { picks }, token, found));
+    },
+  );
 }
 
 function applyLocked(store: Store, scope: string, input: unknown, auto?: string, hashed = new Map<string, Hashed>()): AuditResult {
@@ -696,10 +734,13 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
   const done = new Set<string>();
   const now = nowIso();
   // The agent read the code at the head of the audit, so the hashes are of the files at that commit, not of the files now.
-  // The hashes found before the lock serve while the note, the root and the head are as they were then.
+  // The hashes found before the lock serve while the note, the root and the head are as they were then. Else kb
+  // stops here, before its first write, lets the lock go, and finds them again: no git call runs under the lock.
   const hashesOf = (note: StoredNote, root: string, head: string) => {
+    if (note.anchors.length === 0) return undefined;
     const found = hashed.get(note.id);
-    return found && found.key === hashKey(note.anchors, root, head) ? found.hashes : checkedHashes(note.anchors, root, head);
+    if (found?.key !== hashKey(note.anchors, root, head)) throw new HashMiss();
+    return found.hashes;
   };
   const verifiedAt = (note: StoredNote) =>
     note.scope !== "global" && note.scope === audit.scope && audit.head ? { verified_at_commit: audit.head, anchor_hashes: audit.root ? hashesOf(note, audit.root, audit.head) : undefined } : {};

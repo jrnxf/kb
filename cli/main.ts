@@ -30,7 +30,7 @@ import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, i
 import { version, versionText } from "./version.ts";
 import { windowOf } from "./window.ts";
 import { findItems, lookFor, renderStatus } from "../hooks/status.ts";
-import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote, NewerNoteError } from "./write.ts";
+import { afterWrite, asOfTime, checkMove, checkedHashes, clearsAt, closeIds, deleteNotes, deleteProject, emptyTrash, isoTime, CONTENT_FIELDS, confirmNotes, logWrites, moveNotes, moveScope, noteWarnings, nowIso, requireIdOrPart, restoreProject, revertChange, tidyTrash, trashProject, updateNote, verifyNotes, NewerNoteError } from "./write.ts";
 
 /** `kb add` exits with this code when it wrote nothing because of close notes: an answer to read, not an error (1). */
 const NEIGHBORS_EXIT = 2;
@@ -704,25 +704,6 @@ function cmdVerdict(store: Store, verdict: string | undefined, ids: string[], se
   return { json: { verdict, notes, unknown, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text };
 }
 
-/**
- * End the mark of the active notes among `ids` that kb wrote by itself. Nothing else of a note
- * changes. A note that `session` wrote keeps the mark. Returns the ids of those notes.
- */
-function confirmNotes(store: Store, ids: string[], session: string | undefined): string[] {
-  const marked = store.notes().filter((n) => ids.includes(n.id) && (n.unconfirmed || n.rewritten_by_audit));
-  const own = marked.filter((n) => ownWrite(n, session));
-  const confirmed = marked.filter((n) => !own.includes(n));
-  if (confirmed.length > 0) {
-    // A helped verdict also ends the mark of a note that the automatic audit rewrote.
-    for (const { path: _path, trashed: _trashed, unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...note } of confirmed) store.writeNote(note);
-    afterWrite(store, `kb: confirm ${confirmed.map((n) => n.id).join(" ")}`);
-  }
-  return own.map((n) => n.id);
-}
-
-/** The session wrote this unconfirmed note itself, so it cannot confirm it. */
-const ownWrite = (note: Note, session: string | undefined) => note.unconfirmed === true && note.unconfirmed_by !== undefined && note.unconfirmed_by === session;
-
 /** `kb revert <id> <op>`: write back the exact bytes a note had before kb changed it by itself. */
 function cmdRevert(store: Store, args: Args): Output {
   const [id, op] = args.positional;
@@ -820,7 +801,7 @@ function cmdStale(store: Store, args: Args): Output {
 function cmdVerify(store: Store, args: Args): Output {
   if (args.positional.length === 0) throw new KbError("usage: kb verify <id>... [--repo .]");
   const repo = resolveRepo(String(args.flags.get("repo") ?? "."), store);
-  const resolved = args.positional.map((given) => {
+  const resolved = () => args.positional.map((given) => {
     let note;
     try {
       note = requireIdOrPart(store, given, false);
@@ -838,34 +819,12 @@ function cmdVerify(store: Store, args: Args): Output {
     if (note.scope !== "global" && note.scope !== repo.scope) throw new KbError(`${note.id} belongs to ${note.scope}. Run kb verify inside that repo, so the commit is recorded.`);
     return note;
   });
-  // Two words can name one note.
-  const notes = resolved.filter((note, i) => resolved.findIndex((n) => n.id === note.id) === i);
-  const now = nowIso();
-  const session = sessionOf(args.flags.get("session"));
-  const kept: string[] = [];
-  const ids: string[] = [];
-  for (const { path: _path, trashed: _trashed, ...note } of notes) {
-    // The session that wrote a note by itself cannot check its own write. A check would also change
-    // the bytes, and then the undo of the write refuses. So kb writes nothing to that note.
-    if (ownWrite(note, session)) {
-      kept.push(note.id);
-      continue;
-    }
-    note.last_verified = now;
-    if (note.scope !== "global" && repo.head) note.verified_at_commit = repo.head;
-    // The check saw the files as they are now, so the note takes their hashes. This ends the mark of a changed file.
-    if (note.scope !== "global" && repo.root) note.anchor_hashes = checkedHashes(note.anchors, repo.root);
-    // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
-    delete note.unconfirmed;
-    delete note.unconfirmed_by;
-    delete note.rewritten_by_audit;
-    store.writeNote(note);
-    ids.push(note.id);
-  }
-  if (ids.length > 0) {
-    afterWrite(store, `kb: verify ${ids.join(" ")}`);
-    logWrites(store, "verify", ids);
-  }
+  // Two words can name one note. kb reads them again under the lock, so a note changed since this read is written as it is then.
+  const find = () => {
+    const notes = resolved();
+    return notes.filter((note, i) => notes.findIndex((n) => n.id === note.id) === i);
+  };
+  const { ids, kept } = verifyNotes(store, find, repo, sessionOf(args.flags.get("session")));
   const lines = [...(ids.length > 0 ? [`verified ${ids.join(", ")}`] : []), ...(kept.length > 0 ? [`not verified: ${kept.join(", ")}. This session wrote ${kept.length === 1 ? "it" : "them"} by itself, so only another session or a person can check ${kept.length === 1 ? "it" : "them"}. Nothing was written to ${kept.length === 1 ? "it" : "them"}.`] : [])];
   return { json: { verified: ids, commit: repo.head, ...(kept.length > 0 ? { unconfirmed: kept } : {}) }, text: lines.join("\n") };
 }
