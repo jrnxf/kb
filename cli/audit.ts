@@ -165,10 +165,10 @@ export function heldInTrash(store: Store): Set<string> {
 }
 
 /**
- * What the audit of a scope is now, in one string: when it was proposed and when it was applied.
+ * What the audit of a scope is now, in one string: when it was proposed and applied, and its revision (two proposals can share a second).
  * The weekly run saves its proposal only while this is as it was when the run started.
  */
-export const auditBase = (audit: Audit | undefined): string => `${audit?.created ?? ""}|${audit?.result?.at ?? ""}`;
+export const auditBase = (audit: Audit | undefined): string => `${audit?.created ?? ""}|${audit?.result?.at ?? ""}|${audit?.rev ?? ""}`;
 
 /** The audits of this machine, without a receipt that is older than the trash keeps notes. */
 export function readAll(store: Store): Record<string, Audit> {

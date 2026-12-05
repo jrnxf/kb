@@ -1,7 +1,7 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAudit, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
+import { applyAudit, auditBase, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
 import { AGENT_ENV, agentArgs, launch, waitRun } from "../cli/audit-run.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
@@ -179,6 +179,20 @@ describe("the weekly audit", () => {
     expect(calls).toBeGreaterThanOrEqual(2);
     expect(readAudit(store, "global")).toMatchObject({ items: [{ id: "d", why: "the user's own audit" }] });
     expect(store.find("a")!.body).toBe("body of a");
+  });
+
+  test("a proposal saved in the same second as the one that the run started from still changes the base of the run", () => {
+    setSystemTime(new Date("2026-11-30T12:00:00.100Z"));
+    try {
+      const { store } = setup();
+      proposeAudit(store, { items: [{ id: "d", action: "keep", why: "the first proposal" }] }, GLOBAL);
+      const base = auditBase(readAudit(store, "global"));
+      setSystemTime(new Date("2026-11-30T12:00:00.900Z"));
+      proposeAudit(store, { items: [{ id: "d", action: "keep", why: "the user's own audit" }] }, GLOBAL);
+      expect(auditBase(readAudit(store, "global"))).not.toBe(base);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("the weekly agent writes no note: it may not run kb add, and kb refuses every write in its run", () => {
