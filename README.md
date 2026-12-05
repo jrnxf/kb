@@ -167,7 +167,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   a dotfiles repo that links it gets the change. A
   repo rule goes into the repo's `CLAUDE.md`, `.claude/CLAUDE.md` or `AGENTS.md`: the first that
   exists, or the one that file only imports. An audit moves rules into the same file. The agent
-  writes a rule you state at once, with no question, and says one line, such as
+  writes a rule you typed as lasting guidance at once, with no question, and says one line, such as
   `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. The line says when git ignores or
   does not track the file, and names the checkout in a linked worktree. A file that links out of
   the repo is not written. A rule that the file holds already is not written again. kb never
@@ -210,7 +210,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   learned something. Not while it waits on CI or a review, and not after a save with nothing since.
   After a compaction with no save since, the session start tells it to save from the summary. It
   then says one line, such as `kb: saved 2 notes, updated 1`. It also writes a repo rule that you
-  stated and that is not in the repo's file yet, and the same line says so. A rule for the global
+  stated and that is not in the repo's file yet, and the same line says so. It only adds lines: a
+  rule that would change a line of the file is named, not written. A rule for the global
   file waits for a save that you type. A headless run and a subagent do not
   get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
