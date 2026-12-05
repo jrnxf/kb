@@ -4,7 +4,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
-import { NOT_NEEDED_SESSIONS, judgments, lastActivity } from "./log.ts";
+import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent, rollUpAgain } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
 import { resolveRepo } from "./scope.ts";
 import { git, type Store, type StoredNote, writeAtomic } from "./store.ts";
@@ -229,6 +229,18 @@ export function cachedStaleCount(store: Store, scope: string | null, head: strin
   const entry = readCache(store)[scope ?? "global"];
   if (!entry) return null;
   return { notes: entry.notes, fresh: entry.head === head && entry.day === today(now) };
+}
+
+/**
+ * Write verdicts, or what takes them back, to the log: `kb verdict` and a recovery both do. A
+ * verdict changes what `kb stale` says, so the count that a session start reads is old then.
+ * False when the log was not written.
+ */
+export function recordVerdicts(store: Store, events: Extract<LogEvent, { ev: "verdict" | "unverdict" }>[], at?: Date): boolean {
+  if (!logEvent(store, events, at)) return false;
+  clearStaleCache(store);
+  if (events.some((e) => e.ev === "unverdict")) rollUpAgain(store);
+  return true;
 }
 
 /** Every write to the store can change the answer. */
