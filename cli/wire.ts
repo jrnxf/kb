@@ -141,7 +141,7 @@ export interface AuditResult {
   promoted?: string[];
   /** Cards that the Apply left: a note on the card left the store or changed after the proposal, so its text no longer fits. */
   skipped?: { id: string; why: string }[];
-  /** Picks that stopped part way: a note changed after kb wrote another note of the pick. Each line names the notes and the undo. */
+  /** Picks that kb finished only in part: a note changed after kb wrote another note of the pick. Each line names the notes and the undo. */
   stopped?: string[];
   /** The id of this Apply. The page sends it with an undo, so the undo takes back this Apply and no other. */
   applyId?: string;

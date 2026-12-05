@@ -467,7 +467,7 @@ describe("an edit while an Apply writes", () => {
     expect(undoAudit(store, scope, result.applyId!)).toMatchObject({ status: "undone" });
   });
 
-  test("a merge that stops part way keeps what it wrote and the user's edit, names both, and its undo takes the writes back", () => {
+  test("a merge whose partner changes as it writes keeps the edit, supersedes only the moved partner, and its undo takes the writes back", () => {
     const { store } = setup();
     proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b", "c"], why: "x", body: "the merged body of a, b and c" }] }, GLOBAL);
     const [a, b] = [readFileSync(store.find("a")!.path), readFileSync(store.find("b")!.path)];
@@ -480,20 +480,43 @@ describe("an edit while an Apply writes", () => {
     };
     const result = applyAudit(store, "global", { picks: [{ id: "a", action: "merge" }] });
     store.track = track;
-    expect(store.find("a")!.body).toBe("the merged body of a, b and c");
+    expect(store.find("a")!).toMatchObject({ body: "the merged body of a, b and c", supersedes: ["b"] });
     expect(store.find("b")!.trashed).toBe(true);
     expect(store.find("c")!).toMatchObject({ body: "the user's edit of c", trashed: false });
     expect(result.merged).toEqual([{ kept: "a", trashed: ["b"] }]);
     expect(result.skipped).toEqual([{ id: "c", why: expect.stringContaining("changed while") }]);
     expect(result.stopped).toEqual([
-      `The merge of a stopped part way, because c changed while kb applied it. kb wrote a and moved b to the trash. kb skipped c, which stays as it is now. Run kb audit undo ${result.applyId} to take back what kb wrote.`,
+      `kb finished the merge of a only in part, because c changed while kb applied it. kb wrote a and moved b to the trash. kb skipped c, which stays as it is now. Run kb audit undo ${result.applyId} to take back what kb wrote.`,
     ]);
 
-    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["a", "b"] } });
+    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["b", "a"] } });
     expect(readFileSync(store.find("a")!.path)).toEqual(a);
     expect(store.find("b")!.trashed).toBe(false);
     expect(readFileSync(store.find("b")!.path)).toEqual(b);
     expect(store.find("c")!.body).toBe("the user's edit of c");
+  });
+
+  test("a merge whose keeper changes after its partners moved keeps the edit, counts the partners as trashed, and its undo puts them back", () => {
+    const { store } = setup();
+    proposeAudit(store, { items: [{ id: "a", action: "merge", merge: ["b", "c"], why: "x", body: "the merged body of a, b and c" }] }, GLOBAL);
+    const [aPath, cPath] = [store.find("a")!.path, store.find("c")!.path];
+    const track = store.track.bind(store);
+    store.track = (path: string) => {
+      track(path);
+      if (path === cPath && !readFileSync(aPath, "utf8").includes("the user's edit")) writeFileSync(aPath, readFileSync(aPath, "utf8").replace("body of a", "the user's edit of a"));
+    };
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "merge" }] });
+    store.track = track;
+    expect(store.find("a")!.body).toBe("the user's edit of a");
+    expect(store.find("a")!.supersedes).toBeUndefined();
+    expect(result).toMatchObject({ merged: [], trashed: ["b", "c"], skipped: [{ id: "a", why: expect.stringContaining("changed while") }] });
+    expect(result.stopped).toEqual([
+      `kb finished the merge of a only in part, because a changed while kb applied it. kb moved b, c to the trash. kb skipped a, which stays as it is now. Run kb audit undo ${result.applyId} to take back what kb wrote.`,
+    ]);
+    expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["b", "c"] } });
+    expect(store.find("b")!.trashed).toBe(false);
+    expect(store.find("c")!.trashed).toBe(false);
+    expect(store.find("a")!.body).toBe("the user's edit of a");
   });
 
   test("a note with a byte that is not UTF-8 is no edit: the Apply rewrites it, and the undo puts back its exact bytes", () => {

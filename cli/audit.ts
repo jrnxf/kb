@@ -277,12 +277,16 @@ function sameBytes(path: string, bytes: string): boolean {
   }
 }
 
-/** Take the notes that the Apply did not write out of its result, and list each note that changed under it as skipped. */
+/**
+ * Take the notes that the Apply did not write out of its result, and list each note that changed under it as skipped.
+ * A merge whose keeper changed still moved its partners: they count as trashed.
+ */
 function leaveOut(result: AuditResult, changed: string[], unwritten: Set<string>): void {
   const out = (id: string) => unwritten.has(id);
   result.rewritten = result.rewritten.filter((id) => !out(id));
-  result.merged = result.merged.filter((each) => !out(each.kept)).map((each) => ({ ...each, trashed: each.trashed.filter((id) => !out(id)) }));
-  result.trashed = result.trashed.filter((id) => !out(id));
+  const merged = result.merged.map((each) => ({ ...each, trashed: each.trashed.filter((id) => !out(id)) }));
+  result.merged = merged.filter((each) => !out(each.kept));
+  result.trashed = [...result.trashed.filter((id) => !out(id)), ...merged.filter((each) => out(each.kept)).flatMap((each) => each.trashed)];
   result.kept = result.kept.filter((id) => !out(id));
   result.checked = result.checked.filter((id) => !out(id));
   result.promoted = result.promoted?.filter((id) => !out(id));
@@ -290,8 +294,8 @@ function leaveOut(result: AuditResult, changed: string[], unwritten: Set<string>
 }
 
 /**
- * The line for a pick that stopped part way: a note of it changed after kb wrote another. It names each note that kb
- * wrote or skipped, and the undo that takes the written notes back. A pick that wrote nothing gives no line.
+ * The line for a pick that kb finished only in part: a note of it changed after kb wrote another. It names each note that
+ * kb wrote or skipped, and the undo that takes the written notes back. A pick that wrote nothing gives no line.
  */
 function stoppedPart(pick: { pick: AuditPick; note: Note }, mine: AppliedNote[], wrote: AppliedNote[], changed: string[], leaves: Set<AppliedNote>, applyId: string): string | undefined {
   const done = mine.filter((one) => wrote.includes(one));
@@ -303,7 +307,7 @@ function stoppedPart(pick: { pick: AuditPick; note: Note }, mine: AppliedNote[],
   const wroteText = [...(kept.length > 0 ? [`wrote ${ids(kept)}`] : []), ...(trashed.length > 0 ? [`moved ${ids(trashed)} to the trash`] : [])].join(" and ");
   const moved = skipped.filter((one) => changed.includes(one.id));
   return [
-    `The ${pick.pick.action} of ${pick.note.id} stopped part way, because ${ids(moved)} changed while kb applied it.`,
+    `kb finished the ${pick.pick.action} of ${pick.note.id} only in part, because ${ids(moved)} changed while kb applied it.`,
     `kb ${wroteText}.`,
     `kb skipped ${ids(skipped)}, which ${skipped.length === 1 ? "stays as it is" : "stay as they are"} now.`,
     `Run kb audit undo ${applyId} to take back what kb wrote.`,
@@ -733,29 +737,35 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
   // A pick that changes no byte (a checked keep in the second of the last check) is no change.
   const rel = (path: string) => relative(store.home, path);
   const notes: AppliedNote[] = [];
-  // The pick of each changed note, so a note that changes under the Apply stops the rest of its pick too.
+  // The pick of each changed note, so the first write of a pick checks every note of it.
   const pickOf = new Map<AppliedNote, (typeof plan)[number]>();
   // The notes that the Apply moves to the trash.
   const leaves = new Set<AppliedNote>();
+  // The note that keeps a merge, as the plan writes it, and the ids it superseded before.
+  const keepers = new Map<AppliedNote, { note: Note; was: string[] }>();
   let current: (typeof plan)[number];
   // The bytes before are the raw bytes that the plan parsed and checked, not a new read: an edit since then must fail the
   // check before the write. Raw, not the parsed text: a byte that is not UTF-8 is no edit.
   const add = (was: StoredNote, after: NoteFile, leaving = false) => {
     const before = { path: rel(was.path), bytes: noteBytes(was).toString("base64") };
-    if (before.path !== after.path || before.bytes !== after.bytes) {
-      const each = { id: was.id, before, after };
-      notes.push(each);
-      pickOf.set(each, current);
-      if (leaving) leaves.add(each);
-    }
+    if (before.path === after.path && before.bytes === after.bytes) return undefined;
+    const each = { id: was.id, before, after };
+    notes.push(each);
+    pickOf.set(each, current);
+    if (leaving) leaves.add(each);
+    return each;
   };
+  const bytes = (note: Note) => Buffer.from(serializeNote(note)).toString("base64");
+  // A merge moves its partners to the trash first, and writes the note that keeps it last, so the keeper lists only the partners that moved.
   for (current of plan) {
-    const { written, leaving } = current;
-    const bytes = (note: Note) => Buffer.from(serializeNote(note)).toString("base64");
-    for (const note of written) add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
+    const { written, leaving, note: picked } = current;
     for (const note of leaving) {
       const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
       add(note, { path: rel(store.notePath(note, true)), bytes: bytes({ ...rest, trashed_at: now }) }, true);
+    }
+    for (const note of written) {
+      const each = add(active.get(note.id)!, { path: rel(active.get(note.id)!.path), bytes: bytes(note) });
+      if (each && current.pick.action === "merge") keepers.set(each, { note, was: picked.supersedes ?? [] });
     }
   }
 
@@ -873,8 +883,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
       writeAll(store, all);
     }
     // A kb command waits for the lock, but a writer outside kb (an editor, a delete by hand) does not.
-    // Right before each write the note must still be the file the plan read. Else its change stays,
-    // and so does every other note of its pick: a merge trashes no note when the note that keeps it all changed.
+    // Right before each write the note must still be the file the plan read. Else its change stays.
     const stopped = new Set<(typeof plan)[number]>();
     const checked = new Set<(typeof plan)[number]>();
     const changed: string[] = [];
@@ -893,16 +902,24 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
           continue;
         }
       }
-      // A note can still change between the check of its pick and its own write. Then the rest of the pick stops. The notes
-      // it wrote stay written: no put-back is safe against an editor that writes at the same time. The receipt holds them,
-      // and the result names the undo that takes them back.
+      // A note can still change between the check of its pick and its own write. Then kb skips that note only. The notes
+      // of the pick that kb wrote stay written: no put-back is safe against an editor that writes at the same time. The
+      // receipt holds them, and the result names the undo that takes them back.
       if (!sameBytes(join(store.home, before.path), before.bytes)) {
-        stopped.add(pick);
         changed.push(each.id);
         continue;
       }
+      // The note that keeps a merge supersedes only the partners that moved to the trash. Its receipt gets those bytes before the write.
+      const keeper = keepers.get(each);
+      const skipped = keeper ? notes.filter((one) => pickOf.get(one) === pick && leaves.has(one) && !wrote.includes(one)) : [];
+      if (keeper && skipped.length > 0) {
+        const gone = new Set(skipped.map((one) => one.id));
+        const supersedes = [...new Set([...keeper.was, ...pick.item.merge!.filter((id) => !gone.has(id))])];
+        each.after = { ...after, bytes: bytes({ ...keeper.note, supersedes: supersedes.length > 0 ? supersedes : undefined }) };
+        writeAll(store, all);
+      }
       // The new file first, then the old one goes: a crash between the two leaves both, never neither.
-      writeAtomic(join(store.home, after.path), bytesOf(after));
+      writeAtomic(join(store.home, after.path), bytesOf(each.after));
       store.track(join(store.home, after.path));
       if (before.path !== after.path) {
         rmSync(join(store.home, before.path), { force: true });
@@ -913,7 +930,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
     if (changed.length > 0) {
       applied.notes = wrote;
       leaveOut(result, changed, new Set(notes.filter((each) => !wrote.includes(each)).map((each) => each.id)));
-      const partly = [...stopped].map((pick) => stoppedPart(pick, notes.filter((one) => pickOf.get(one) === pick), wrote, changed, leaves, applied.id)).filter((line) => line !== undefined);
+      const partly = [...new Set(notes.filter((one) => changed.includes(one.id)).map((one) => pickOf.get(one)!))].map((pick) => stoppedPart(pick, notes.filter((one) => pickOf.get(one) === pick), wrote, changed, leaves, applied.id)).filter((line) => line !== undefined);
       if (partly.length > 0) result.stopped = partly;
     }
     afterWrite(store, `kb: ${auto ? "apply the weekly audit" : "apply the audit"} of ${scope}\n\nkb-apply: ${applied.id}`);
