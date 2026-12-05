@@ -1,7 +1,7 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyAudit, auditBase, lastReceipt, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
+import { applyAudit, auditBase, lastReceipt, noteRevs, openAudits, proposeAudit, readAll, readAudit, recordSeen, seenOther, writeAll } from "../cli/audit.ts";
 import { AGENT_ENV, agentArgs, launch, waitRun } from "../cli/audit-run.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
@@ -159,6 +159,15 @@ describe("the weekly audit", () => {
     expect(outcome.status).toBe("applied");
     expect(bytes(store, "a")).toEqual(before);
     expect(outcome.applyId).toBeTruthy();
+  });
+
+  test("a read records the revision of the text it parsed, also when the file changes before the record", () => {
+    const { store } = setup();
+    const before = noteRevs(store, "global").a!;
+    const note = store.notes().find((n) => n.id === "a")!;
+    writeFileSync(note.path, readFileSync(note.path, "utf8").replace("body of a", "a later text"));
+    recordSeen(store, "t", [note]);
+    expect(seenOther(store, "t", { a: before })).toEqual([]);
   });
 
   test("a note that the user edits while the run reads it keeps the edit", async () => {

@@ -23,7 +23,7 @@ import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, sameTime, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
 import { transcriptOf, workAfter } from "../hooks/transcript.ts";
 import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
-import { Store, type StoredNote, git } from "./store.ts";
+import { Store, type StoredNote, git, noteText } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
@@ -603,7 +603,7 @@ function cmdShow(store: Store, args: Args): Output {
   const lines = `${diff.text ? `${CHANGED_LINES}\n${diff.text}\n` : ""}${diff.unknown.length > 0 ? `${changedUnknown(diff.unknown)}\n` : ""}`;
   const mark = changed.length > 0 ? `\n${CHANGED_MARK}${note.verified_at_commit ? ` (${note.verified_at_commit})` : ""}: ${changed.join(", ")}. ${changedAsk("this note", note.id)}\n${lines}` : "";
   const more = { ...(diff.text ? { changed_lines: diff.text } : {}), ...(diff.unknown.length > 0 ? { changed_lines_unknown: diff.unknown } : {}) };
-  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...more } : note, text: `# ${relative(store.home, note.path)}${mark}\n${readFileSync(note.path, "utf8").trimEnd()}` };
+  return { json: changed.length > 0 ? { ...note, changed_since_check: changed, ...more } : note, text: `# ${relative(store.home, note.path)}${mark}\n${noteText(note).trimEnd()}` };
 }
 
 function cmdSearch(store: Store, args: Args): Output {
@@ -611,11 +611,11 @@ function cmdSearch(store: Store, args: Args): Output {
   if (!query) throw new KbError("usage: kb search <words> [--scope s] [--trash] [--check]");
   const scope = scopeFilter(store, args);
   const first = resolveRepo(String(args.flags.get("repo") ?? "."), store).scope ?? undefined;
-  const { hits, complete } = searchNotes(store, query, { scope, trash: inTrash(args), first });
+  const { hits, complete, notes } = searchNotes(store, query, { scope, trash: inTrash(args), first });
   // `hits` counts the notes with every word. The closest notes are not hits, so they have their own field.
   const ids = new Set(hits.map((h) => h.id));
   const found = ids.size;
-  seen(store, [...ids].flatMap((id) => store.find(id) ?? []));
+  seen(store, notes);
   logEvent(store, { ev: "search", query, ...(complete ? { hits: found, complete } : { hits: 0, complete, closest: found }), why: whyOf(args) });
   // One line per note. The body lines that matched follow it, because the title is already there.
   const rows: string[] = [];

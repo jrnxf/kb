@@ -14,7 +14,7 @@ import { type InstructionsFile, type Splice, checkWritable, fileName, instructio
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
-import { type Store, type StoredNote, git, writeAtomic } from "./store.ts";
+import { type Store, type StoredNote, git, noteText, writeAtomic } from "./store.ts";
 import type { AuditAction, AuditCard, AuditData, AuditNote, AuditPick, AuditPromote, AuditResult, AuditUndone } from "./wire.ts";
 import { afterWrite, checkedHashes, logWrites, nowIso } from "./write.ts";
 
@@ -280,8 +280,8 @@ export function readAudit(store: Store, scope: string): Audit | undefined {
   return readAll(store)[scope];
 }
 
-/** A hash of the note's file. Any edit since the proposal changes it, also one made outside kb. */
-const rev = (note: StoredNote): string => createHash("sha256").update(readFileSync(note.path)).digest("hex").slice(0, 16);
+/** A hash of the note's text as kb parsed it. Any edit since the proposal changes it, also one made outside kb. */
+const rev = (note: StoredNote): string => createHash("sha256").update(noteText(note)).digest("hex").slice(0, 16);
 
 /** A hash of an instruction file's text, as the page's preview read it. */
 const textHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);

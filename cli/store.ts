@@ -55,6 +55,12 @@ export interface Local extends Partial<Pick<Config, MachineKey>> {
   aliases: Record<string, string>;
 }
 
+/** The text each loaded note was parsed from, so a reader can print and hash the bytes it parsed, not a second read. */
+const loaded = new WeakMap<StoredNote, string>();
+
+/** The text that `note` was parsed from, or the file now when the note is a copy. */
+export const noteText = (note: StoredNote): string => loaded.get(note) ?? readFileSync(note.path, "utf8");
+
 export interface StoredNote extends Note {
   path: string;
   trashed: boolean;
@@ -599,7 +605,10 @@ export class Store {
     const notes: StoredNote[] = [];
     for (const path of this.walk(join(this.home, trashed ? "trash" : "notes"))) {
       try {
-        notes.push({ ...parseNote(readFileSync(path, "utf8")), path, trashed });
+        const text = readFileSync(path, "utf8");
+        const note: StoredNote = { ...parseNote(text), path, trashed };
+        loaded.set(note, text);
+        notes.push(note);
       } catch {
         // skipped on purpose
       }
