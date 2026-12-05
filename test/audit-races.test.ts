@@ -509,4 +509,19 @@ describe("an edit while an Apply writes", () => {
     expect(undoAudit(store, null, result.applyId!)).toMatchObject({ status: "undone", undone: { notes: ["a"] } });
     expect(readFileSync(path)).toEqual(raw);
   });
+
+  test("a byte that is not UTF-8 and changes after the proposal is an edit: the Apply skips the note and keeps the new byte", () => {
+    const { store } = setup();
+    const path = store.find("a")!.path;
+    const head = readFileSync(path).subarray(0, -1);
+    const raw = (byte: number) => Buffer.concat([head, Buffer.from([0x20, byte, 0x0a])]);
+    writeFileSync(path, raw(0xe9));
+    proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "new a" }] }, GLOBAL);
+    // Both bytes decode to the same replacement character.
+    writeFileSync(path, raw(0xea));
+    const result = applyAudit(store, "global", { picks: [{ id: "a", action: "rewrite" }] });
+    expect(result.rewritten).toEqual([]);
+    expect(result.skipped).toEqual([{ id: "a", why: expect.stringContaining("changed after the agent proposed it") }]);
+    expect(readFileSync(path)).toEqual(raw(0xea));
+  });
 });
