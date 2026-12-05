@@ -143,8 +143,8 @@ try {
   const countedFits = didItems === 0 || output !== head;
   // At the new start of a session a person watches, the agent checks one old open-work note. In T3
   // Code that is a thread the user started. The line comes last, so it never takes the room of the
-  // notes or of the digest line.
-  if (fresh && store.exists() && !agentMadeT3Thread()) {
+  // notes or of the digest line. A recovery run or an audit agent gets none.
+  if (fresh && store.exists() && !agentMadeT3Thread() && !process.env[RECOVER_ENV] && !process.env[RUN_ENV]) {
     try {
       const check = handOutCheck(store, repo.scope, OUTPUT_LIMIT - output.length - 2);
       if (check) output = `${output}\n${check}\n`;

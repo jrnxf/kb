@@ -70,6 +70,9 @@ describe("the check of old open work at a session start", () => {
     ["a resume", { source: "resume" }],
     ["a compaction", { source: "compact" }],
     ["a fork", { source: "fork" }],
+    // A helper of kb can keep the entrypoint of the session that started it.
+    ["a recovery helper", { env: { KB_RECOVER_RUN: "1" } }],
+    ["an audit helper", { env: { KB_AUDIT_RUN: "1" } }],
     ["a T3 Code thread that an agent made over MCP", { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "mcp:3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }],
     ["a T3 Code subagent thread", { entrypoint: "t3-code", env: { T3CODE_THREAD_ID: "thread:3f9c2a71-8d4e-4b6a-9c1f-5e2d7a0b6c43" } }],
   ] as const) {

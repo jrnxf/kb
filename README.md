@@ -202,7 +202,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   means: its PR merged or closed and no step of `Next:` is left. An open PR, an unmerged branch or
   a failing check is not done. The agent says what it did in one line. The hook itself runs no git and no `gh`. A note that was handed out is not
   handed out again on that machine for 7 days. A note that no person read is not handed out.
-  A headless run, a subagent, a resume, a compaction and a fork get no such line. In T3 Code, only
+  A headless run, a subagent, a resume, a compaction and a fork get no such line, and neither does
+  a recovery run or an audit agent of kb. In T3 Code, only
   a thread that you start gets it. A thread that an agent made (a delegate, a subagent, a thread
   started over MCP) gets none: kb reads `T3CODE_THREAD_ID`, and the id of such a thread starts with
   `mcp:` or `thread:`. This depends on the format of T3's ids. One limit is accepted: a `claude -p`
