@@ -74,7 +74,7 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   const place = receipts.indexOf(applied);
   // A newer Apply that is not taken back may have written a note of this one again, even to the bytes this one left, also
   // after a move to another scope. Its undo goes first: else this undo writes over it, and it cannot be taken back. Only those notes wait.
-  const later = laterApplies(all, audit, applied);
+  const blocking = laterApplies(all, audit, applied);
 
   const byId = new Map<string, Place[]>();
   for (const file of [...store.notes(), ...store.notes({ trashed: true })]) byId.set(file.id, [...(byId.get(file.id) ?? []), file]);
@@ -104,7 +104,7 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   const open: AppliedNote[] = [];
   const steps = new Map<string, string>();
   for (const note of applied.notes) {
-    const first = later.get(note.id)?.other.id;
+    const first = blocking([note.id])[0]?.id;
     // A note that a newer Apply changed too waits for its undo, also when it looks as before this Apply: the newer
     // Apply may have written these bytes back, and its undo then brings back the bytes that this one must take back.
     const outcome: NoteOutcome =
@@ -140,8 +140,11 @@ function undoLocked(store: Store, given: string | null, applyId?: string): UndoO
   if (open.length > 0 || rulesLeft) {
     // The receipt stays, with only what is left, and a new Apply waits for it.
     const settle = open.filter((note) => !steps.has(note.id));
+    // Every newer Apply that still blocks a note waits, newest first: a finished undo takes only its own step out.
+    const waiting = open.filter((note) => blocking([note.id]).length > 0).map((note) => note.id);
     const left = [
-      ...new Set(steps.values()),
+      ...blocking(waiting).map((other) => waitStep(other.id)),
+      ...new Set(open.filter((note) => steps.has(note.id) && !waiting.includes(note.id)).map((note) => steps.get(note.id)!)),
       ...(settle.length > 0 ? [`settle the files of ${settle.map((note) => note.id).join(", ")} so each id has one file`] : []),
       ...(rulesLeft ? [`make ${shortPath(rules!.path)} the file that the Apply wrote, one that kb can read and write`] : []),
     ];

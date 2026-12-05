@@ -216,33 +216,29 @@ export function readAll(store: Store): Record<string, Audit> {
         .replace(/,? then run kb audit undo (\S+ )?again\.$/, "")
         .replace(/(^|, and )run kb audit undo \S+ first(?=, and |$)/g, "")
         .replace(/^, and /, "");
-      const later = laterApplies(all, audit, applied);
-      const waits = applied.notes.map((note) => later.get(note.id)?.other.id).filter((id) => id !== undefined);
-      audit.receipts![i] = { ...applied, ...whatIsLeft(applied.id, [...new Set(waits.map(waitStep)), ...(rest ? [rest] : [])]) };
+      const waits = laterApplies(all, audit, applied)(applied.notes.map((note) => note.id)).map((other) => waitStep(other.id));
+      audit.receipts![i] = { ...applied, ...whatIsLeft(applied.id, [...waits, ...(rest ? [rest] : [])]) };
     });
   }
   return all;
 }
 
 /**
- * For each note of `applied`, the newest Apply after it that is not taken back and wrote that note too, in any scope. The
- * undo of that Apply goes first.
+ * The Applies after `applied`, in any scope, that are not taken back and wrote one of these notes too, newest first. Each
+ * blocks the undo of `applied` for those notes, and the undo of the newest goes first.
  */
-export function laterApplies(all: Record<string, Audit>, audit: Audit, applied: Applied): Map<string, { other: Applied; scope: string }> {
+export function laterApplies(all: Record<string, Audit>, audit: Audit, applied: Applied): (ids: string[]) => Applied[] {
   const place = audit.receipts!.indexOf(applied);
-  const later = new Map<string, { other: Applied; scope: string }>();
+  const found: { other: Applied; scope: string; i: number }[] = [];
   for (const each of Object.values(all)) {
     (each.receipts ?? []).forEach((other, i) => {
       if (other.undone || other === applied) return;
-      if (!(each === audit ? i > place : newer(other, applied))) return;
-      for (const note of other.notes) {
-        const known = later.get(note.id);
-        // Receipts of one scope come oldest first.
-        if (!known || (known.scope === each.scope ? true : newer(other, known.other))) later.set(note.id, { other, scope: each.scope });
-      }
+      if (each === audit ? i > place : newer(other, applied)) found.push({ other, scope: each.scope, i });
     });
   }
-  return later;
+  // Receipts of one scope come oldest first.
+  found.sort((x, y) => (x.scope === y.scope ? y.i - x.i : newer(x.other, y.other) ? -1 : 1));
+  return (ids) => found.filter(({ other }) => other.notes.some((note) => ids.includes(note.id))).map(({ other }) => other);
 }
 
 /** The step of an undo that waits for the undo of a newer Apply. */

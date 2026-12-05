@@ -136,6 +136,27 @@ describe("an audit page or an undo that is out of date", () => {
     expect(undoAudit(store, null, first)).toMatchObject({ status: "undone", undone: { notes: ["a"] } });
   });
 
+  for (const old of [false, true]) {
+    test(`an older undo of three Applies to one note waits for the middle one after the newest undo finishes${old ? ", also in a receipt of an older kb" : ""}`, () => {
+      const { store } = setup();
+      const first = rewrite(store, "a", "one");
+      const second = rewrite(store, "a", "two");
+      const third = rewrite(store, "a", "three");
+      expect(undoAudit(store, null, first)).toMatchObject({ undone: { left: expect.stringContaining(`run kb audit undo ${third} first`) } });
+      if (old) {
+        // The receipt as an older kb wrote it: it named only the newest Apply, and kept no step list.
+        const file = store.statePath("audits.json");
+        const audits = JSON.parse(readFileSync(file, "utf8"));
+        Object.assign(audits.global.receipts[0], { left: `run kb audit undo ${third} first, then run kb audit undo ${first} again.`, next: `kb audit undo ${third}`, steps: undefined });
+        writeFileSync(file, JSON.stringify(audits));
+      }
+      expect(undoAudit(store, null, third).status).toBe("undone");
+      const blocked = KINDS.find((kind) => kind.id === "audit-blocked")!.find({ store, repo: GLOBAL } as unknown as Look);
+      expect(blocked).toEqual([expect.objectContaining({ command: `kb audit undo ${second}`, what: expect.stringContaining(`run kb audit undo ${second} first`) })]);
+      expect(blocked[0]!.what).not.toContain(third);
+    });
+  }
+
   test("an older undo that an older kb left with no step list stops naming a newer undo once that undo finishes", () => {
     const { store } = setup();
     proposeAudit(store, { items: [{ id: "a", action: "rewrite", why: "x", body: "one" }, { id: "b", action: "rewrite", why: "x", body: "new b" }] }, GLOBAL);
