@@ -19,7 +19,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Audit, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
+import { type Audit, SEEN_FILE, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
 import { NOTHING, PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
 import { logEvent } from "../cli/log.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
@@ -215,6 +215,7 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
     try {
       // What the agent reads: a note that changes after this differs from its proposal, and the Apply leaves it.
       writeAtomic(store.statePath(READ_FILE), `${JSON.stringify({ token, revs: noteRevs(store, scope) })}\n`);
+      rmSync(store.statePath(SEEN_FILE), { force: true });
       const run = launch(store, scope, root ?? undefined, { token, base });
       if (!run.child) return skipped;
       running = run.child;

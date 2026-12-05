@@ -153,6 +153,15 @@ describe("the weekly audit", () => {
     }
   });
 
+  test("a note that the agent read in another text than the run's snapshot stays as it is, also when its bytes came back", async () => {
+    const { store } = setup();
+    const before = bytes(store, "a");
+    const outcome = await weekly(store, "peek", { FAKE_NOTE: store.find("a")!.path, FAKE_PEEK: "a", FAKE_EDIT: JSON.stringify({ id: "a", body: "a text the agent read" }) });
+    expect(outcome.status).toBe("applied");
+    expect(bytes(store, "a")).toEqual(before);
+    expect(store.find("b")!.trashed).toBe(true);
+  });
+
   test("a note that the user edits while the run reads it keeps the edit", async () => {
     const { store } = setup();
     const outcome = await weekly(store, "edit", { FAKE_EDIT: JSON.stringify({ id: "a", body: "the user's edit of a" }) });

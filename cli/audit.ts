@@ -6,7 +6,7 @@
 // the audit file for the agent's next run.
 
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { budgetOf } from "./context.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
@@ -247,6 +247,34 @@ const textHash = (text: string): string => createHash("sha256").update(text).dig
 /** The revision of each active note of the scope now: what an agent that starts now reads. */
 export const noteRevs = (store: Store, scope: string): Record<string, string> =>
   Object.fromEntries(store.notes().filter((n) => n.scope === scope).map((n) => [n.id, rev(n)]));
+
+/** The state file where a weekly agent's `kb show`, `kb list` and `kb search` record each note they gave it, with its revision. */
+export const SEEN_FILE = "audit-auto-seen.jsonl";
+
+/** Records what the weekly agent read. One append per command, so parallel calls of the agent do not race. */
+export function recordSeen(store: Store, token: string, notes: StoredNote[]): void {
+  if (notes.length > 0) appendFileSync(store.statePath(SEEN_FILE), notes.map((n) => `${JSON.stringify({ token, id: n.id, rev: rev(n) })}\n`).join(""));
+}
+
+/** Each note that the run with this token read in a text other than `read` holds: its proposal may not apply to it. */
+export function seenOther(store: Store, token: string, read: Record<string, string>): string[] {
+  let lines: string[] = [];
+  try {
+    lines = readFileSync(store.statePath(SEEN_FILE), "utf8").split("\n");
+  } catch {
+    return [];
+  }
+  const out = new Set<string>();
+  for (const line of lines) {
+    try {
+      const seen = JSON.parse(line) as { token?: unknown; id?: unknown; rev?: unknown };
+      if (seen.token === token && typeof seen.id === "string" && seen.rev !== read[seen.id]) out.add(seen.id);
+    } catch {
+      // an empty or cut line
+    }
+  }
+  return [...out];
+}
 
 /** The notes of the store that are active now, by id. */
 export const activeNotes = (store: Store) => new Map(store.notes().map((n) => [n.id, n]));

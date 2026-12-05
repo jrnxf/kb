@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
-import { auditBase, blockedBy, openAudits, proposeAudit, readAudit } from "./audit.ts";
+import { auditBase, blockedBy, openAudits, proposeAudit, readAudit, recordSeen, seenOther } from "./audit.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
 import { BASE_ENV, checkWeeklyCommand, costNotice, READ_FILE, RUN_ENV, startRun, TOKEN_ENV, waitRun } from "./audit-run.ts";
 import { rememberRepo } from "./repos.ts";
@@ -23,7 +23,7 @@ import { resultGroups } from "./wire.ts";
 import { type UnsavedSession, allUnsaved, checkoutKey, forgetUnsaved, isDir, isLive, markSaved, recordRecovered, sameTime, savedAt, unsavedSession, unsavedSessions } from "./session.ts";
 import { transcriptOf, workAfter } from "../hooks/transcript.ts";
 import { cachedStaleCount, CHANGED_LINES, CHANGED_MARK, changedAsk, changedSinceCheck, changedUnknown, clearStaleCache, findStale, saveStaleCount } from "./stale.ts";
-import { Store, git } from "./store.ts";
+import { Store, type StoredNote, git } from "./store.ts";
 import { syncFailed, syncNow } from "./sync.ts";
 import { ERR_MIN_CHARS, requireTriggers } from "./trigger.ts";
 import { CHECK_FIELDS, RECOVER_ENV, checkRunCommand, inRecoveryRun, dropRules, inProgress, knownScopes, placeOf, recordInLedger, runFence, settleSaved, sha256, undoRecovery, waitingRules, withLedgerLock } from "./recovery.ts";
@@ -588,6 +588,7 @@ function cmdShow(store: Store, args: Args): Output {
   // A read changes nothing in the store. The log on this machine records it. A look into the
   // trash is marked, so it never counts as activity of the note.
   logEvent(store, { ev: "show", note: note.id, why: whyOf(args), ...(note.trashed ? { trashed: true as const } : {}) });
+  seen(store, [note]);
   // The reader is about to act on the note, so this is the moment to say that its files changed.
   // The check is for the repo of the note only: there its hashes and its commit mean something.
   let changed: string[] = [];
@@ -612,7 +613,9 @@ function cmdSearch(store: Store, args: Args): Output {
   const first = resolveRepo(String(args.flags.get("repo") ?? "."), store).scope ?? undefined;
   const { hits, complete } = searchNotes(store, query, { scope, trash: inTrash(args), first });
   // `hits` counts the notes with every word. The closest notes are not hits, so they have their own field.
-  const found = new Set(hits.map((h) => h.id)).size;
+  const ids = new Set(hits.map((h) => h.id));
+  const found = ids.size;
+  seen(store, [...ids].flatMap((id) => store.find(id) ?? []));
   logEvent(store, { ev: "search", query, ...(complete ? { hits: found, complete } : { hits: 0, complete, closest: found }), why: whyOf(args) });
   // One line per note. The body lines that matched follow it, because the title is already there.
   const rows: string[] = [];
@@ -636,6 +639,12 @@ function cmdSearch(store: Store, args: Args): Output {
 
 const inTrash = (args: Args) => args.flags.has("trash");
 
+/** Under the weekly token, records the text of each note that a read gave the agent (autoPropose). */
+const seen = (store: Store, notes: StoredNote[]) => {
+  const token = process.env[TOKEN_ENV];
+  if (token) recordSeen(store, token, notes);
+};
+
 function cmdList(store: Store, args: Args): Output {
   const scope = scopeFilter(store, args);
   const trash = inTrash(args);
@@ -643,6 +652,7 @@ function cmdList(store: Store, args: Args): Output {
   const found = store.notes({ trashed: trash }).filter((n) => scope === undefined || n.scope === scope);
   // The trash lists the most recently trashed note first.
   const notes = trash ? found.sort(byTrashedAt) : rank(found, lastActivity(store));
+  seen(store, notes);
   const rows = notes.map((n) => ({
     id: n.id,
     kind: n.kind,
@@ -1203,6 +1213,8 @@ function autoPropose(store: Store, scope: string): Parameters<typeof proposeAudi
     // no record
   }
   if (!read) throw new KbError("the weekly run has no record of the notes that its agent read. It proposes nothing.");
+  // A note that the agent read in another text has no known base: its picks wait as changed notes.
+  for (const id of seenOther(store, token, read)) delete read[id];
   return { token, read, may: (old) => (auditBase(old) !== base ? `the audit of ${scope} changed while the weekly run read the notes. It proposes nothing.` : blockedBy(old)) };
 }
 

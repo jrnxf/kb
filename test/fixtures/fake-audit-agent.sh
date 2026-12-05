@@ -31,6 +31,15 @@ case "$FAKE_AUDIT" in
     printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
     kb audit propose --file "$dir/proposal.json"
     answer "kb-audit: proposed" ;;
+  # The agent reads FAKE_EDIT with kb show while the user has it in place, and the user then puts the old bytes back.
+  peek)
+    cp "$FAKE_NOTE" "$dir/before"
+    printf '%s' "$FAKE_EDIT" | env -u KB_AUDIT_TOKEN -u KB_AUDIT_BASE -u KB_AUDIT_RUN kb add > /dev/null
+    kb show "$FAKE_PEEK" > /dev/null
+    cp "$dir/before" "$FAKE_NOTE"
+    printf '%s' "$FAKE_ITEMS" > "$dir/proposal.json"
+    kb audit propose --file "$dir/proposal.json"
+    answer "kb-audit: proposed" ;;
   # The user proposes an audit of the scope while the weekly run reads the notes.
   race)
     printf '%s' "$FAKE_USER_ITEMS" > "$dir/user.json"
