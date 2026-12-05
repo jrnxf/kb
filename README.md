@@ -577,8 +577,8 @@ can leave the note marked and the rule nowhere. `kb status` names such a note, a
 start counts it with the things that wait for you. kb changes nothing by itself. Put the lines of
 `promoted_rule` back in the file, or end the mark so that sessions get the note again:
 `echo '{"id":"<id>","promoted_to":null}' | kb add`. If the file says the rule in other words, run
-`kb trash <id>`. The check reads files only, with no git call. It reports a note when a line of
-`promoted_rule` is in none of these: for a global note, the global file. For a note of a repo, its
+`kb trash <id>`. The check reads files only, with no git call. It reports a note when no one file of these holds
+every line of `promoted_rule`: for a global note, the global file. For a note of a repo, its
 instruction files in the checkouts of the repo that kb knows on this machine, with their linked
 worktrees. It checks the notes of the global scope and of the repo that you are in. It skips a note
 with no `promoted_rule`, so a note that an older kb moved is not checked. It also skips the global
