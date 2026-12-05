@@ -1,6 +1,6 @@
 // An Apply, an undo or an edit that runs while the store changed under it: each must keep the newer change.
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { applyAudit, auditData, lastReceipt, proposeAudit, readAll, readAudit } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
@@ -8,7 +8,7 @@ import type { RepoInfo } from "../cli/scope.ts";
 import { KINDS, type Look } from "../hooks/status.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { deleteNotes, moveScope, tidyTrash, updateNote } from "../cli/write.ts";
-import { daysAgo, machineConfig, putNote, sh, tempDir, tempStore } from "./helpers.ts";
+import { daysAgo, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const GLOBAL = { scope: null, root: null, head: null } as unknown as RepoInfo;
 const RULES = "# Rules\n\n## Style\n";
@@ -50,6 +50,32 @@ describe("an audit page or an undo that is out of date", () => {
     machineConfig(store, { globalInstructions: file });
     applyAudit(store, "global", { rev: fresh.rev, picks: [{ ...pick, file: fresh.cards[0]!.promote!.path, fileHash: fresh.cards[0]!.promote!.hash }] });
     expect(readFileSync(file, "utf8")).toContain("- Use the replacement rule.");
+  });
+
+  test("a page cannot approve a rule when the anchor check of a rewrite in the same Apply changed the instruction file", () => {
+    const store = tempStore();
+    sh(store.home, "git", "init", "-q", "-b", "main");
+    machineConfig(store, { sync: false });
+    const scope = "example.com/team/app";
+    const root = tempRepo();
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "a.ts"), "export const a = 1;\n");
+    writeFileSync(join(root, ".gitattributes"), "*.ts filter=edit\n");
+    writeFileSync(join(root, "CLAUDE.md"), RULES);
+    sh(root, "git", "add", "-A");
+    sh(root, "git", "commit", "-q", "-m", "code");
+    const head = sh(root, "git", "rev-parse", "HEAD");
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r", anchors: ["src/a.ts"] });
+    putNote(store, { id: "v", scope, kind: "convention", body: "body of v" });
+    proposeAudit(store, { items: [{ id: "v", action: "promote", why: "x", rule: "- Keep sentences short.", section: "Style" }, { id: "r", action: "rewrite", why: "x", body: "new body of r" }] }, { scope, root, head } as unknown as RepoInfo);
+    const page = auditData(store, scope);
+    const promote = page.cards.find((card) => card.id === "v")!.promote!;
+    // The git filter of the anchor check edits the file that the page showed.
+    sh(root, "git", "config", "filter.edit.smudge", `printf '%s\\n' '- The user line.' >> '${join(root, "CLAUDE.md")}'; cat`);
+    const picks = [{ id: "v", action: "promote", file: promote.path, fileHash: promote.hash }, { id: "r", action: "rewrite" }];
+    expect(() => applyAudit(store, scope, { rev: page.rev, picks })).toThrow(/changed after this page loaded/);
+    expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).not.toContain("- Keep sentences short.");
+    expect(store.find("v")!.promoted_to).toBeUndefined();
   });
 
   test("a page cannot approve a rule after its instruction file changed in place", () => {

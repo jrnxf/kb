@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import type { AnchorHashes } from "./anchors.ts";
 import { budgetOf } from "./context.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions } from "./instructions.ts";
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
@@ -527,7 +528,31 @@ function withUndo(result: AuditResult, receipts: Applied[] | undefined): AuditRe
  * Apply waits for it.
  */
 export function applyAudit(store: Store, scope: string, input: unknown): AuditResult {
-  return underLock(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input));
+  const picks = (input as { picks?: unknown } | null)?.picks;
+  const ids = Array.isArray(picks) ? picks.filter((pick: AuditPick | null) => pick && ["rewrite", "merge", "keep"].includes(pick.action)).map((pick: AuditPick) => pick.id) : [];
+  const hashes = hashesBefore(store, scope, ids);
+  return underLock(store, `apply the audit of ${scope}`, () => applyLocked(store, scope, input, undefined, hashes));
+}
+
+/** The anchor hashes of a note at the head of an audit, and the head, root and anchors they were found for. */
+type Hashed = { key: string; hashes: AnchorHashes | undefined };
+const hashKey = (anchors: string[], root: string, head: string) => JSON.stringify([anchors, root, head]);
+
+/**
+ * The anchor hashes at the head of the audit for the notes with these ids, found before the lock: git and its
+ * filters may be slow, and a filter may change a file, such as the instruction file of a promote, after the Apply checked it.
+ */
+function hashesBefore(store: Store, scope: string, ids: string[]): Map<string, Hashed> {
+  const found = new Map<string, Hashed>();
+  const audit = readAll(store)[scope];
+  if (!audit?.root || !audit.head || scope === "global") return found;
+  const notes = new Map(store.notes().map((note) => [note.id, note]));
+  for (const id of new Set(ids)) {
+    const note = notes.get(id);
+    if (note?.scope !== audit.scope || note.anchors.length === 0) continue;
+    found.set(id, { key: hashKey(note.anchors, audit.root, audit.head), hashes: checkedHashes(note.anchors, audit.root, audit.head) });
+  }
+  return found;
 }
 
 /** The actions that the weekly run applies by itself. A trash, a merge and a promote wait for the user (AUTO_WAITS). */
@@ -541,15 +566,17 @@ const AUTO_WAITS: readonly AuditAction[] = ["trash", "merge", "promote"];
  * note that no person read.
  */
 export function applyAuto(store: Store, scope: string, token: string): AuditResult {
+  const before = readAll(store)[scope];
+  const hashes = hashesBefore(store, scope, (before?.items ?? []).filter((item) => AUTO_APPLIES.includes(item.action)).map((item) => item.id));
   return underLock(store, `apply the audit of ${scope}`, () => {
     const audit = readAll(store)[scope];
     if (audit?.auto !== token || audit.result) throw new KbError(`the audit of ${scope} changed after the automatic run proposed it`);
     const picks = audit.items.filter((item) => AUTO_APPLIES.includes(item.action)).map((item) => ({ id: item.id, action: item.action }));
-    return applyLocked(store, scope, { picks }, token);
+    return applyLocked(store, scope, { picks }, token, hashes);
   });
 }
 
-function applyLocked(store: Store, scope: string, input: unknown, auto?: string): AuditResult {
+function applyLocked(store: Store, scope: string, input: unknown, auto?: string, hashed = new Map<string, Hashed>()): AuditResult {
   refuseGitBusy(store, `apply the audit of ${scope}`);
   const all = readAll(store);
   const audit = all[scope];
@@ -575,8 +602,13 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   const done = new Set<string>();
   const now = nowIso();
   // The agent read the code at the head of the audit, so the hashes are of the files at that commit, not of the files now.
+  // The hashes found before the lock serve while the note, the root and the head are as they were then.
+  const hashesOf = (note: StoredNote, root: string, head: string) => {
+    const found = hashed.get(note.id);
+    return found && found.key === hashKey(note.anchors, root, head) ? found.hashes : checkedHashes(note.anchors, root, head);
+  };
   const verifiedAt = (note: StoredNote) =>
-    note.scope !== "global" && note.scope === audit.scope && audit.head ? { verified_at_commit: audit.head, anchor_hashes: audit.root ? checkedHashes(note.anchors, audit.root, audit.head) : undefined } : {};
+    note.scope !== "global" && note.scope === audit.scope && audit.head ? { verified_at_commit: audit.head, anchor_hashes: audit.root ? hashesOf(note, audit.root, audit.head) : undefined } : {};
   /** The note as the pick leaves it, checked now, so a bad pick stops the apply before the first change. */
   const next = (note: StoredNote, fields: Partial<Note>, i: number): Note => {
     const { path: _path, trashed: _trashed, ...stored } = note;
@@ -589,7 +621,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
 
   // The instruction file of the scope, resolved when the first promote pick needs it.
   let target: InstructionsFile | undefined;
-  let targetHash: string | undefined;
+  // The text of the file that the page's hash check passed: the rule goes into these bytes.
+  let targetText: string | undefined;
   const promotedTo = () => fileName((target ??= instructionsFor(store, audit.scope, audit.root)));
 
   const planned = (picks as AuditPick[]).map((pick, i) => {
@@ -624,7 +657,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     // It approves the rule for the file's text that it showed too: at the same path, other text may change where the rule lands.
     if (pick.action === "promote" && shown !== undefined) {
       if (pick.file !== shortPath((target ??= instructionsFor(store, audit.scope, audit.root)).path)) throw stale;
-      if (pick.fileHash !== (targetHash ??= textHash(readInstructions(target)))) throw stale;
+      if (pick.fileHash !== textHash((targetText ??= readInstructions(target)))) throw stale;
     }
     // New text reaches the synced store or the instructions file only without a secret in it.
     if (pick.action === "rewrite" || pick.action === "merge") rejectSecrets(text, `the new text of ${note.id}`);
@@ -683,12 +716,12 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
   // Every rule goes into the instructions file before the first note changes. A note marked as moved
   // whose rule is not in the file would reach no session at all.
   const promotes = plan.filter((p) => p.pick.action === "promote");
-  let rules: { file: InstructionsFile; content: string } | undefined;
+  let rules: { file: InstructionsFile; original: string; content: string } | undefined;
   let instructions: Applied["instructions"];
   if (promotes.length > 0) {
     const file = target!;
     checkWritable(file);
-    const original = readInstructions(file);
+    const original = targetText ?? readInstructions(file);
     let content = original;
     const splices: Splice[] = [];
     // A rule the file holds already is not added again: an Apply that failed after this write and
@@ -723,7 +756,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
       splices.push({ ...spliceOf(content, after), rule: rule!.trim().split(/\r?\n/), notes: written.map((note) => note.id) });
       content = after;
     }
-    if (splices.length > 0) rules = { file, content };
+    if (splices.length > 0) rules = { file, original, content };
     if (splices.length > 0 || carried.length > 0 || reused.length > 0) {
       instructions = { name: file.name, path: file.path, ...(file.create && splices.length > 0 ? { created: true as const } : {}), splices: [...carried, ...splices], ...(reused.length > 0 ? { reused } : {}) };
     }
@@ -762,6 +795,13 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string)
     receipts[at] = { ...applied, pending: true, ...(instructions ? { instructions } : {}) };
     writeAll(store, all);
     if (rules) {
+      // The file must still be the text the rules went into. Else the Apply stops before its first write, and takes its receipt back.
+      if (readInstructions(rules.file) !== rules.original) {
+        receipts.splice(at, 1);
+        if (receipts.length === 0) delete audit.receipts;
+        writeAll(store, all);
+        throw new StaleApplyError(`${shortPath(rules.file.path)} changed while kb applied the audit of ${scope}. Nothing changed. Reload the page, and pick again.`);
+      }
       writeInstructions(rules.file, rules.content);
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
