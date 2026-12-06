@@ -42,6 +42,14 @@ Write the line at once, with no question, in the global file and in a repo file.
 
 Never commit or stage the change. A repo file is shared with everyone who works in the repo, so the user reads the line, then commits it or drops it. When you commit later, stage files by name and leave this file out, unless the user says to commit it.
 
+After you wrote a rule into a repo file, run this once, so a later session in the repo knows that the file holds a rule that nobody committed. Run it in the same turn, and not when the file held the rule already:
+
+```bash
+kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json --wrote
+```
+
+(Put the folder of the other repo in `--repo` when the rule went to the repo that the user named.)
+
 ## 3. Clear old notes
 
 Run `kb search --check <two or three key words>`, with the nouns of the rule. A word also finds its other forms: "retry" finds "retries".

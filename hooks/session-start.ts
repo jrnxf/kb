@@ -11,6 +11,7 @@ import { resolveRepo } from "../cli/scope.ts";
 import { checkoutKey, claimedToday, firstToday, recordCompacted, reopenSession, savedAt } from "../cli/session.ts";
 import { RUN_ENV } from "../cli/audit-run.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
+import { uncommittedRuleLine } from "../cli/rule-files.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { detached, kickSync } from "../cli/sync.ts";
@@ -141,6 +142,24 @@ try {
   }
   // False when the digest line had no room for what it counted. Read before more lines are added.
   const countedFits = didItems === 0 || output !== head;
+  // A rule that kb wrote into a repo file stays uncommitted until the user commits it, and the guard
+  // in the skill text lives only in the session that wrote it. So a session of a person that starts
+  // in that repo (new, after a /clear, or after a compaction) is told to leave the file out of
+  // unrelated commits. With no record for this checkout there is no git call. The line comes
+  // before the check of open work, which takes what room is left.
+  if (
+    store.exists() &&
+    repo.root &&
+    attended() &&
+    !input.agent_id &&
+    (input.source === "startup" || input.source === "clear" || input.source === "compact") &&
+    !agentMadeT3Thread() &&
+    !process.env[RECOVER_ENV] &&
+    !process.env[RUN_ENV]
+  ) {
+    const line = uncommittedRuleLine(store, repo.root, () => Math.min(800, HOOK_MS - performance.now() - AFTER_WINDOW_MS));
+    if (line && output.length + line.length + 2 <= OUTPUT_LIMIT) output = `${output}\n${line}\n`;
+  }
   // At the new start of a session a person watches, the agent checks one old open-work note. In T3
   // Code that is a thread the user started. The line comes last, so it never takes the room of the
   // notes or of the digest line. A recovery run or an audit agent gets none.

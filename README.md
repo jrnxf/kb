@@ -173,10 +173,16 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   does not track the file, and names the checkout in a linked worktree. The skills write no rule
   through a file that links out of the repo, but an audit Apply still writes through such a link.
   A rule that the file holds already is not written again. kb never commits or stages the file.
-  Only the agent that wrote the rule leaves it out of its own later commits, because that guard is
-  skill text in its context. After a /clear, a new session or a compaction, nothing tells the
-  agent, so a later session can sweep the file in with `git add -A`. Check `git diff` before you
-  commit. A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
+  The guard that keeps it out of the agent's later commits is skill text, so it lives only in the
+  session that wrote the rule. So kb keeps a record on this machine (not in the synced store): the
+  repo, the file and a hash of it. At a new session start in that repo (a first start, a /clear
+  or a compaction), the hook looks for a record. With none, it runs no git. With one, it runs one
+  `git status --porcelain` on that file, with a time limit. While the file still differs from
+  HEAD, the agent gets one line: the file holds a rule that kb wrote and nobody committed, so
+  leave it out of unrelated commits and commit it on its own when the user asks. A file that is committed,
+  ignored or gone loses its record. A headless run, a subagent, a recovery, an audit agent and an
+  agent-made T3 Code thread get no line. The audit Apply that promotes a rule writes the same record.
+  A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
 - **One line, and `kb status` for the rest.** Hook output reaches the agent only, so kb never asks
   the agent for a sentence in its first reply. A session start gives the agent facts, and the
   work that only you can do is recorded as an item. A new session (a first start or a /clear)
