@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
-import { judgments, lastActivity } from "../cli/log.ts";
+import { judgments, lastActivity, rollUp } from "../cli/log.ts";
 import { recordRecoveryVerdicts, undoRecovery } from "../cli/recovery.ts";
 import { findStale } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
@@ -93,6 +93,51 @@ describe("kb sync", () => {
     expect(syncNow(a).status).toBe("ok");
     expect(syncNow(b).status).toBe("ok");
     expect(judgments(b).get("judged")?.wrong).toBeUndefined();
+  });
+
+  // The undo can land while a roll-up runs: the roll-up read the log before it, and writes its day after it.
+  test("a roll-up that was running during an undo does not keep the verdict that the undo took back", () => {
+    const { a } = twoMachines();
+    putNote(a, { id: "judged" });
+    const mark = { session: "s1", transcript: "", cwd: plain(), ended: daysAgo(2) };
+    recordRecoveryVerdicts(a, mark, "run-1", "global", [{ id: "judged", verdict: "wrong" }]);
+    const track = a.track.bind(a);
+    let undone = false;
+    // The roll-up has read the log and written its file. Its day is not marked yet.
+    a.track = (path) => {
+      if (!undone) {
+        undone = true;
+        undoRecovery(a, "s1");
+      }
+      track(path);
+    };
+    rollUp(a);
+    expect(undone).toBe(true);
+    const file = join(a.home, "activity", `${a.local().machine}.json`);
+    expect(readFileSync(file, "utf8")).toContain('"wrong"');
+    rollUp(a);
+    expect(readFileSync(file, "utf8")).not.toContain('"wrong"');
+  });
+
+  // The undo can stop after the log has its line and before it did anything else.
+  test("an undo that stops after it logged the retraction still makes the roll-up due", () => {
+    const { a } = twoMachines();
+    putNote(a, { id: "judged" });
+    const mark = { session: "s1", transcript: "", cwd: plain(), ended: daysAgo(2) };
+    recordRecoveryVerdicts(a, mark, "run-1", "global", [{ id: "judged", verdict: "wrong" }]);
+    rollUp(a);
+    const file = join(a.home, "activity", `${a.local().machine}.json`);
+    expect(readFileSync(file, "utf8")).toContain('"wrong"');
+    // The step after the log line is the stale count, and it fails as a process that dies would.
+    const statePath = a.statePath.bind(a);
+    a.statePath = (...parts) => {
+      if (parts.at(-1) === "stale.json") throw new Error("the process stopped");
+      return statePath(...parts);
+    };
+    expect(() => undoRecovery(a, "s1")).toThrow("the process stopped");
+    a.statePath = statePath;
+    rollUp(a);
+    expect(readFileSync(file, "utf8")).not.toContain('"wrong"');
   });
 
   test("the event log stays on its machine, and its roll-up reaches the other one with a sync", () => {
