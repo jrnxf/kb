@@ -10,11 +10,13 @@ import { blocker, openAudits, readAudit } from "../cli/audit.ts";
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
 import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
+import { localDate } from "../cli/note.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
 import { type UnsavedSession, allUnsaved, compactedSessions, endedHere } from "../cli/session.ts";
 import { cachedStaleCount, findStale } from "../cli/stale.ts";
 import type { Store } from "../cli/store.ts";
 import type { Window } from "../cli/window.ts";
+import { clearsAt } from "../cli/write.ts";
 import { FAILURES, failedOut, readState as readAutoState } from "./audit-auto.ts";
 import { autoMemoryState, memoryFix } from "./auto-memory.ts";
 import { ELSEWHERE_FLOOR, lostSessions } from "./unsaved-notice.ts";
@@ -254,6 +256,20 @@ const autoMemory: Kind = {
   },
 };
 
+/** Notes of any scope that one machine deleted and another changed. A sync put each in the trash, which clears it in time. */
+const deletedWithEdit: Kind = {
+  id: "deleted-with-edit",
+  part: "wait",
+  find({ store }) {
+    const days = store.config().trashDays;
+    return store
+      .notes({ trashed: true })
+      .filter((note) => note.deleted_with_edit && !note.conflict_of)
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((note) => ({ kind: "deleted-with-edit", part: "wait", what: `One machine deleted ${note.id} and another changed it, so it is in the trash with the change${note.trashed_at ? ` until ${localDate(clearsAt(note.trashed_at, days))}` : ""}.`, command: `kb restore ${note.id}` }));
+  },
+};
+
 const scopeMove: Kind = {
   id: "scope-move",
   part: "wait",
@@ -299,7 +315,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditFailed, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditFailed, deletedWithEdit, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
@@ -330,7 +346,7 @@ export function digestLine(items: Item[], waiting = true): string | null {
   const wait = waiting ? items.filter((item) => item.part === "wait").length : 0;
   const parts = [recovered.length > 0 ? `recovered ${count(notes, "note")} from ${count(recovered.length, "past session")}` : "", did > 0 ? `did ${count(did, "thing")} by itself` : "", wait > 0 ? `${count(wait, "thing")} ${wait === 1 ? "waits" : "wait"} for you` : ""].filter(Boolean);
   // The agent may pass this line on. It gets no more than the line, so it has nothing to add.
-  return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and nothing more.`;
+  return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and add nothing to it.`;
 }
 
 /** The text of `kb status`: what kb did, then what waits, each with its command. `expired`: the window of the session is gone. */

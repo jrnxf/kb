@@ -640,7 +640,7 @@ export class Store {
     if (existsSync(target)) throw new KbError(`cannot move ${note.id}: ${relative(this.home, target)} already exists`);
     mkdirSync(dirname(target), { recursive: true, mode: DIR_MODE });
     renameSync(note.path, target);
-    const { path: _path, trashed: _trashed, trashed_at: _at, ...rest } = note;
+    const { path: _path, trashed: _trashed, trashed_at: _at, deleted_with_edit: _deleted, ...rest } = note;
     // A conflict copy that comes back from the trash is a note again, so it is no copy now.
     const { conflict_of: _of, ...restored } = rest;
     writeAtomic(target, serializeNote(trashed ? { ...rest, trashed_at: at } : restored));
