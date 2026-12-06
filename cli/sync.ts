@@ -467,6 +467,12 @@ const keepMark = (kept: Note, ...sides: Note[]): Note => {
 const canon = (value: unknown): string =>
   JSON.stringify(value, (_key, each) => (each !== null && typeof each === "object" && !Array.isArray(each) ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => a.localeCompare(b))) : each)) ?? "";
 
+/** What a note says: every field except those that a check, a confirmation or the trash writes. */
+const wording = (note: Record<string, unknown>): string => {
+  const { unconfirmed: _u, unconfirmed_by: _b, last_verified: _l, verified_at_commit: _c, anchor_hashes: _h, trashed_at: _t, deleted_with_edit: _d, conflict_of: _o, ...rest } = note;
+  return canon(rest);
+};
+
 /** The fields that one check of a note writes together: a later check replaces all of them. */
 const CHECK_FIELDS = ["last_verified", "verified_at_commit", "anchor_hashes"] as const;
 
@@ -509,6 +515,14 @@ function mergeNotes(base: Note, one: Note, two: Note): Note | null {
   if (text === null) return null;
   result.body = text;
   // A hash is only for an anchor that the note has.
+  // One machine confirmed the note, and the other changed what it says. Nobody read that change, so the note stays unconfirmed.
+  if (was.unconfirmed && !result.unconfirmed) {
+    const unread = [x, y].find((side) => side.unconfirmed && wording(side) !== wording(was));
+    if (unread) {
+      result.unconfirmed = true;
+      result.unconfirmed_by = unread.unconfirmed_by;
+    }
+  }
   const hashes = result.anchor_hashes as Record<string, string> | undefined;
   if (hashes) result.anchor_hashes = Object.fromEntries(Object.entries(hashes).filter(([path]) => (result.anchors as string[]).includes(path)));
   return Object.fromEntries(Object.entries(result).filter(([, value]) => value !== undefined)) as unknown as Note;

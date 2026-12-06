@@ -693,6 +693,26 @@ describe("kb sync", () => {
     });
   }
 
+  for (const second of bothSyncs) {
+    test(`a note that one machine confirmed and the other changed stays unconfirmed, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: lines("The original line"), last_verified: "2026-01-01T00:00:00Z", unconfirmed: true, unconfirmed_by: "session-1" });
+      syncNow(a);
+      syncNow(b);
+      expect(kb(a, ["verify", "same"]).code).toBe(0);
+      expect(a.find("same")!.unconfirmed).toBeUndefined();
+      // The other machine adds a line by itself. No person read it.
+      const edited = withLine(lines("The original line"), 30, "Line written by a session on B");
+      putNote(b, { id: "same", body: edited, last_verified: "2026-02-01T00:00:00Z", unconfirmed: true, unconfirmed_by: "session-1" });
+      const [first, last] = second === bothSyncs[0] ? [b, a] : [a, b];
+      expect(syncNow(first).status).toBe("ok");
+      expect(syncNow(last)).toMatchObject({ status: "ok", combined: ["same"] });
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) expect(store.find("same")).toMatchObject({ body: edited, unconfirmed: true, unconfirmed_by: "session-1" });
+      expect(readFileSync(a.find("same")!.path!, "utf8")).toBe(readFileSync(b.find("same")!.path!, "utf8"));
+    });
+  }
+
   test("two edits of one line of a note still make a conflict copy, and the rest is as before", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: lines("The original line"), last_verified: "2026-01-01T00:00:00Z" });
