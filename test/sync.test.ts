@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { judgments, lastActivity } from "../cli/log.ts";
@@ -373,4 +373,314 @@ describe("kb sync", () => {
     expect(b.find("same")).toMatchObject({ trashed: true, body: "edit from B" });
     expect(b.notes().map((n) => n.id)).not.toContain("same");
   });
+
+  for (const second of ["the machine that changed it", "the machine that deleted it"]) {
+    test(`a note that one machine deleted and the other changed goes to the trash with the change, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: "original" });
+      syncNow(a);
+      syncNow(b);
+      putNote(a, { id: "same", body: "edit from A" });
+      expect(kb(b, ["delete", "same"]).code).toBe(0);
+      const [first, last] = second === "the machine that changed it" ? [b, a] : [a, b];
+      expect(syncNow(first).status).toBe("ok");
+      const before = Date.now() - 1000;
+      const result = syncNow(last);
+      expect(result).toMatchObject({ status: "ok", deleted: ["same"] });
+      expect(result.detail).toContain("`kb restore same` brings it back.");
+      expect(sh(last.home, "git", "log", "-1", "--format=%s")).toBe("kb: sync: same deleted on one machine and changed on the other, so in the trash with the change");
+      expect(sh(last.home, "git", "status", "--porcelain")).toBe("");
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes()).toEqual([]);
+        expect(store.find("same")).toMatchObject({ trashed: true, body: "edit from A" });
+        // The 30 days of the trash start at the sync.
+        expect(Date.parse(store.find("same")!.trashed_at!)).toBeGreaterThanOrEqual(before);
+        const items = kb(store, ["status", "--json"]).json.items;
+        expect(items.map((item: { command: string }) => item.command)).toContain("kb restore same");
+      }
+      expect(kb(a, ["restore", "same"]).code).toBe(0);
+      expect(a.find("same")).toMatchObject({ trashed: false, body: "edit from A" });
+      expect(a.find("same")!.deleted_with_edit).toBeUndefined();
+      expect(kb(a, ["status"]).stdout).not.toContain("kb restore same");
+    });
+  }
+
+  test("a note that one machine moved to another scope and rewrote is no delete: the change goes to the new scope", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+    putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B"), last_verified: "2026-03-01T00:00:00Z" });
+    putNote(a, { id: "same", scope: "example/old", body: lines("Fresh text from A"), last_verified: "2026-02-01T00:00:00Z" });
+    syncNow(b);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.notes().map((n) => `${n.scope}/${n.id}`)).toEqual(["example/new/same"]);
+    expect(a.find("same")!.body).toContain("Newer text from B");
+    expect(a.notes({ trashed: true }).map((n) => `${n.scope}/${n.id}`)).toEqual(["example/new/same-conflict"]);
+  });
+
+  test("a change to a deleted note never goes into a new note that git reads as its new name", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    expect(kb(b, ["delete", "same"]).code).toBe(0);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    syncNow(b);
+    expect(syncNow(a)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(a.find("other")!.body).not.toContain("A line that A added.");
+    expect(a.find("same")).toMatchObject({ trashed: true });
+    expect(a.find("same")!.body).toContain("A line that A added.");
+  });
+
+  test("a change to a deleted note never goes into its replacement, when a later commit rewrote the replacement", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    syncNow(a);
+    // The first commit holds the delete and the like note, which git reads as a rename.
+    rmSync(b.find("same")!.path!);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    b.commit("delete and replace", { all: true });
+    // The second leaves so little of the like note that the two ends show no rename.
+    // The last lines stay, so that A's line, added after them, would merge with no conflict.
+    const later = [...lines("Later text").split("\n").slice(0, 32), ...lines("The original line").split("\n").slice(32)];
+    putNote(b, { id: "other", title: "Title of same", body: later.join("\n") });
+    b.commit("rewrite", { all: true });
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(b.find("other")!.body).toBe(later.join("\n"));
+    expect(b.find("same")).toMatchObject({ trashed: true });
+    expect(b.find("same")!.body).toContain("A line that A added.");
+  });
+
+  for (const held of ["only copy", null]) {
+    test(`a sync that cannot write the trash copy changes no file that git lacks, with ${held ? "a file" : "no file"} in its place`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: "original" });
+      syncNow(a);
+      syncNow(b);
+      putNote(a, { id: "same", body: "edited on A" });
+      syncNow(a);
+      expect(kb(b, ["delete", "same"]).code).toBe(0);
+      // Git ignores the place, so it holds the only copy of what is there, and takes no new file.
+      writeFileSync(join(b.home, ".git/info/exclude"), "trash/global/same.md\n");
+      const place = join(b.home, "trash/global/same.md");
+      mkdirSync(join(b.home, "trash/global"), { recursive: true });
+      if (held) writeFileSync(place, held);
+      expect(syncNow(b).status).not.toBe("ok");
+      expect(existsSync(place) ? readFileSync(place, "utf8") : null).toBe(held);
+      expect(sh(b.home, "git", "status", "--porcelain")).toBe("");
+    });
+  }
+
+  /** Two machines that both hold "same" in the trash with the mark of a synced delete. */
+  function markedInTrash(): { a: Store; b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    syncNow(a);
+    expect(kb(b, ["delete", "same"]).code).toBe(0);
+    expect(syncNow(b)).toMatchObject({ deleted: ["same"] });
+    return { a, b };
+  }
+
+  test("the mark of a synced delete stays on the note in the trash, and never goes to a conflict copy", () => {
+    const { a, b } = markedInTrash();
+    const trashedAt = b.find("same")!.trashed_at;
+    // A has not synced since the delete. Its copy is the one verified last, and its confidence line
+    // is next to the lines of the mark, so git cannot merge the two.
+    putNote(a, { id: "same", body: lines("Newer text from A"), confidence: "high", last_verified: "2026-02-01T00:00:00Z" });
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: true, deleted_with_edit: true, trashed_at: trashedAt });
+    expect(a.find("same")!.body).toContain("Newer text from A");
+    expect(a.find("same-conflict")!.deleted_with_edit).toBeUndefined();
+    expect(kb(a, ["status"]).stdout).not.toContain("kb restore same-conflict");
+  });
+
+  test("a restored and rewritten note takes no mark of a synced delete from the other machine's copy", () => {
+    const { a, b } = markedInTrash();
+    syncNow(a);
+    expect(kb(a, ["restore", "same"]).code).toBe(0);
+    putNote(a, { id: "same", body: lines("Rewritten on A") });
+    b.writeNote({ ...b.find("same")!, body: lines("Newer text from B"), last_verified: "2026-02-01T00:00:00Z" }, true);
+    syncNow(b);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: false });
+    expect(a.find("same")!.body).toContain("Newer text from B");
+    expect(a.find("same")!.deleted_with_edit).toBeUndefined();
+  });
+
+  test("a rename into another note that harms no change makes no conflict copy elsewhere", () => {
+    const { a, b } = twoMachines();
+    const body = (first: string, last: string) => [first, ...lines("The original line").split("\n").slice(1, 39), last].join("\n");
+    putNote(a, { id: "same", body: body("first", "last") });
+    putNote(a, { id: "old", body: lines("Words of the old note") });
+    syncNow(a);
+    syncNow(b);
+    // A trashes one note and edits it there. It also replaces a note that B leaves alone.
+    expect(kb(a, ["trash", "same"]).code).toBe(0);
+    a.writeNote({ ...a.find("same")!, body: body("first, from A", "last") }, true);
+    rmSync(a.find("old")!.path!);
+    putNote(a, { id: "new", body: lines("Words of the old note") });
+    a.commit("replace", { all: true });
+    syncNow(a);
+    putNote(b, { id: "same", body: body("first", "last, from B") });
+    const result = syncNow(b);
+    expect(result.status).toBe("ok");
+    expect(result.merged).toBeUndefined();
+    expect(b.find("same")).toMatchObject({ trashed: true, body: body("first, from A", "last, from B") });
+  });
+
+  /** B holds two commits to a note that A changed too, so a sync on B must squash them. */
+  function twoCommitsToSquash(second: string): { a: Store; b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: "original" });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: "edited on A" });
+    syncNow(a);
+    putNote(b, { id: "same", body: "edited on B" });
+    b.commit("first", { all: true });
+    b.writeNote({ ...b.find("same")!, body: second }, false);
+    b.commit("second", { all: true });
+    return { a, b };
+  }
+
+  test("a sync whose squash cannot commit leaves the local commits as they were", () => {
+    const { b } = twoCommitsToSquash("edited on B again");
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    writeFileSync(join(b.home, ".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    expect(syncNow(b).status).toBe("conflict");
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(head);
+  });
+
+  test("a sync whose local commits undo each other still takes the other machine's change", () => {
+    const { a, b } = twoCommitsToSquash("original");
+    expect(syncNow(b).status).toBe("ok");
+    expect(b.find("same")!.body).toBe("edited on A");
+    // Nothing of B is left to send, so no empty commit reaches the remote.
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(sh(a.home, "git", "rev-parse", "HEAD"));
+  });
+
+  /** A deleted "same" it. B moved it to another scope and rewrote it. A has synced. */
+  function deletedAgainstMoved(): { a: Store; b: Store } {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+    syncNow(a);
+    syncNow(b);
+    expect(kb(a, ["delete", "same"]).code).toBe(0);
+    expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+    putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B") });
+    b.commit("rewrite", { all: true });
+    syncNow(a);
+    return { a, b };
+  }
+
+  test("a file in the place of the trash copy is never written over, also after a sync committed it", () => {
+    const { b } = deletedAgainstMoved();
+    const place = join(b.home, "trash/example/new/same.md");
+    mkdirSync(join(b.home, "trash/example/new"), { recursive: true });
+    writeFileSync(place, "only copy");
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain("a file is at");
+    expect(readFileSync(place, "utf8")).toBe("only copy");
+    rmSync(place);
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+  });
+
+  /** A hook that refuses the commit of a trash move, and no other. Returns its path. */
+  function refuseTrashCommit(store: Store, first = ":"): string {
+    const hook = join(store.home, ".git/hooks/commit-msg");
+    writeFileSync(hook, `#!/bin/sh\ngrep -q "so in the trash" "$1" || exit 0\n${first}\nexit 1\n`, { mode: 0o755 });
+    return hook;
+  }
+
+  test("a trash move that cannot commit gives a plain error, with no steps that would bring the note back", () => {
+    const { b } = deletedAgainstMoved();
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    const hook = refuseTrashCommit(b);
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain("could not commit the trash move");
+    expect(result.detail).not.toContain("rebase");
+    expect(sh(b.home, "git", "rev-parse", "HEAD")).toBe(head);
+    rmSync(hook);
+    expect(syncNow(b)).toMatchObject({ status: "ok", deleted: ["same"] });
+  });
+
+  test("a rebase that cannot be taken back after a failed trash move is named, with the command that does it", () => {
+    const { a, b } = deletedAgainstMoved();
+    putNote(a, { id: "bystander" });
+    syncNow(a);
+    const head = sh(b.home, "git", "rev-parse", "HEAD");
+    // The hook changes a file that the rebase brought, so git refuses to reset over it.
+    refuseTrashCommit(b, "echo more >> notes/global/bystander.md");
+    const result = syncNow(b);
+    expect(result.status).toBe("error");
+    expect(result.detail).toContain(`reset --keep ${head.trim()}`);
+  });
+
+  test("the rename check sees as many renames as the rebase, whatever git's rename limit for a diff is", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line") });
+    putNote(a, { id: "spare", body: lines("Words of the spare note") });
+    syncNow(a);
+    syncNow(b);
+    // Above the limit, git looks for no rename of a changed file. The merge of a rebase has its own limit.
+    sh(a.home, "git", "config", "diff.renameLimit", "1");
+    sh(a.home, "git", "config", "merge.renameLimit", "7000");
+    putNote(a, { id: "same", body: `${lines("The original line")}\nA line that A added.` });
+    rmSync(b.find("same")!.path!);
+    rmSync(b.find("spare")!.path!);
+    putNote(b, { id: "other", title: "Title of same", body: lines("The original line") });
+    putNote(b, { id: "extra", title: "Title of spare", body: lines("Words of the spare note") });
+    syncNow(b);
+    expect(syncNow(a)).toMatchObject({ status: "ok", deleted: ["same"] });
+    expect(a.find("other")!.body).not.toContain("A line that A added.");
+  });
+
+  test("a note that one machine restored while the other emptied the trash stays restored", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: "original" });
+    expect(kb(a, ["trash", "same"]).code).toBe(0);
+    syncNow(a);
+    syncNow(b);
+    expect(kb(b, ["empty-trash"]).code).toBe(0);
+    syncNow(b);
+    expect(kb(a, ["restore", "same"]).code).toBe(0);
+    expect(syncNow(a).status).toBe("ok");
+    expect(a.find("same")).toMatchObject({ trashed: false, body: "original" });
+  });
+
+  const orders = ["the machine that moved it", "the machine that deleted it"];
+  for (const second of orders) {
+    test(`a deleted note that the other machine moved to another scope and rewrote does not come back, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", scope: "example/old", body: lines("The original line") });
+      syncNow(a);
+      syncNow(b);
+      expect(kb(a, ["delete", "same"]).code).toBe(0);
+      expect(kb(b, ["scope", "move", "example/old", "example/new"]).code).toBe(0);
+      putNote(b, { id: "same", scope: "example/new", body: lines("Newer text from B") });
+      const [first, last] = second === orders[0] ? [a, b] : [b, a];
+      expect(syncNow(first).status).toBe("ok");
+      expect(syncNow(last)).toMatchObject({ status: "ok", deleted: ["same"] });
+      expect(sh(last.home, "git", "status", "--porcelain")).toBe("");
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes()).toEqual([]);
+        expect(store.find("same")).toMatchObject({ scope: "example/new", trashed: true, deleted_with_edit: true });
+        expect(store.find("same")!.body).toContain("Newer text from B");
+        expect(kb(store, ["status"]).stdout).toContain("kb restore same");
+      }
+    });
+  }
 });
