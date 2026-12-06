@@ -46,6 +46,11 @@ export interface Note {
    */
   conflict_of?: string;
   /**
+   * True for a note that one machine deleted and another changed: a sync put it in the trash with
+   * the change. `kb status` names it while it is there. A move out of the trash removes the mark.
+   */
+  deleted_with_edit?: true;
+  /**
    * True for a note that no person read first: kb wrote it by itself, in a save that the agent
    * started or in a recovery. It is in no session-start index. It loads only at its trigger or
    * anchored file, and in a search. A `helped` verdict or `kb verify` confirms it, and the field goes.
@@ -174,6 +179,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   need(raw.promoted_to === undefined || isString(raw.promoted_to), "promoted_to: must be a file name");
   need(raw.promoted_rule === undefined || isStringArray(raw.promoted_rule), "promoted_rule: must be a list of lines");
   need(raw.conflict_of === undefined || isString(raw.conflict_of), "conflict_of: must be an id");
+  need(raw.deleted_with_edit === undefined || typeof raw.deleted_with_edit === "boolean", "deleted_with_edit: must be true or false");
   need(raw.verified_at_commit === undefined || isString(raw.verified_at_commit), "verified_at_commit: must be a commit");
   need(raw.unconfirmed === undefined || typeof raw.unconfirmed === "boolean", "unconfirmed: must be true or false");
   need(raw.unconfirmed_by === undefined || isString(raw.unconfirmed_by), "unconfirmed_by: must be a session id");
@@ -217,6 +223,7 @@ export function validateNote(raw: Record<string, unknown>): Note {
   if (raw.supersedes !== undefined && (raw.supersedes as string[]).length > 0) note.supersedes = raw.supersedes as string[];
   if (trashedAt) note.trashed_at = trashedAt;
   if (raw.conflict_of !== undefined) note.conflict_of = raw.conflict_of as string;
+  if (raw.deleted_with_edit === true) note.deleted_with_edit = true;
   if (raw.unconfirmed === true) {
     note.unconfirmed = true;
     if (raw.unconfirmed_by !== undefined) note.unconfirmed_by = raw.unconfirmed_by as string;
@@ -319,5 +326,6 @@ export function serializeNote(note: Note): string {
   if (note.supersedes?.length) lines.push(frontLine("supersedes", note.supersedes));
   if (note.trashed_at) lines.push(frontLine("trashed_at", note.trashed_at, true));
   if (note.conflict_of) lines.push(frontLine("conflict_of", note.conflict_of));
+  if (note.deleted_with_edit) lines.push("deleted_with_edit: true");
   return `---\n${lines.join("\n")}\n---\n${note.body.trim()}\n`;
 }

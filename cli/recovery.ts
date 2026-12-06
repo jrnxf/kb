@@ -505,7 +505,7 @@ export function runFence(store: Store, mark: UnsavedSession | null): string {
  * The fields of a note that say when or how it was checked. Only kb sets them, so a write of an
  * automatic run drops them from its input: its time is the end of the session (runFence).
  */
-export const CHECK_FIELDS = ["created", "last_verified", "verified_at_commit", "anchor_hashes", "confidence", "trashed_at", "conflict_of", "unconfirmed", "unconfirmed_by"] as const;
+export const CHECK_FIELDS = ["created", "last_verified", "verified_at_commit", "anchor_hashes", "confidence", "trashed_at", "conflict_of", "deleted_with_edit", "unconfirmed", "unconfirmed_by"] as const;
 
 /** Failed too often: kb does not try it again by itself. /kb:recover still can. */
 export const givenUp = (store: Store, mark: MarkKey, now = Date.now()) => (readAttempts(store, mark)?.attempts ?? 0) >= MAX_ATTEMPTS && !inProgress(store, mark.session, now);

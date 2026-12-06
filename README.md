@@ -166,18 +166,29 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   names the files. A global rule goes into the global file, which `globalInstructions` in
   `local.json` names (`~/.claude/CLAUDE.md`). kb writes the file at the end of its links, so
   a dotfiles repo that links it gets the change. A
-  repo rule goes into the repo's `CLAUDE.md` or `AGENTS.md` after you say yes. Nothing is
-  committed for you.
+  repo rule goes into the repo's `CLAUDE.md`, `.claude/CLAUDE.md` or `AGENTS.md`: the first that
+  exists, or the one that file only imports. An audit moves rules into the same file. The agent
+  writes a rule you typed as lasting guidance at once, with no question, and says one line, such as
+  `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. The line says when git ignores or
+  does not track the file, and names the checkout in a linked worktree. The skills write no rule
+  through a file that links out of the repo, but an audit Apply still writes through such a link.
+  A rule that the file holds already is not written again. kb never commits or stages the file.
+  Only the agent that wrote the rule leaves it out of its own later commits, because that guard is
+  skill text in its context. After a /clear, a new session or a compaction, nothing tells the
+  agent, so a later session can sweep the file in with `git add -A`. Check `git diff` before you
+  commit. A repo rule that `/kb:save` finds in auto memory is old, so it waits for your yes.
 - **One line, and `kb status` for the rest.** Hook output reaches the agent only, so kb never asks
   the agent for a sentence in its first reply. A session start gives the agent facts, and the
   work that only you can do is recorded as an item. A new session (a first start or a /clear)
   gets at most one line about kb, for example `kb: 2 things wait for you (kb status)`. The agent
-  may pass that one line on, and nothing more. The part that waits for you comes at most once
-  per day and checkout (a link to a directory is that directory). The part that kb did by itself
-  comes at every new session, once: each start takes the log from the end of the last start of
-  the same checkout, so two starts never count one action, and a start in another checkout
-  leaves the window alone. The first start of a checkout counts what kb did in the last week.
-  A start counts an action for good only when its output is written.
+  may pass that one line on, and add nothing to it. The check of old open work (the next item) is
+  the one exception: it is a second line, and the agent says what it did with that note. The part
+  that waits for you comes at most once per day and checkout (a link to a directory is that
+  directory). The part that kb did by itself comes at every new session, once: each start takes
+  the log from the end of the last start of the same checkout, so two starts never count one
+  action, and a start in another checkout leaves the window alone. The first start of a checkout
+  counts what kb did in the last week. A start counts an action for good only when its output is
+  written.
   A start that was killed first, that had no time left to wait for the lock (the hook has 5
   seconds), or whose line had no room for the action, gives it back, and the next start of the
   checkout counts it. A headless run, a subagent, a resume, a compaction and a fork get no
@@ -195,6 +206,22 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
   moved from (`kb scope move`), and a moved note whose rule is not in its instruction file (see
   "Notes"). One item kind is one entry in `KINDS` in `hooks/status.ts`.
+- **The agent checks old open work.** Open work is closed only when a session sees that it is
+  done. So a new session (a first start or a /clear) that a person watches gets one more line when
+  an open-work note of the repo had no check for more than 14 days. Outside any repo, it is the
+  global open work. The line names the oldest such note. The agent checks it with git and `gh`,
+  then runs `kb verify`, updates its `Next:` line with `kb add`, or moves it to the trash with
+  `kb trash --auto`, which `kb status` lists with its `kb restore` undo. The line says what done
+  means: its PR merged or closed and no step of `Next:` is left. An open PR, an unmerged branch or
+  a failing check is not done. The agent says what it did in one line. The hook itself runs no git
+  and no `gh`. A note that was handed out is not handed out again on that machine for 7 days. A
+  note that no person read is not handed out. A headless run, a subagent, a resume, a compaction
+  and a fork get no such line, and neither does a recovery run or an audit agent of kb. In T3
+  Code, only a thread that you start gets it. A thread that an agent made (a delegate, a subagent,
+  a thread started over MCP) gets none: kb reads `T3CODE_THREAD_ID`, and the id of such a thread
+  starts with `mcp:` or `thread:`. This depends on the format of T3's ids. One limit is accepted:
+  a `claude -p` that runs with your user settings from a thread of yours can still get the line,
+  because its entrypoint stays `t3-code`.
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
@@ -205,7 +232,10 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   argument `auto` once per breakpoint: when a task landed or the context is large, and the session
   learned something. Not while it waits on CI or a review, and not after a save with nothing since.
   After a compaction with no save since, the session start tells it to save from the summary. It
-  then says one line, such as `kb: saved 2 notes, updated 1`. A headless run and a subagent do not
+  then says one line, such as `kb: saved 2 notes, updated 1`. It also writes a repo rule that you
+  stated and that is not in the repo's file yet, and the same line says so. It only adds lines: a
+  rule that would change a line of the file is named, not written. A rule for the global
+  file waits for a save that you type. A headless run and a subagent do not
   get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
   No person read a note that `kb add --auto` wrote, so kb marks it `unconfirmed: true` in its front
@@ -343,8 +373,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     and cost. Two runs on Opus over a repo with 4 notes took 24 s and 31 s and cost $0.22 and $0.21.
 - **Rules move to an instruction file.** A rule you stated belongs where every session loads it
   whole. The audit card offers to move it: a repo audit moves a repo rule to the repo's `CLAUDE.md`
-  (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, and it creates
-  `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
+  (or `.claude/CLAUDE.md`, then `AGENTS.md`, when the repo keeps its rules there, or the file that
+  one only imports, and it creates `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
   adds. Apply writes the file and does not commit it. This is the only write `kb` makes inside a
   repo. A moved note is no longer injected.
 - **A missed checkpoint is recovered by itself.** Nothing can run before a session ends, but the
@@ -504,6 +534,10 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   clears it on its own: `trashDays` does not apply to it. Compare the two with `kb show`, bring what
   the copy adds into the note, then `kb delete <id>-conflict`. `kb restore` makes it a note. A note
   that one machine trashed and the other changed goes to the trash with the change.
+- **A delete stays a delete.** When one machine deletes a note (`kb delete`, or a trash that cleared)
+  and the other changed it or moved it to another scope, the sync puts the note in the trash with the
+  change. `kb status` lists it, and `kb restore <id>` brings it back. The trash clears it after
+  `trashDays`. A note that one machine restored while the other emptied the trash stays restored.
 
   Any other conflict, such as `kb.config.json` changed on two machines, stops the sync. `kb sync`
   names each file and exits with 1 (`"ok": false` with `--json`), the store keeps its own copy,
@@ -772,7 +806,9 @@ only to sync the store with its git remote. This is what it touches:
   rule. The audit page's Apply writes rules
   into instruction files: the repo's `CLAUDE.md` or `AGENTS.md` (it creates `CLAUDE.md` when
   the repo has none), or the global file. `kb audit undo` takes those rules out again, and removes
-  a file the Apply created when nothing else is in it. `/kb:save` edits instruction files too, and removes auto
+  a file the Apply created when nothing else is in it. `/kb:note` and `/kb:save` edit instruction files too,
+  with no question for a rule you typed in the session. A repo rule from auto memory waits for your
+  yes. `/kb:save` removes auto
   memory files after a private copy (see Install). `kb-transcript` writes what an unsaved session
   said to a private file in `.state/recover/`. kb commits nothing to your repo.
 - **It syncs** the store only, and only when the store has a git remote and `sync` is on: notes,
@@ -825,7 +861,7 @@ Then two settings in `~/.claude/settings.json`:
 ```json
 {
   "autoMemoryEnabled": false,
-  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)"] }
+  "permissions": { "allow": ["Bash(kb help)", "Bash(kb show *)", "Bash(kb search *)", "Bash(kb add *)", "Bash(kb verify *)", "Bash(kb trash --auto *)"] }
 }
 ```
 
@@ -836,8 +872,9 @@ Then two settings in `~/.claude/settings.json`:
   read in `.state/memory-backup/<day>/` of the store, and the report says where. A copy goes with the trash:
   the next kb command clears the copies that are older than `trashDays` (30). `scripts/move-auto-memory.sh` also saves every memory folder to a tar file
   that only you can read.
-- The allow rules let the agent read and save notes with no question. The session start and the
-  hooks tell it to run these commands. The skills allow their own commands. Without the rules, the
+- The allow rules let the agent read, save and check notes with no question. The session start and the
+  hooks tell it to run these commands. `kb trash --auto` moves a note to the trash only, and
+  `kb restore` takes it back. The skills allow their own commands. Without the rules, the
   default permission mode asks before each one.
 
 With auto-update on for the marketplace, each machine follows the default branch. The plugin
