@@ -1,6 +1,7 @@
 // Sync between machines through the store's git remote. Never blocks a session.
 
-import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { idsWithHistory, rollUp } from "./log.ts";
 import { type Note, parseNote, serializeNote } from "./note.ts";
@@ -14,6 +15,8 @@ export interface SyncResult {
   merged?: MergedNote[];
   /** The notes that one machine deleted and the other changed, which this sync put in the trash. */
   deleted?: string[];
+  /** The notes that two machines changed in ways that do not overlap, which this sync merged into one note. */
+  combined?: string[];
   /** The files that two machines changed, which kb could not merge. */
   files?: string[];
 }
@@ -97,6 +100,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
     store.commit("kb: sync", { all: true });
     const merged: MergedNote[] = [];
     const deleted: string[] = [];
+    const combined: string[] = [];
     const fail = (status: "conflict" | "error", detail: string): SyncResult => {
       writeFileSync(store.syncErrorPath(), `${detail}\n`);
       return { status, detail };
@@ -123,6 +127,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
       }
       merged.push(...rebase.merged);
       deleted.push(...rebase.deleted);
+      combined.push(...rebase.combined);
     } else if (hasRemoteBranch) {
       return fail("error", `the store has no commit yet but the remote has. Move ${short(store)} away, clone the remote to it, then run \`kb sync\`.`);
     }
@@ -135,12 +140,13 @@ function syncLocked(store: Store, now: Date): SyncResult {
     // Notes may have arrived from another machine, so rebuild the generated files.
     store.writeIndex();
     clearStaleCache(store);
-    const lines = [...merged.map((m) => mergedLine(m.id, m.copy, m.kept)), ...deleted.map(deletedLine)];
+    const lines = [...merged.map((m) => mergedLine(m.id, m.copy, m.kept)), ...deleted.map(deletedLine), ...combined.map(combinedLine)];
     return {
       status: "ok",
       detail: lines.length > 0 ? `the store matches the remote. ${lines.join(" ")}` : "the store matches the remote",
       ...(merged.length > 0 ? { merged } : {}),
       ...(deleted.length > 0 ? { deleted } : {}),
+      ...(combined.length > 0 ? { combined } : {}),
     };
   } finally {
     touch(store.statePath("sync-last"));
@@ -165,6 +171,8 @@ function conflictDetail(store: Store, remote: string, branch: string, files: str
 /** The line for a note that a sync merged. It names the copy in the trash, which stays there until someone acts. */
 const mergedLine = (id: string, copy: string, kept?: MergedNote["kept"]) =>
   `Two machines changed ${id}: kb kept the copy verified last${kept ? ` (from ${kept})` : ""} and put the other in the trash as ${copy}. Compare them with \`kb show ${id}\` and \`kb show ${copy}\`, then bring what the copy adds into ${id} and \`kb delete ${copy}\`.`;
+
+const combinedLine = (id: string) => `Two machines changed ${id} in ways that do not overlap: kb merged both changes of ${id} into one note.`;
 
 const deletedLine = (id: string) => `One machine deleted ${id} and the other changed it: it is in the trash with the change. \`kb restore ${id}\` brings it back.`;
 
@@ -201,6 +209,8 @@ interface Plan {
   localWins: boolean;
   /** One side deleted the note and the other changed it. */
   deleted?: true;
+  /** Both sides changed the note, in ways that do not overlap, and `kept` holds both changes. */
+  combined?: true;
 }
 
 /**
@@ -210,7 +220,14 @@ interface Plan {
  * names what conflicts. Several local commits that changed one note conflict once for each, so on
  * the first conflict they replay as one commit, and the note gets one decision and one copy.
  */
-type Rebased = { merged: MergedNote[]; deleted: string[] } | { files: string[] } | { blocked: string } | { error: string };
+/** What a finished rebase did to the notes that two machines changed. */
+interface Done {
+  merged: MergedNote[];
+  deleted: string[];
+  combined: string[];
+}
+
+type Rebased = Done | { files: string[] } | { blocked: string } | { error: string };
 
 function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const before = run(store, "rev-parse", "HEAD").out;
@@ -234,18 +251,18 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   };
   // A delete and a move to another scope can replay with no conflict, and the note is then live
   // again under the new scope. The delete stays: the note goes to the trash, in a commit of its own.
-  const finish = (merged: MergedNote[], deleted: string[]): Rebased => {
+  const finish = (done: Done): Rebased => {
     const live = moves.flatMap((path) => {
       const note = readNote(join(store.home, path));
       return note ? [{ path, note }] : [];
     });
-    if (live.length === 0) return { merged, deleted };
+    if (live.length === 0) return done;
     const paths = live.flatMap(({ path }) => [path, counterpart(path)]);
     const ids = live.map(({ note }) => note.id);
-    const done =
+    const moved =
       live.every(({ path, note }) => "copy" in (apply(store, deletePlan(path, note, now, false), now, new Set(), made) ?? {})) &&
       run(store, ...identity(store), "commit", "-q", "-m", deletedSubject(ids), "--", ...paths).ok;
-    if (done) return { merged, deleted: [...deleted, ...ids] };
+    if (moved) return { ...done, deleted: [...done.deleted, ...ids] };
     // A live note must not reach the remote: take the rebase back.
     run(store, "reset", "-q", "--", ...paths);
     run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
@@ -266,7 +283,7 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const renames = harms(base, "HEAD") ? ["-X", "no-renames"] : [];
   for (;;) {
     const step = run(store, "rebase", "-q", "--autostash", ...renames, upstream);
-    if (step.ok) return finish([], []);
+    if (step.ok) return finish({ merged: [], deleted: [], combined: [] });
     const files = run(store, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
     if (files.length === 0) {
       undo();
@@ -287,6 +304,7 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
     }
     const merged: MergedNote[] = [];
     const deleted: string[] = [];
+    const combined: string[] = [];
     for (const plan of plans as Plan[]) {
       const applied = apply(store, plan, now, taken, made);
       if (!applied || "blocked" in applied) {
@@ -296,14 +314,15 @@ function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
       const { copy } = applied;
       if (copy) merged.push({ id: plan.kept.id, copy, kept: plan.localWins ? "this machine" : "the remote" });
       if (plan.deleted) deleted.push(plan.kept.id);
+      if (plan.combined) combined.push(plan.kept.id);
     }
     if (!run(store, "rebase", "--continue").ok) {
       undo();
       return { files: [] };
     }
     // The one local commit is the replayed one now (several were squashed). Its message says what the sync did.
-    if (deleted.length > 0) sayDeleted(store, deleted);
-    return finish(merged, deleted);
+    if (deleted.length + combined.length > 0) saySync(store, deleted, combined);
+    return finish({ merged, deleted, combined });
   }
 }
 
@@ -366,12 +385,21 @@ const deletePlan = (path: string, note: Note, now: Date, localWins: boolean): Pl
   deleted: true,
 });
 
-const deletedSubject = (ids: string[]) => `kb: sync: ${ids.join(" ")} deleted on one machine and changed on the other, so in the trash with the change`;
+/** The subject of a sync commit that put notes in the trash with a change, or merged the changes of two machines. */
+const syncSubject = (deleted: string[], combined: string[]) => {
+  const parts = [
+    ...(deleted.length > 0 ? [`${deleted.join(" ")} deleted on one machine and changed on the other, so in the trash with the change`] : []),
+    ...(combined.length > 0 ? [`merged both changes of ${combined.join(" ")}`] : []),
+  ];
+  return `kb: sync: ${parts.join(", and ")}`;
+};
 
-/** Put what happened to the deleted notes first in the message of the last commit. */
-function sayDeleted(store: Store, ids: string[]): void {
+const deletedSubject = (ids: string[]) => syncSubject(ids, []);
+
+/** Put what happened to the notes first in the message of the last commit. */
+function saySync(store: Store, deleted: string[], combined: string[]): void {
   const before = run(store, "log", "-1", "--format=%B").out;
-  run(store, ...identity(store), "commit", "--amend", "--only", "-q", "-m", deletedSubject(ids), "-m", before);
+  run(store, ...identity(store), "commit", "--amend", "--only", "-q", "-m", syncSubject(deleted, combined), "-m", before);
 }
 
 /** A machine with no git identity still keeps its history. */
@@ -405,6 +433,23 @@ function stage(store: Store, n: 1 | 2 | 3, file: string): Note | null {
   }
 }
 
+/**
+ * The note that both sides of a conflict started from. Git has it as stage 1, unless it did not pair
+ * a move to or from the trash with the file (one side rewrote most of the note). Then the base is the
+ * note in its other place, in the commit before the one that the rebase replays.
+ */
+function baseOf(store: Store, file: string): Note | null {
+  const staged = stage(store, 1, file);
+  if (staged) return staged;
+  const shown = run(store, "show", `REBASE_HEAD^:${counterpart(file)}`);
+  if (!shown.ok) return null;
+  try {
+    return parseNote(`${shown.out}\n`);
+  } catch {
+    return null;
+  }
+}
+
 /** The note without the fields that belong to its place in the trash: its time there and the mark of a synced delete. */
 const outOfTrash = (note: Note): Note => {
   const { trashed_at: _at, deleted_with_edit: _mark, ...rest } = note;
@@ -413,9 +458,96 @@ const outOfTrash = (note: Note): Note => {
 
 /** A note that stays in the trash keeps the mark of a synced delete, and its time there, whichever copy wins. */
 const keepMark = (kept: Note, ...sides: Note[]): Note => {
-  const marked = sides.find((side) => side.deleted_with_edit);
+  // Of two marked sides, the later time: it must not depend on which machine looks.
+  const marked = sides.filter((side) => side.deleted_with_edit).sort((a, b) => (b.trashed_at ?? "").localeCompare(a.trashed_at ?? ""))[0];
   return marked ? { ...kept, trashed_at: marked.trashed_at, deleted_with_edit: true } : kept;
 };
+
+/** A value as text, with the keys of every object in order: two values with the same content give the same text. */
+const canon = (value: unknown): string =>
+  JSON.stringify(value, (_key, each) => (each !== null && typeof each === "object" && !Array.isArray(each) ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => a.localeCompare(b))) : each)) ?? "";
+
+/** What a note says: every field except those that a check, a confirmation or the trash writes. */
+const wording = (note: Record<string, unknown>): string => {
+  const { unconfirmed: _u, unconfirmed_by: _b, last_verified: _l, verified_at_commit: _c, anchor_hashes: _h, trashed_at: _t, deleted_with_edit: _d, conflict_of: _o, ...rest } = note;
+  return canon(rest);
+};
+
+/** The fields that one check of a note writes together: a later check replaces all of them. */
+const CHECK_FIELDS = ["last_verified", "verified_at_commit", "anchor_hashes"] as const;
+
+/**
+ * Merge two changes of a note against the note they both started from. A field that one side
+ * changed takes that side's value. Where both changed the check fields, the later check wins, all
+ * of them together. Where both changed `trashed_at`, the later time wins: the note stays in the trash
+ * longer, and a note that one machine trashed late is not cleared early. The body is merged as
+ * text. Null when both changed one field to two values that no rule settles, or both changed one
+ * place of the body: then the caller keeps both copies. The result never depends on which side is
+ * the remote, because both machines must write the same file.
+ */
+function mergeNotes(base: Note, one: Note, two: Note): Note | null {
+  const [first, second] = canon(one) <= canon(two) ? [one, two] : [two, one];
+  const [was, x, y] = [base, first, second] as unknown as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown>];
+  const result: Record<string, unknown> = {};
+  // The later of two times. A missing time is the earliest.
+  const later = (p: unknown, q: unknown) => ((typeof p === "string" ? p : "") >= (typeof q === "string" ? q : "") ? p : q);
+  // The value of a field that one side changed, or that both changed to one value. Not found when both differ.
+  const settled = (key: string): { value: unknown } | null => {
+    if (canon(x[key]) === canon(y[key]) || canon(y[key]) === canon(was[key])) return { value: x[key] };
+    if (canon(x[key]) === canon(was[key])) return { value: y[key] };
+    return null;
+  };
+  for (const key of new Set([...Object.keys(was), ...Object.keys(x), ...Object.keys(y)])) {
+    if (key === "body" || (CHECK_FIELDS as readonly string[]).includes(key)) continue;
+    const one = settled(key);
+    if (one) result[key] = one.value;
+    else if (key === "trashed_at") result[key] = later(x[key], y[key]);
+    else return null;
+  }
+  // The check fields move as one: the later last_verified brings its commit and its hashes.
+  const check = (note: Record<string, unknown>) => canon(CHECK_FIELDS.map((key) => note[key]));
+  let checked: Record<string, unknown> | null = null;
+  if (check(x) === check(y) || check(y) === check(was)) checked = x;
+  else if (check(x) === check(was)) checked = y;
+  else if (x.last_verified !== y.last_verified) checked = later(x.last_verified, y.last_verified) === x.last_verified ? x : y;
+  if (!checked) return null;
+  for (const key of CHECK_FIELDS) result[key] = checked[key];
+  const text = settleBody(base.body, first.body, second.body);
+  if (text === null) return null;
+  result.body = text;
+  // One machine confirmed the note, and the other changed what it says. Nobody read that change, so the note stays unconfirmed.
+  if (was.unconfirmed && !result.unconfirmed) {
+    const unread = [x, y].find((side) => side.unconfirmed && wording(side) !== wording(was));
+    if (unread) {
+      result.unconfirmed = true;
+      result.unconfirmed_by = unread.unconfirmed_by;
+    }
+  }
+  // A hash is only for an anchor that the note has.
+  const hashes = result.anchor_hashes as Record<string, string> | undefined;
+  if (hashes) result.anchor_hashes = Object.fromEntries(Object.entries(hashes).filter(([path]) => (result.anchors as string[]).includes(path)));
+  return Object.fromEntries(Object.entries(result).filter(([, value]) => value !== undefined)) as unknown as Note;
+}
+
+/** The merge of two changes of a text, line by line. Null when both changed one place. */
+function settleBody(base: string, one: string, two: string): string | null {
+  if (one === two || two === base) return one;
+  if (one === base) return two;
+  const dir = mkdtempSync(join(tmpdir(), "kb-merge-"));
+  try {
+    const paths = [one, base, two].map((text, i) => {
+      const path = join(dir, String(i));
+      writeFileSync(path, `${text}\n`);
+      return path;
+    });
+    const merge = Bun.spawnSync(["git", "merge-file", "-p", ...paths], { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
+    return merge.exitCode === 0 ? merge.stdout.toString().trim() : null;
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 /** What a note says, without where it is: a move to or from the trash or to another scope changes only that. */
 const content = (note: Note) => JSON.stringify({ ...outOfTrash(note), scope: "" });
@@ -444,6 +576,10 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
   };
   if (remote && local) {
     if (remote.id !== local.id) return null;
+    // Both changed the note, and git could not tell where one change ends. The base says what each side changed.
+    const base = baseOf(store, file);
+    const both = base && mergeNotes(base, remote, local);
+    if (both) return { keptPath: file, kept: file.startsWith("trash/") ? both : outOfTrash(both), other: null, localWins: false, combined: true };
     const winner = decide(remote, local);
     return { keptPath: file, ...winner, kept: file.startsWith("trash/") ? keepMark(winner.kept, remote, local) : outOfTrash(winner.kept) };
   }
