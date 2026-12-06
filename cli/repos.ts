@@ -1,7 +1,7 @@
 // Where each repo is checked out, so the page can start an audit for a repo with no session open.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { mainCheckout } from "./scope.ts";
 import { type Store, writeAtomic } from "./store.ts";
 
@@ -25,6 +25,30 @@ function worktreeOf(root: string, main: string): boolean {
     return gitDir !== undefined && realpathSync(resolve(root, gitDir, "..", "..")) === join(main, ".git");
   } catch {
     return false; // a main checkout, where `.git` is a folder, or a git dir that is gone
+  }
+}
+
+/**
+ * `root`, the main checkout and every linked worktree of its repo, as git's own files name them,
+ * with no git call. Only `root` when it is in no repo, or has no linked worktree.
+ */
+export function checkoutsOnDisk(root: string): string[] {
+  try {
+    const dot = join(root, ".git");
+    const gitDir = statSync(dot).isDirectory() ? dot : resolve(root, /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))![1]!);
+    const common = existsSync(join(gitDir, "commondir")) ? resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()) : gitDir;
+    // An entry with no gitdir file, as a prune leaves it, costs only itself.
+    const linked = readdirSync(join(common, "worktrees")).flatMap((name) => {
+      const dir = join(common, "worktrees", name);
+      try {
+        return [dirname(resolve(dir, readFileSync(join(dir, "gitdir"), "utf8").replace(/\r?\n$/, "")))];
+      } catch {
+        return [];
+      }
+    });
+    return [...new Set([root, ...(basename(common) === ".git" ? [dirname(common)] : []), ...linked])];
+  } catch {
+    return [root];
   }
 }
 

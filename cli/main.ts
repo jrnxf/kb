@@ -203,6 +203,7 @@ kb add reads: {"title", "kind", "body", "scope"?, "id"?, "anchors"?, "triggers"?
   drops the time and check fields it passes (last_verified, verified_at_commit and the like). Its
   update must change the content of the note (title, body, kind, anchors, triggers, promoted_to
   or supersedes).
+  An update with "promoted_to": null ends the mark of a moved note, so sessions get it again.
   Without "id", a note with the same title in the same scope
   is not overwritten: the result is {"status": "exists", "id"}.
   Without "id", kb also compares the words of the new note with the notes of its scope and the

@@ -15,9 +15,9 @@ import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } f
 import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
-import { repoRoot } from "./repos.ts";
+import { checkoutsOnDisk, repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, type StoredNote, git, tilde, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -295,14 +295,21 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
     }
   }
   // The name of a note is looked up in each folder that can hold an instruction file: next to this file, at the global
-  // file, in the checkout of the audit, in the checkout of each marked note, and in the linked worktrees of each. A newer
+  // file, in the checkout of the audit, in the checkout of each marked note, and in the linked worktrees of each, which kb reads from git's own files, so no git call can hang under the store lock. A newer
   // audit or the record of a repo may name another checkout than the one of a move. The name counts when it is this
   // file there: through a link, or in another case on a file system that ignores case.
   const checkouts = new Set([dirname(rules.path), root, ...marked.map((note) => repoRoot(store, note.scope))]);
-  const roots = [...checkouts].flatMap((checkout) => (checkout ? worktreesOf(checkout) : []));
+  const roots = [...checkouts].flatMap((checkout) => (checkout ? checkoutsOnDisk(checkout) : []));
   const folders = [...new Set([dirname(rules.path), dirname(tilde(store.config().globalInstructions)), ...roots.flatMap((root) => [root, join(root, ".claude")])])];
   const names = [basename(rules.name), basename(rules.path)];
-  const isThisFile = (name: string) => names.includes(name) || folders.some((folder) => sameFile(join(folder, name), rules.path));
+  // Read before any write. Many notes name the same file, so each name is looked up once.
+  const target = fileIdentity(rules.path);
+  const looked = new Map<string, boolean>();
+  const isThisFile = (name: string) => {
+    let is = looked.get(name);
+    if (is === undefined) looked.set(name, (is = names.includes(name) || (target !== undefined && folders.some((folder) => fileIdentity(join(folder, name)) === target))));
+    return is;
+  };
   const here = (note: StoredNote) => files.get(note.id)?.has(rules.path) ?? isThisFile(note.promoted_to!);
   const needs: Need[] = marked.filter((note) => note.promoted_rule && here(note)).map((note) => ({ id: note.id, lines: note.promoted_rule! }));
   const holds = (splice: Splice) => (splice.notes ?? []).filter((id) => promoted.has(id));
@@ -324,22 +331,14 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
   return { report: { file: rules.name, removed, gone, kept: blocked.length, ...(waiting > 0 ? { waiting } : {}), ...(named.length > 0 ? { held: named } : {}) }, stayed };
 }
 
-/** True when both paths are one file, through every link. A path with no file is no file. */
-function sameFile(one: string, other: string): boolean {
+/** The same for two paths that are one file, through every link. Undefined for a path with no file. */
+function fileIdentity(path: string): string | undefined {
   try {
-    const a = statSync(one, { bigint: true });
-    const b = statSync(other, { bigint: true });
-    return a.dev === b.dev && a.ino === b.ino;
+    const { dev, ino } = statSync(path, { bigint: true });
+    return `${dev}:${ino}`;
   } catch {
-    return false;
+    return undefined;
   }
-}
-
-/** `root` and, when it is in a git repo, the main checkout and every linked worktree of that repo. */
-function worktreesOf(root: string): string[] {
-  const listed = git(root, "worktree", "list", "--porcelain");
-  const lines = listed.ok ? listed.out.split("\n") : [];
-  return [root, ...lines.filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))];
 }
 
 /** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
