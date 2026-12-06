@@ -2,10 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { LAUNCH_LOCK } from "../cli/audit-run.ts";
 import { type Served, linkToRunning, pagePolicy, serve } from "../cli/serve.ts";
 import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import type { RepoInfo } from "../cli/scope.ts";
-import { Store } from "../cli/store.ts";
+import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { moveNotes, updateNote } from "../cli/write.ts";
 import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempStore, watchPolicy } from "./helpers.ts";
 
@@ -395,6 +396,23 @@ describe("kb serve", () => {
     } finally {
       one.stop();
       two.stop();
+    }
+  });
+
+  // The start holds one lock for the whole store. A page request that waits for it hangs the page.
+  test("a start of an audit while another start holds the lock answers 409 at once", async () => {
+    const store = tempStore();
+    const { call } = start(store);
+    const lock = store.statePath(LAUNCH_LOCK);
+    const token = takeLock(lock)!;
+    try {
+      const began = performance.now();
+      const answer = await call("POST", "/api/audit/start", { scope: "global" });
+      expect(performance.now() - began).toBeLessThan(1000);
+      expect(answer.status).toBe(409);
+      expect(answer.json.error).toBe("an audit is already starting");
+    } finally {
+      dropLock(lock, token);
     }
   });
 

@@ -337,11 +337,16 @@ export interface AutoRun {
   base: string;
 }
 
-/** What a start may change: when the run's own shell ends the agent. */
+/** What a start may change: how long it waits for another start, and when the run's own shell ends the agent. */
 export interface StartOptions {
+  /** How long to wait while another start holds the lock. 0 tries once. The default is 10 s. */
+  waitMs?: number;
   /** The shell ends the agent, with the rest of its group, after this long. A start by hand has RUN_MS. */
   limitMs?: number;
 }
+
+/** A start that was told not to wait found the store's launch lock taken. Another start is under way. */
+export class BusyError extends KbError {}
 
 /**
  * Start the agent for the scope in its checkout, or return the run that is already going. It runs
@@ -363,8 +368,9 @@ export function startRun(store: Store, scope: string, root?: string, options: St
 export function launch(store: Store, scope: string, root?: string, auto?: AutoRun, options: StartOptions = {}): { state: AuditRunState; child?: Agent; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
   store.ensure();
-  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto, options.limitMs), { waitMs: 10_000, staleMs: 60_000 });
-  if (!done) throw new KbError("another command is starting an audit. Run this one again.");
+  const waitMs = options.waitMs ?? 10_000;
+  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto, options.limitMs), { waitMs, staleMs: 60_000 });
+  if (!done) throw waitMs === 0 ? new BusyError("an audit is already starting") : new KbError("another command is starting an audit. Run this one again.");
   return done;
 }
 
