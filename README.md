@@ -530,7 +530,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **A conflict loses nothing.** When two machines change the same note and the changes do not
   overlap, the sync merges both into one note, and `kb sync` and the sync commit say "merged both
   changes". `kb status` lists nothing for it. Each field that only one machine changed takes that
-  machine's value. A check (`last_verified`, `verified_at_commit` and `anchor_hashes`, as one unit)
+  machine's value, with one exception: when one machine confirmed a note and the other changed its
+  text, the note stays unconfirmed, so no person has read the new text yet. A check (`last_verified`, `verified_at_commit` and `anchor_hashes`, as one unit)
   that both machines made takes the later one. `trashed_at` takes the later time too, so a note stays
   in the trash at least as long as either machine wanted. The body merges as text, line by line.
   Both machines write the same note, in either sync order. When the changes do overlap, the sync
