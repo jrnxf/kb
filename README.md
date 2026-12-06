@@ -497,12 +497,22 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   machine, and its roll-up in `activity/` syncs. A store from an older kb can hold use counters in
   `usage/`: the first write or sync puts the last use of each note into the roll-up of its machine,
   and removes the folder. `kb add` never gives a new note an id that has a history on any machine.
-- **A conflict loses nothing.** When two machines change the same note, the sync keeps both: the
-  copy verified last stays, and the other goes to the trash as `<id>-conflict`. The copy syncs, so
-  each session start on every machine names it until the copy leaves the trash. The trash never
-  clears it on its own: `trashDays` does not apply to it. Compare the two with `kb show`, bring what
-  the copy adds into the note, then `kb delete <id>-conflict`. `kb restore` makes it a note. A note
-  that one machine trashed and the other changed goes to the trash with the change.
+- **A conflict loses nothing.** When two machines change the same note and the changes do not
+  overlap, the sync merges both into one note, and `kb sync` and the sync commit say "merged both
+  changes". `kb status` lists nothing for it. Each field that only one machine changed takes that
+  machine's value. A check (`last_verified`, `verified_at_commit` and `anchor_hashes`, as one unit)
+  that both machines made takes the later one. `trashed_at` takes the later time too, so a note stays
+  in the trash at least as long as either machine wanted. The body merges as text, line by line.
+  Both machines write the same note, in either sync order. When the changes do overlap, the sync
+  keeps both: the copy verified last stays, and the other goes to the trash as `<id>-conflict`. This
+  happens when both machines gave one field two different values (the title, the kind, the
+  confidence, the scope or a list such as `anchors` or `triggers`), changed the same lines of the
+  body, or made two checks at one time. A note that both machines added has no common start, so it
+  makes a copy too. The copy syncs, so each session start on every machine names it until the copy
+  leaves the trash. The trash never clears it on its own: `trashDays` does not apply to it. Compare
+  the two with `kb show`, bring what the copy adds into the note, then `kb delete <id>-conflict`.
+  `kb restore` makes it a note. A note that one machine trashed and the other changed goes to the
+  trash with the change.
 - **A delete stays a delete.** When one machine deletes a note (`kb delete`, or a trash that cleared)
   and the other changed it or moved it to another scope, the sync puts the note in the trash with the
   change. `kb status` lists it, and `kb restore <id>` brings it back. The trash clears it after
