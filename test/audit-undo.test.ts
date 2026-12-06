@@ -5,7 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from "node:path";
 import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, lastReceipt, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
-import { rememberRepo } from "../cli/repos.ts";
+import { checkoutsOnDisk, rememberRepo } from "../cli/repos.ts";
 import { tidyTrash } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
@@ -75,6 +75,58 @@ describe("kb audit undo", () => {
 
     expect(undoAudit(store, "global")).toMatchObject({ status: "nothing", reason: expect.stringContaining("taken back") });
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
+  });
+
+  test("the checkouts of a repo are found from git's files, and a worktree entry with no gitdir file costs only itself", () => {
+    const main = tempRepo();
+    const one = join(tempDir(), "one");
+    const two = join(tempDir(), "two");
+    sh(main, "git", "worktree", "add", "-q", "--detach", one);
+    sh(main, "git", "worktree", "add", "-q", "--detach", two);
+    mkdirSync(join(main, ".git", "worktrees", "broken"));
+    const real = (path: string) => fs.realpathSync(path);
+    const found = (root: string) => checkoutsOnDisk(root).map(real).sort();
+    const all = [main, one, two].map(real).sort();
+    expect(found(main)).toEqual(all);
+    expect(found(one)).toEqual(all);
+  });
+
+  test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
+    const { store, file, picks } = setup();
+    const missing = () => (kb(store, ["status", "--json"]).json.items as { kind: string; what: string; command: string }[]).filter((item) => item.kind === "rule-missing");
+    applyAudit(store, "global", { picks });
+    expect(missing()).toEqual([]);
+
+    undoAudit(store, "global");
+    sh(store.home, "git", "revert", "--no-edit", "HEAD");
+    // The notes are promoted again, and the instruction file is outside the store, so it has no rule.
+    expect(readFileSync(file, "utf8")).toBe(RULES);
+    expect(missing().map((item) => item.what)).toEqual([expect.stringContaining("The note c "), expect.stringContaining("The note d ")]);
+
+    // The rule may be on another branch or in another clone: the user pulls first, or the note and the rule come twice.
+    expect(missing()[0]!.command).toStartWith("If the rule may be on another branch or in another clone, pull or merge first.");
+    const [, json] = /echo '(.+)' \| kb add/.exec(missing()[0]!.command)!;
+    expect(kb(store, ["add"], { stdin: json }).code).toBe(0);
+    const c = store.notes().find((note) => note.id === "c")!;
+    expect([c.promoted_to, c.promoted_rule]).toEqual([undefined, undefined]);
+    // The other way out: the lines of the rule go back into the file.
+    writeFileSync(file, `${RULES}\n- Prefer plain words.\n`);
+    expect(missing()).toEqual([]);
+  });
+
+  test("kb status raises no alarm for a repo rule that is in another worktree of the repo, and not committed yet", () => {
+    const { store } = setup();
+    const main = tempRepo({ remote: "https://example.com/team/app.git" });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", worktree);
+    const scope = "example.com/team/app";
+    putNote(store, { id: "r", scope, kind: "convention", body: "body of r" });
+    proposeAudit(store, { items: [{ id: "r", action: "promote", why: "x", rule: "- Keep sentences short." }] }, { scope, root: worktree, head: "abc1234" });
+    applyAudit(store, scope, { picks: [{ id: "r", action: "promote" }] });
+    const missing = (cwd: string) => (kb(store, ["status", "--json"], { cwd }).json.items as { kind: string }[]).filter((item) => item.kind === "rule-missing").length;
+    expect([missing(main), missing(worktree)]).toEqual([0, 0]);
+    rmSync(join(worktree, "CLAUDE.md"));
+    expect([missing(main), missing(worktree)]).toEqual([1, 1]);
   });
 
   test("an Apply that changes no byte keeps the receipt of the last Apply that did", () => {
@@ -711,8 +763,9 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
   test("a rule that a note moved through a link in a linked worktree stays, also after an audit of the main checkout", () => {
     const { store } = setup();
     const main = tempRepo({ remote: "https://example.com/team/app.git" });
-    const worktree = join(tempDir(), "worktree");
-    sh(main, "git", "worktree", "add", "-q", worktree);
+    // A newline in the path must not cut it, wherever kb reads the list of worktrees.
+    const worktree = join(tempDir(), "work\ntree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
     const file = join(tempDir(), "rules.md");
     writeFileSync(file, "# Agents\n");
     symlinkSync(file, join(worktree, "AGENTS.md"));

@@ -236,6 +236,8 @@ function buildUpdate(store: Store, given: Record<string, unknown> & { id: string
     delete merged.rewritten_by_audit;
   }
   if ("triggers" in input) merged.triggers = requireTriggers(input.triggers);
+  // null ends the mark of a moved note, so sessions get the note again. A note with no mark keeps no rule lines.
+  if (input.promoted_to === null) delete merged.promoted_to;
   // Only a change of content says that somebody looked at the fact again. A trigger says when the
   // note loads, not what is true, so new triggers alone verify nothing.
   if (checks) {

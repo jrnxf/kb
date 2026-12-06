@@ -9,6 +9,7 @@
 import { blocker, openAudits, readAudit } from "../cli/audit.ts";
 import { type ContextResult, contextFor, movedFor } from "../cli/context.ts";
 import { readSpanChecked } from "../cli/log.ts";
+import { lostRules } from "../cli/promoted.ts";
 import { candidates, givenUpSessions, unrecoverable, waitingRules, worthIt } from "../cli/recovery.ts";
 import { localDate } from "../cli/note.ts";
 import { type RepoInfo, resolveRepo } from "../cli/scope.ts";
@@ -290,6 +291,23 @@ const scopeMove: Kind = {
   },
 };
 
+/** A moved note whose rule is not in the instruction file. kb fixes nothing: either side may be what the user meant. */
+const ruleMissing: Kind = {
+  id: "rule-missing",
+  part: "wait",
+  find({ store, repo }) {
+    return lostRules(store, repo).map((note) => {
+      const file = note.scope === "global" ? store.config().globalInstructions : note.promoted_to!;
+      return {
+        kind: "rule-missing",
+        part: "wait" as const,
+        what: `The note ${note.id} says that its rule is in ${file}, but the rule is not there. A session here gets neither the note nor the rule.`,
+        command: `If the rule may be on another branch or in another clone, pull or merge first. Then put the promoted_rule lines of the note back in ${file} (kb show ${note.id} prints them), or load the note again: echo '{"id":"${note.id}","promoted_to":null}' | kb add (if the file says it in other words: kb trash ${note.id})`,
+      };
+    });
+  },
+};
+
 /**
  * What kb did by itself in the window of a start, as the `did` lines of the log say it: a save by
  * itself, and a recovery by itself. Each line gives a whole command that takes the action back and
@@ -315,7 +333,7 @@ const did: Kind = {
 };
 
 /** Every kind of item, in the order that `kb status` lists them. */
-export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, auditOpen, auditBlocked, auditFailed, deletedWithEdit, stale, budget, autoMemory, scopeMove, did];
+export const KINDS: Kind[] = [compacted, unsaved, recoverFailed, unrecoverableKind, recoverRules, ruleMissing, auditOpen, auditBlocked, auditFailed, deletedWithEdit, stale, budget, autoMemory, scopeMove, did];
 
 /**
  * The items of the given parts. A kind that fails finds none: a store that cannot be read must
