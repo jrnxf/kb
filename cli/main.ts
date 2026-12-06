@@ -119,7 +119,9 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          file keeps the receipt and says what to fix first
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md
-  kb saved <session-id>                  record that this session saved its knowledge. A recovery adds
+  kb saved [<session-id>]                record that this session saved its knowledge, and print what
+                                         the save wrote: a summary line, each note, and each undo.
+                                         The id defaults to this session's. A recovery adds
                                          --ended <time>, the end it read: a session that ran again
                                          since then is not marked. --check fails when the session
                                          saved and did nothing since: no prompt, no tool call but kb
@@ -837,18 +839,86 @@ function cmdBudget(store: Store, args: Args): Output {
 }
 
 function cmdSaved(store: Store, args: Args): Output {
-  const session = args.positional[0];
-  if (!session) throw new KbError("usage: kb saved <session-id> [--ended <time> | --check]");
+  // With no id, the session is the one that runs the command: Claude Code gives each command its id.
+  const session = sessionOf(args.positional[0]);
+  if (!session) throw new KbError("usage: kb saved [<session-id>] [--ended <time> | --check]. With no id, kb takes KB_SESSION or the id that Claude Code gives the command.");
   // The first step of a save by itself: stop at once when nothing happened since the last save.
   if (args.flags.has("check")) {
     const at = savedWithNothingNew(store, session);
     if (at !== null) throw new KbError(nothingNew(at));
     return { json: { session, new_work: true }, text: `${session} has new work since its last save, or no save yet` };
   }
+  // The receipt reads the log before the save records its own checkpoint.
+  const by = sessionOf(args.flags.get("session")) ?? session;
+  const receipt = store.exists() ? saveReceipt(store, by, by === session ? undefined : session) : emptyReceipt();
   // A recovery names the end of the session that it read: the `ended` of `kb-transcript`.
   const read = args.flags.get("ended");
-  const recovered = settleSaved(store, session, sessionOf(args.flags.get("session")), read === undefined ? undefined : String(read));
-  return { json: { session, recorded: store.exists(), ...(recovered ? { recovered: true } : {}) }, text: `recorded ${session}` };
+  const recovered = settleSaved(store, session, by, read === undefined ? undefined : String(read));
+  return {
+    json: { session, recorded: store.exists(), ...(recovered ? { recovered: true } : {}), ...(receiptText(receipt).length > 1 ? { receipt } : {}) },
+    text: [...receiptText(receipt), `recorded ${session}`].join("\n"),
+  };
+}
+
+/** What one save wrote: the notes of each kind of write, and the commands that take back a write by itself. */
+interface Receipt {
+  saved: { id: string; title: string }[];
+  updated: { id: string; title: string }[];
+  trashed: { id: string; title: string }[];
+  verified: { id: string; title: string }[];
+  undo: string[];
+}
+
+const emptyReceipt = (): Receipt => ({ saved: [], updated: [], trashed: [], verified: [], undo: [] });
+
+/**
+ * The writes of `by` since its last checkpoint, one line per note. A note that the save added and
+ * then changed counts once, as saved. `from` keeps only the writes of a recovery of that session.
+ */
+function saveReceipt(store: Store, by: string, from?: string): Receipt {
+  const events = readLog(store, { session: by });
+  const last = events.findLastIndex((e) => e.ev === "checkpoint");
+  const since = events.slice(last + 1);
+  const ops = new Map<string, Set<string>>();
+  const undo: string[] = [];
+  for (const e of since) {
+    if (e.ev === "did" && from === undefined) undo.push(e.command);
+    if (e.ev !== "write" || (from !== undefined && e.from !== from)) continue;
+    const seen = ops.get(e.note) ?? new Set<string>();
+    seen.add(e.op);
+    ops.set(e.note, seen);
+  }
+  const receipt = emptyReceipt();
+  receipt.undo = undo;
+  for (const [id, seen] of ops) {
+    const entry = { id, title: store.find(id)?.title ?? id };
+    // The last state of the note decides: a note added then trashed is trashed.
+    if (seen.has("trash") && !seen.has("restore")) receipt.trashed.push(entry);
+    else if (seen.has("add")) receipt.saved.push(entry);
+    else if (seen.has("update")) receipt.updated.push(entry);
+    else if (seen.has("verify")) receipt.verified.push(entry);
+  }
+  return receipt;
+}
+
+/** The receipt as text: a summary line that stands alone, then a line per note, then each undo. */
+function receiptText(r: Receipt): string[] {
+  const parts = [
+    ...(r.saved.length > 0 ? [`saved ${count(r.saved.length, "note", "notes")}`] : []),
+    ...(r.updated.length > 0 ? [`updated ${r.updated.length}`] : []),
+    ...(r.trashed.length > 0 ? [`trashed ${r.trashed.length}`] : []),
+    ...(r.verified.length > 0 ? [`verified ${r.verified.length}`] : []),
+  ];
+  if (parts.length === 0) return ["kb: nothing new saved"];
+  const rows = (word: string, notes: { id: string; title: string }[]) => notes.map((n) => `  ${word.padEnd(8)} ${n.title} (${n.id})`);
+  return [
+    `kb: ${parts.join(", ")}`,
+    ...rows("saved", r.saved),
+    ...rows("updated", r.updated),
+    ...rows("trashed", r.trashed),
+    ...rows("verified", r.verified),
+    ...r.undo.map((c) => `undo: ${c}`),
+  ];
 }
 
 
