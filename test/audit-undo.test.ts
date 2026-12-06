@@ -77,18 +77,6 @@ describe("kb audit undo", () => {
     expect(sh(store.home, "git", "rev-list", "--count", "HEAD")).toBe("3");
   });
 
-  test("an undo does not hold the store lock while git hangs on the list of worktrees", () => {
-    const { store, picks } = setup();
-    applyAudit(store, "global", { picks });
-    const bin = tempDir();
-    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *"worktree list"*) exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
-    chmodSync(join(bin, "git"), 0o755);
-    const started = Date.now();
-    expect(kb(store, ["audit", "undo"], { env: { PATH: `${bin}:${process.env.PATH}` } }).stderr).toBe("");
-    expect(Date.now() - started).toBeLessThan(12_000);
-    expect(lastReceipt(readAudit(store, "global"))!.notes).toEqual([]);
-  });
-
   test("the checkouts of a repo are found from git's files, and a worktree entry with no gitdir file costs only itself", () => {
     const main = tempRepo();
     const one = join(tempDir(), "one");
@@ -773,7 +761,7 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
   test("a rule that a note moved through a link in a linked worktree stays, also after an audit of the main checkout", () => {
     const { store } = setup();
     const main = tempRepo({ remote: "https://example.com/team/app.git" });
-    // A newline in the path must not cut it in the list that git gives.
+    // A newline in the path must not cut it, wherever kb reads the list of worktrees.
     const worktree = join(tempDir(), "work\ntree");
     sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
     const file = join(tempDir(), "rules.md");

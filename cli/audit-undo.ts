@@ -15,9 +15,9 @@ import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } f
 import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
-import { repoRoot } from "./repos.ts";
+import { checkoutsOnDisk, repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
-import { type NewFile, type Store, type StoredNote, gitWithin, tilde, writeAtomic, writeNew } from "./store.ts";
+import { type NewFile, type Store, type StoredNote, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
 import { afterWrite, logWrites, nowIso } from "./write.ts";
 
@@ -295,11 +295,11 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
     }
   }
   // The name of a note is looked up in each folder that can hold an instruction file: next to this file, at the global
-  // file, in the checkout of the audit, in the checkout of each marked note, and in the linked worktrees of each. A newer
+  // file, in the checkout of the audit, in the checkout of each marked note, and in the linked worktrees of each, which kb reads from git's own files, so no git call can hang under the store lock. A newer
   // audit or the record of a repo may name another checkout than the one of a move. The name counts when it is this
   // file there: through a link, or in another case on a file system that ignores case.
   const checkouts = new Set([dirname(rules.path), root, ...marked.map((note) => repoRoot(store, note.scope))]);
-  const roots = [...checkouts].flatMap((checkout) => (checkout ? worktreesOf(checkout) : []));
+  const roots = [...checkouts].flatMap((checkout) => (checkout ? checkoutsOnDisk(checkout) : []));
   const folders = [...new Set([dirname(rules.path), dirname(tilde(store.config().globalInstructions)), ...roots.flatMap((root) => [root, join(root, ".claude")])])];
   const names = [basename(rules.name), basename(rules.path)];
   // Read before any write. Many notes name the same file, so each name is looked up once.
@@ -339,15 +339,6 @@ function fileIdentity(path: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** `root` and, when it is in a git repo, the main checkout and every linked worktree of that repo. */
-function worktreesOf(root: string): string[] {
-  // With -z each entry ends with a NUL, so a path with a newline is whole. The undo holds the store
-  // lock, so a git that hangs, as on a dead mount, gets 5 seconds and then only `root` counts.
-  const listed = gitWithin(root, 5000, "worktree", "list", "--porcelain", "-z");
-  const lines = listed.ok ? listed.out.split("\0") : [];
-  return [root, ...lines.filter((line) => line.startsWith("worktree ")).map((line) => line.slice("worktree ".length))];
 }
 
 /** The file that a path leads to through every link: the path itself when nothing is there, undefined for a link to nothing. */
