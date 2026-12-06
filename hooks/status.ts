@@ -286,7 +286,7 @@ const ruleMissing: Kind = {
         kind: "rule-missing",
         part: "wait" as const,
         what: `The note ${note.id} says that its rule is in ${file}, but the rule is not there. A session here gets neither the note nor the rule.`,
-        command: `put the promoted_rule lines of the note back in ${file} (kb show ${note.id} prints them), or load the note again: echo '{"id":"${note.id}","promoted_to":null}' | kb add (if the file says it in other words: kb trash ${note.id})`,
+        command: `If the rule may be on another branch or in another clone, pull or merge first. Then put the promoted_rule lines of the note back in ${file} (kb show ${note.id} prints them), or load the note again: echo '{"id":"${note.id}","promoted_to":null}' | kb add (if the file says it in other words: kb trash ${note.id})`,
       };
     });
   },

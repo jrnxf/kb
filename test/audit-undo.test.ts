@@ -103,6 +103,8 @@ describe("kb audit undo", () => {
     expect(readFileSync(file, "utf8")).toBe(RULES);
     expect(missing().map((item) => item.what)).toEqual([expect.stringContaining("The note c "), expect.stringContaining("The note d ")]);
 
+    // The rule may be on another branch or in another clone: the user pulls first, or the note and the rule come twice.
+    expect(missing()[0]!.command).toStartWith("If the rule may be on another branch or in another clone, pull or merge first.");
     const [, json] = /echo '(.+)' \| kb add/.exec(missing()[0]!.command)!;
     expect(kb(store, ["add"], { stdin: json }).code).toBe(0);
     const c = store.notes().find((note) => note.id === "c")!;
