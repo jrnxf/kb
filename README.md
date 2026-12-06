@@ -521,6 +521,10 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   clears it on its own: `trashDays` does not apply to it. Compare the two with `kb show`, bring what
   the copy adds into the note, then `kb delete <id>-conflict`. `kb restore` makes it a note. A note
   that one machine trashed and the other changed goes to the trash with the change.
+- **A delete stays a delete.** When one machine deletes a note (`kb delete`, or a trash that cleared)
+  and the other changed it or moved it to another scope, the sync puts the note in the trash with the
+  change. `kb status` lists it, and `kb restore <id>` brings it back. The trash clears it after
+  `trashDays`. A note that one machine restored while the other emptied the trash stays restored.
 
   Any other conflict, such as `kb.config.json` changed on two machines, stops the sync. `kb sync`
   names each file and exits with 1 (`"ok": false` with `--json`), the store keeps its own copy,
