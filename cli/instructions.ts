@@ -4,10 +4,10 @@
 
 import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { KbError } from "./note.ts";
 import { repoRoot } from "./repos.ts";
-import { type Store, tilde, userHome } from "./store.ts";
+import { git, type Store, tilde, userHome } from "./store.ts";
 
 export interface InstructionsFile {
   /** The path as the config gives it, such as ~/.claude/CLAUDE.md. */
@@ -41,25 +41,65 @@ export function globalInstructions(store: Store): InstructionsFile {
 /** The files a repo can hold its rules in, in the order kb looks for them. Claude Code loads each one. */
 export const REPO_FILES = ["CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md"];
 
+/** One of REPO_FILES in a checkout, or null when nothing is at its path. */
+function repoFile(root: string, name: string): InstructionsFile | null {
+  const full = join(root, name);
+  let link: boolean;
+  try {
+    link = lstatSync(full).isSymbolicLink();
+  } catch {
+    return null;
+  }
+  if (!existsSync(full)) throw new KbError(`${name} in ${shortPath(root)} is a link to a file that does not exist. Fix the link or remove it.`);
+  return { name, path: realpathSync(full), link };
+}
+
+/** The other file of REPO_FILES that a file imports when it holds nothing else but headings and comments, or null. */
+function onlyImports(root: string, name: string): string | null {
+  const full = join(root, name);
+  let text: string;
+  try {
+    text = readFileSync(full, "utf8");
+  } catch {
+    return null;
+  }
+  const lines = text.replace(/<!--[\s\S]*?-->/g, "").split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  if (lines.length !== 1 || !lines[0]!.startsWith("@")) return null;
+  // Claude Code reads an import from the folder of the file that holds it.
+  const target = resolve(dirname(full), lines[0]!.slice(1));
+  return REPO_FILES.find((other) => other !== name && resolve(root, other) === target) ?? null;
+}
+
 /**
- * The instruction file of a repo checkout: the first of REPO_FILES that exists. A link is resolved,
- * as for the global file. A link to nothing stops the move: kb would write outside the repo, or
- * fail. With no file at all, Apply creates CLAUDE.md.
+ * The instruction file of a repo checkout, where a rule goes: the first of REPO_FILES that exists,
+ * or the one it only imports. `kb instructions` and a promote both take it from here. A link is
+ * resolved, as for the global file. A link to nothing stops the write: kb would write outside the
+ * repo, or fail. With no file at all, Apply creates CLAUDE.md.
  */
 export function repoInstructions(root: string): InstructionsFile {
   for (const name of REPO_FILES) {
-    const full = join(root, name);
-    let link: boolean;
-    try {
-      link = lstatSync(full).isSymbolicLink();
-    } catch {
-      continue;
-    }
-    if (!existsSync(full)) throw new KbError(`${name} in ${shortPath(root)} is a link to a file that does not exist. Fix the link or remove it.`);
-    return { name, path: realpathSync(full), link };
+    const found = repoFile(root, name);
+    if (!found) continue;
+    const imported = onlyImports(root, name);
+    return (imported && repoFile(root, imported)) || found;
   }
   // The path at the end of every link, as for a file that exists: an undo checks that the path still leads there.
   return { name: REPO_FILES[0]!, path: join(realpathSync(root), REPO_FILES[0]!), link: false, create: true };
+}
+
+/**
+ * Where a repo rule goes, and what git makes of that file, so a caller says the truth about the
+ * write. `outside`: the file leads out of the checkout through a link. `tracked` and `ignored` are
+ * about the file at the end of the links.
+ */
+export function ruleTarget(root: string): { file: string; path: string; link: boolean; exists: boolean; tracked: boolean; ignored: boolean; outside: boolean } {
+  const found = repoInstructions(root);
+  const within = relative(realpathSync(root), found.path);
+  const outside = within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within);
+  const tracked = !outside && git(root, "ls-files", "--error-unmatch", "--", within).ok;
+  const ignored = !outside && git(root, "check-ignore", "-q", "--", within).ok;
+  // A link that stays in the repo is named by the file at its end, as `git diff` shows it. One that leaves keeps the name of the link.
+  return { file: outside ? found.name : within, path: found.path, link: found.link, exists: !found.create, tracked, ignored, outside };
 }
 
 /**

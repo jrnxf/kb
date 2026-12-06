@@ -34,7 +34,7 @@ function runHook(options: { home: string; stdin: string; path?: string; hook?: s
 const SAVING = `# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n`;
 
 // The one line of a session start. It says how many things wait, and the agent may pass it on.
-const WAITS = (n: number) => `kb: ${n} ${n === 1 ? "thing waits" : "things wait"} for you (kb status). You may pass this one line on to the user, and nothing more.`;
+const WAITS = (n: number) => `kb: ${n} ${n === 1 ? "thing waits" : "things wait"} for you (kb status). You may pass this one line on to the user, and add nothing to it.`;
 const LINE = "(kb status)";
 /** `kb status` for a directory: what waits and what kb did, as text. */
 const status = (store: ReturnType<typeof tempStore>, cwd: string, env: Record<string, string> = {}) => kb(store, ["status"], { cwd, env: { CLAUDE_CONFIG_DIR: QUIET_CONFIG, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "", ...env } }).stdout;
@@ -445,6 +445,21 @@ describe("plugin files", () => {
       expect(checkpoint).toContain(`\n### ${section}\n`);
     }
     expect(existsSync(join(ROOT, "skills", "recover", "..", "save", "SKILL.md"))).toBe(true);
+  });
+
+  // The save by itself skipped every rule. The checks are on commands and field names, not on sentences.
+  test("both skills that write a rule take its file from kb for the session's project, and may run no git", () => {
+    const skill = (name: string) => readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf8");
+    const auto = skill("save").slice(skill("save").indexOf("\n## A save you started yourself"), skill("save").indexOf("\n## 1. "));
+    expect(auto).not.toMatch(/Skip[^\n]*"Write a rule"/);
+    for (const name of ["save", "note"]) {
+      // A shell has no CLAUDE_PROJECT_DIR: Claude Code writes the folder into the skill text. Without it, a `cd` picks the repo.
+      expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json');
+      for (const field of ["repo.target.path", "outside", "ignored", "tracked", "repo.linkedWorktree"]) expect(skill(name), `${name}: ${field}`).toContain(field);
+      expect(/^allowed-tools: .*$/m.exec(skill(name))?.[0], name).not.toContain("git");
+    }
+    // The clear skill reads the save skill from disk, where no placeholder is filled in.
+    for (const name of ["CLAUDE_SESSION_ID", "CLAUDE_PROJECT_DIR"]) expect(skill("clear")).toContain(`\`\${${name}}\``);
   });
 
   // /kb:clear runs the steps of /kb:save, so the two cannot drift apart.
