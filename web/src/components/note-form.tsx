@@ -38,7 +38,8 @@ const label = "text-xs font-normal text-muted-foreground";
 
 /** Esc cancels and ⌘↵ saves, from any field. */
 export function NoteForm({ note, kinds, onCancel, onSave }: Props) {
-  const [edit, setEdit] = useState<NoteEdit>({ title: note.title, kind: note.kind, confidence: note.confidence, body: note.body });
+  // The revision stays the one the form opened with, also when the page reloads the note meanwhile.
+  const [edit, setEdit] = useState<NoteEdit>({ title: note.title, kind: note.kind, confidence: note.confidence, body: note.body, rev: note.rev });
   const [error, setError] = useState<Problems>({});
   const [saving, setSaving] = useState(false);
   const form = useRef<HTMLFormElement>(null);

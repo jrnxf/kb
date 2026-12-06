@@ -21,6 +21,8 @@ export interface PageNote {
   body: string;
   /** The body as HTML. Raw HTML in the markdown is escaped, so the page can insert it as is. */
   html: string;
+  /** The revision of the note (the hash of its file). A save sends the one that its form opened with. */
+  rev: string;
 }
 
 export interface PageData {
@@ -59,6 +61,8 @@ export interface NoteEdit {
   kind: string;
   confidence: string;
   body: string;
+  /** The revision of the note when the form opened. kb refuses the save when the note changed since then. */
+  rev: string;
 }
 
 // ---- the audit page ----

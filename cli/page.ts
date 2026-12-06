@@ -6,7 +6,7 @@ import { auditableScopes } from "./repos.ts";
 import { rank } from "./context.ts";
 import { lastActivity } from "./log.ts";
 import { KINDS, byTrashedAt } from "./note.ts";
-import type { Store, StoredNote } from "./store.ts";
+import { type Store, type StoredNote, noteRev } from "./store.ts";
 import type { PageData, PageNote } from "./wire.ts";
 import { clearsAt } from "./write.ts";
 
@@ -149,6 +149,7 @@ export function pageData(store: Store): PageData {
     triggers: note.triggers ?? [],
     body: note.body,
     html: renderBody(note.body),
+    rev: noteRev(note),
   }));
   return { version: storeVersion(store, active), kinds: [...KINDS], trashDays: days, notes, audits: openAudits(store), auditable: auditableScopes(store), runs: runs(store) };
 }

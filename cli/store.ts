@@ -1,7 +1,7 @@
 // The store on disk: paths, config, notes, generated files and git.
 
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { foldOldCounters } from "./log.ts";
@@ -63,6 +63,9 @@ export const noteText = (note: StoredNote): string => loaded.get(note)?.text ?? 
 
 /** The raw bytes that `note` was parsed from, also where they are not valid UTF-8, or the file now when the note is a copy. */
 export const noteBytes = (note: StoredNote): Buffer => loaded.get(note)?.bytes ?? readFileSync(note.path);
+
+/** The revision of a note: the hash of its bytes as kb read them. Any change of the file changes it. */
+export const noteRev = (note: StoredNote): string => createHash("sha256").update(noteBytes(note)).digest("hex");
 
 export interface StoredNote extends Note {
   path: string;
