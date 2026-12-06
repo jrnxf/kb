@@ -494,8 +494,10 @@ describe("kb sync", () => {
   test("the mark of a synced delete stays on the note in the trash, and never goes to a conflict copy", () => {
     const { a, b } = markedInTrash();
     const trashedAt = b.find("same")!.trashed_at;
-    // A has not synced since the delete. Its copy is the one verified last, and its confidence line
-    // is next to the lines of the mark, so git cannot merge the two.
+    // B then gives the trashed note a confidence of its own. A has not synced since the delete, and
+    // it sets another confidence, so the two sides overlap and kb makes a copy. A's copy is verified last.
+    b.writeNote({ ...b.find("same")!, confidence: "low" }, true);
+    expect(syncNow(b).status).toBe("ok");
     putNote(a, { id: "same", body: lines("Newer text from A"), confidence: "high", last_verified: "2026-02-01T00:00:00Z" });
     expect(syncNow(a).status).toBe("ok");
     expect(a.find("same")).toMatchObject({ trashed: true, deleted_with_edit: true, trashed_at: trashedAt });
@@ -646,6 +648,85 @@ describe("kb sync", () => {
     expect(syncNow(a)).toMatchObject({ status: "ok", deleted: ["same"] });
     expect(a.find("other")!.body).not.toContain("A line that A added.");
   });
+
+  /** The text with one line replaced. */
+  const withLine = (text: string, index: number, to: string) => text.split("\n").map((line, i) => (i === index ? to : line)).join("\n");
+  const bothSyncs = ["the machine that verified", "the machine that edited"];
+  const trashOrders = ["the machine that trashed first", "the machine that trashed last"];
+
+  for (const second of bothSyncs) {
+    test(`a check on one machine and an edit of the body on the other make one note, with no copy, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: lines("The original line"), last_verified: "2026-01-01T00:00:00Z" });
+      syncNow(a);
+      syncNow(b);
+      expect(kb(a, ["verify", "same"]).code).toBe(0);
+      const verified = a.find("same")!.last_verified;
+      const edited = withLine(lines("The original line"), 30, "Line changed on B");
+      putNote(b, { id: "same", body: edited, last_verified: "2026-02-01T00:00:00Z" });
+      const [first, last] = second === bothSyncs[0] ? [b, a] : [a, b];
+      expect(syncNow(first).status).toBe("ok");
+      const result = syncNow(last);
+      expect(result).toMatchObject({ status: "ok", combined: ["same"] });
+      expect(result.merged).toBeUndefined();
+      expect(result.detail).toContain("merged both changes of same");
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes({ trashed: true })).toEqual([]);
+        expect(store.find("same")).toMatchObject({ trashed: false, body: edited, last_verified: verified });
+        expect(kb(store, ["status"]).stdout).not.toContain("kb restore same");
+      }
+      // The same file on both machines, whatever the order.
+      expect(readFileSync(a.find("same")!.path!, "utf8")).toBe(readFileSync(b.find("same")!.path!, "utf8"));
+      expect(sh(last.home, "git", "log", "-5", "--format=%s")).toContain("kb: sync: merged both changes of same");
+    });
+  }
+
+  test("two edits of one line of a note still make a conflict copy, and the rest is as before", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "same", body: lines("The original line"), last_verified: "2026-01-01T00:00:00Z" });
+    syncNow(a);
+    syncNow(b);
+    putNote(a, { id: "same", body: withLine(lines("The original line"), 3, "Line from A"), last_verified: "2026-02-01T00:00:00Z" });
+    putNote(b, { id: "same", body: withLine(lines("The original line"), 3, "Line from B"), last_verified: "2026-03-01T00:00:00Z" });
+    syncNow(a);
+    const result = syncNow(b);
+    expect(result.merged).toEqual([{ id: "same", copy: "same-conflict", kept: "this machine" }]);
+    expect(result.combined).toBeUndefined();
+    expect(b.find("same")!.body).toContain("Line from B");
+    expect(b.find("same-conflict")!.body).toContain("Line from A");
+  });
+
+  for (const second of trashOrders) {
+    test(`a note that both machines trashed, with text that merges, stays one note in the trash, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: lines("The original line") });
+      syncNow(a);
+      syncNow(b);
+      // Two weekly audits trash the note at two times, and each also changes a line.
+      const trash = (store: Store, line: number, at: string) => {
+        expect(kb(store, ["trash", "same"]).code).toBe(0);
+        store.writeNote({ ...store.find("same")!, body: withLine(lines("The original line"), line, `Line ${line} changed`), trashed_at: at }, true);
+      };
+      trash(a, 3, "2026-02-01T00:00:00Z");
+      trash(b, 30, "2026-03-01T00:00:00Z");
+      const [first, last] = second === trashOrders[0] ? [b, a] : [a, b];
+      expect(syncNow(first).status).toBe("ok");
+      const result = syncNow(last);
+      expect(result).toMatchObject({ status: "ok", combined: ["same"] });
+      expect(syncNow(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes()).toEqual([]);
+        expect(store.notes({ trashed: true }).map((n) => n.id)).toEqual(["same"]);
+        const note = store.find("same")!;
+        // The later time keeps it in the trash the longer, so a note that one machine trashed late is not cleared early.
+        expect(note.trashed_at).toBe("2026-03-01T00:00:00Z");
+        expect(note.body).toContain("Line 3 changed");
+        expect(note.body).toContain("Line 30 changed");
+      }
+      expect(readFileSync(a.find("same")!.path!, "utf8")).toBe(readFileSync(b.find("same")!.path!, "utf8"));
+    });
+  }
 
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
