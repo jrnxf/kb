@@ -26,6 +26,8 @@ process.env.KB_AUDIT_AGENT = "/usr/bin/false";
 // The session of the developer or the agent that runs the tests must not reach the event log of a test.
 delete process.env.KB_SESSION;
 delete process.env.CLAUDE_CODE_SESSION_ID;
+// The tests can run inside a T3 Code thread that an agent made. A start in a test is in no thread, unless the test says so.
+delete process.env.T3CODE_THREAD_ID;
 
 export const ROOT = join(import.meta.dir, "..");
 export const MAIN = join(ROOT, "cli", "main.ts");

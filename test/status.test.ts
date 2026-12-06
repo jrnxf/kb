@@ -28,18 +28,18 @@ describe("the digest line", () => {
     const items = [wait("a", "run-alpha"), wait("b", "run-beta"), did("c", "run-gamma")];
     const line = digestLine(items)!;
     expect(line.split("\n")).toHaveLength(1);
-    expect(line).toBe("kb: did 1 thing by itself, 2 things wait for you (kb status). You may pass this one line on to the user, and nothing more.");
+    expect(line).toBe("kb: did 1 thing by itself, 2 things wait for you (kb status). You may pass this one line on to the user, and add nothing to it.");
     expect(line).not.toContain("Tell the user");
     // Neither the commands nor the sentences of the items reach the agent.
     for (const item of items) expect(line).not.toContain(item.command);
   });
 
   test("leaves out the waiting part when it already showed today, and is null when nothing is left", () => {
-    expect(digestLine([wait("a", "run-alpha"), did("c", "run-gamma")], false)).toBe("kb: did 1 thing by itself (kb status). You may pass this one line on to the user, and nothing more.");
+    expect(digestLine([wait("a", "run-alpha"), did("c", "run-gamma")], false)).toBe("kb: did 1 thing by itself (kb status). You may pass this one line on to the user, and add nothing to it.");
     expect(digestLine([wait("a", "run-alpha")], false)).toBeNull();
     // A recovery says how many notes it saved, from how many sessions, and no command.
     const recovered = (notes: number): Item => ({ kind: "recover", part: "did", what: "Recovered.", command: "kb trash --recovered-from s1", notes });
-    expect(digestLine([recovered(2), recovered(1), did("c", "run-gamma")], false)).toBe("kb: recovered 3 notes from 2 past sessions, did 1 thing by itself (kb status). You may pass this one line on to the user, and nothing more.");
+    expect(digestLine([recovered(2), recovered(1), did("c", "run-gamma")], false)).toBe("kb: recovered 3 notes from 2 past sessions, did 1 thing by itself (kb status). You may pass this one line on to the user, and add nothing to it.");
     expect(digestLine([])).toBeNull();
   });
 });

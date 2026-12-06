@@ -34,7 +34,7 @@ function runHook(options: { home: string; stdin: string; path?: string; hook?: s
 const SAVING = `# kb\n${SAVE_RULE}\n${CHECKPOINT_RULE}\n`;
 
 // The one line of a session start. It says how many things wait, and the agent may pass it on.
-const WAITS = (n: number) => `kb: ${n} ${n === 1 ? "thing waits" : "things wait"} for you (kb status). You may pass this one line on to the user, and nothing more.`;
+const WAITS = (n: number) => `kb: ${n} ${n === 1 ? "thing waits" : "things wait"} for you (kb status). You may pass this one line on to the user, and add nothing to it.`;
 const LINE = "(kb status)";
 /** `kb status` for a directory: what waits and what kb did, as text. */
 const status = (store: ReturnType<typeof tempStore>, cwd: string, env: Record<string, string> = {}) => kb(store, ["status"], { cwd, env: { CLAUDE_CONFIG_DIR: QUIET_CONFIG, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "", ...env } }).stdout;

@@ -346,7 +346,7 @@ export function digestLine(items: Item[], waiting = true): string | null {
   const wait = waiting ? items.filter((item) => item.part === "wait").length : 0;
   const parts = [recovered.length > 0 ? `recovered ${count(notes, "note")} from ${count(recovered.length, "past session")}` : "", did > 0 ? `did ${count(did, "thing")} by itself` : "", wait > 0 ? `${count(wait, "thing")} ${wait === 1 ? "waits" : "wait"} for you` : ""].filter(Boolean);
   // The agent may pass this line on. It gets no more than the line, so it has nothing to add.
-  return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and nothing more.`;
+  return parts.length === 0 ? null : `kb: ${parts.join(", ")} (kb status). You may pass this one line on to the user, and add nothing to it.`;
 }
 
 /** The text of `kb status`: what kb did, then what waits, each with its command. `expired`: the window of the session is gone. */
