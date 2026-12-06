@@ -1650,7 +1650,7 @@ describe("session notices", () => {
       // A second recovery reads the new end, and marks it. The same moment in another form is the same end.
       const again = JSON.parse(Bun.spawnSync([join(ROOT, "bin", "kb-transcript"), "back"], { cwd: plain(), env: { ...process.env, KB_HOME: store.home }, stdout: "pipe" }).stdout.toString());
       expect(again.ended).toBe(mark.ended);
-      expect(kb(store, ["saved", "back", "--ended", again.ended.replace("Z", "+00:00"), "--json"], { env: { KB_SESSION: "other" } }).json).toEqual({ session: "back", recorded: true, recovered: true });
+      expect(kb(store, ["saved", "back", "--ended", again.ended.replace("Z", "+00:00"), "--json"], { env: { KB_SESSION: "other" } }).json).toMatchObject({ session: "back", recorded: true, recovered: true });
       expect(isSaved(store, "back")).toBe(true);
       expect(logged(store).at(-1)).toMatchObject({ ev: "recover", session: "back", by: "other", notes: ["the-queue-drops-a-job"] });
     });

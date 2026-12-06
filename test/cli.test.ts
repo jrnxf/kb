@@ -944,6 +944,29 @@ describe("the event log from the CLI", () => {
     ]);
   });
 
+  test("kb saved with no id takes the session from the shell and prints what the save wrote since the last save", () => {
+    const store = tempStore();
+    const env = { KB_SESSION: "s1" };
+    const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
+    add({ title: "Old fact", kind: "decision", body: "x", scope: "global" });
+    kb(store, ["saved"], { env });
+    add({ title: "First fact", kind: "decision", body: "x", scope: "global" });
+    add({ id: "first-fact", body: "y" });
+    add({ id: "old-fact", body: "z" });
+    add({ title: "Auto fact", kind: "decision", body: "x", scope: "global" }, "--auto");
+    const out = kb(store, ["saved"], { env }).stdout.split("\n");
+    expect(out).toEqual([
+      "kb: saved 2 notes, updated 1",
+      "  saved    First fact (first-fact)",
+      "  saved    Auto fact (auto-fact)",
+      "  updated  Old fact (old-fact)",
+      "undo: kb trash auto-fact",
+      "recorded s1",
+      "",
+    ]);
+    expect(kb(store, ["saved"], { env }).stdout).toBe("kb: nothing new saved\nrecorded s1\n");
+  });
+
   test("an add that kb holds for a close note logs the notes it showed, and so does the write that follows", () => {
     const store = tempStore();
     const env = { KB_SESSION: "s1" };
@@ -1139,7 +1162,19 @@ describe("the log of a recovery", () => {
     expect(add(JSON.stringify({ id: "an-older-note", body: "with the fact of the old session" })).json.status).toBe("updated");
     // A note with no flag is a note of the session that runs.
     kb(store, ["add", "--json"], { stdin: note("A zebra lamp needs quartz", "Polish the lens first."), cwd: dir, env });
-    expect(kb(store, ["saved", "old", "--json"], { cwd: dir, env }).json).toEqual({ session: "old", recorded: true, recovered: true });
+    // The receipt lists only the writes of the recovery, not the other add of the session.
+    expect(kb(store, ["saved", "old", "--json"], { cwd: dir, env }).json).toEqual({
+      session: "old",
+      recorded: true,
+      recovered: true,
+      receipt: {
+        saved: [{ id: "the-queue-drops-a-job-after-3-tries", title: "The queue drops a job after 3 tries" }],
+        updated: [{ id: "an-older-note", title: "Title of an-older-note" }],
+        trashed: [],
+        verified: [],
+        undo: [],
+      },
+    });
 
     const events = logged(store);
     expect(events.filter((e) => e.ev === "write")).toEqual([
