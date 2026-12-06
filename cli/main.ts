@@ -73,9 +73,9 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          trash for more than trashDays (30) is deleted for good. A part
                                          of the id is enough when one note has it. kb trash --auto: kb
                                          does it by itself, and kb status lists it with its undo
-  kb trash --recovered-from <session-id> take back what a recovery of that session wrote: the notes it
-                                         created go to the trash, and the notes it updated get their
-                                         old text back. A created note that changed after the
+  kb trash --recovered-from <session-id> take back what a recovery of that session wrote: its verdicts
+                                         stop counting, the notes it created go to the trash, and the
+                                         notes it updated get their old text back. A created note that changed after the
                                          recovery wrote it stays, and kb names it. A second run does
                                          only what is left
   kb revert <id> <op>                    write back the exact bytes a note had before kb add --auto
@@ -158,7 +158,7 @@ A read, a write and a verdict each add one line to a log on this machine. The li
 session: --session <id>, or KB_SESSION, or the id that Claude Code sets for the command.
 The log stays on its machine. A small roll-up of it syncs with the store, at most once per day.
 
-The events of the log: start, fire, show, search, write, verdict, checkpoint, and for the end of a session:
+The events of the log: start, fire, show, search, write, verdict, unverdict, checkpoint, and for the end of a session:
   ended      a session ended: the reason, and if a checkpoint had run in it
   unsaved    a session that ended with no checkpoint is worth a recovery. Once per session
   recover    another session saved its knowledge: the notes it wrote
@@ -697,6 +697,7 @@ function cmdUndoRecovery(store: Store, args: Args): Output {
   }
   const undo = undoRecovery(store, session);
   const lines = [
+    ...(undo.unjudged.length > 0 ? [`took back the verdicts on: ${undo.unjudged.join(", ")}`] : []),
     ...(undo.trashed.length > 0 ? [`moved to the trash: ${undo.trashed.join(", ")} (kb restore <id> brings one back)`] : []),
     ...(undo.reverted.length > 0 ? [`wrote back the old text of: ${undo.reverted.join(", ")}`] : []),
     ...(undo.before.length > 0 ? [`taken back before: ${undo.before.join(", ")}`] : []),
@@ -884,7 +885,8 @@ function eventText(event: Logged): string {
       case "search": return `${JSON.stringify(e.query)}: ${e.complete === false ? `no note has every word, ${count(e.closest ?? 0, "closest note", "closest notes")}` : count(e.hits, "note", "notes")} (${e.why})`;
       case "write": return `${e.op} ${e.note}${e.from ? ` (recovered from ${e.from})` : ""}${Array.isArray(e.neighbors) ? ` (close to ${e.neighbors.join(", ")})` : ""}`;
       case "neighbors": return `${JSON.stringify(e.title)}: not written, close to ${e.neighbors.join(", ")}`;
-      case "verdict": return `${e.verdict} ${e.note}`;
+      case "verdict": return `${e.verdict} ${e.note}${e.recovery ? " (by a recovery)" : ""}`;
+      case "unverdict": return `took back ${e.verdict} on ${e.note}`;
       case "ended": return `after ${e.reason}, ${e.checkpoint ? "with a checkpoint" : "no checkpoint"}`;
       case "unsaved": {
         // A line of an older kb has no measure: it says only that a session ended with no checkpoint.

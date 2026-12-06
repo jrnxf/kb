@@ -11,7 +11,7 @@ import { type RepoInfo, commitAt, headOf } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { pruneFolder, pruneMemoryBackups } from "./session.ts";
 import { pruneVersions, revertReceipt, saveReceipt } from "./versions.ts";
-import { clearStaleCache } from "./stale.ts";
+import { clearStaleCache, recordVerdicts } from "./stale.ts";
 import { type Store, type StoredNote, noteRev, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
 import { requireTriggers } from "./trigger.ts";
@@ -319,12 +319,11 @@ export function recordVerdict(store: Store, verdict: string | undefined, ids: st
       }
     }
     // The log is all a verdict writes, so here a log that fails is an error.
-    if (!logEvent(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+    // It also tells `kb stale` that its count is old now.
+    if (!recordVerdicts(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
     // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
     // The session that wrote the note cannot confirm it: it reads its own write back.
     const kept = verdict === "helped" ? confirmNotes(store, notes, session) : [];
-    // A verdict changes what `kb stale` says, so the count that a session start reads is old now.
-    clearStaleCache(store);
     return { notes, unknown, kept };
   };
   // Only a helped verdict writes notes. Another verdict writes only the log, and needs no lock.
