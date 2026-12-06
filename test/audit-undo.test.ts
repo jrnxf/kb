@@ -5,7 +5,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { dirname, join } from "node:path";
 import { type AppliedNote, type NoteFile, applyAudit, bytesOf, auditData, lastReceipt, proposeAudit, readAll, readAudit, refuseGitBusy, writeAll } from "../cli/audit.ts";
 import { undoAudit } from "../cli/audit-undo.ts";
-import { rememberRepo } from "../cli/repos.ts";
+import { checkoutsOnDisk, rememberRepo } from "../cli/repos.ts";
 import { tidyTrash } from "../cli/write.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
@@ -87,6 +87,20 @@ describe("kb audit undo", () => {
     expect(kb(store, ["audit", "undo"], { env: { PATH: `${bin}:${process.env.PATH}` } }).stderr).toBe("");
     expect(Date.now() - started).toBeLessThan(12_000);
     expect(lastReceipt(readAudit(store, "global"))!.notes).toEqual([]);
+  });
+
+  test("the checkouts of a repo are found from git's files, and a worktree entry with no gitdir file costs only itself", () => {
+    const main = tempRepo();
+    const one = join(tempDir(), "one");
+    const two = join(tempDir(), "two");
+    sh(main, "git", "worktree", "add", "-q", "--detach", one);
+    sh(main, "git", "worktree", "add", "-q", "--detach", two);
+    mkdirSync(join(main, ".git", "worktrees", "broken"));
+    const real = (path: string) => fs.realpathSync(path);
+    const found = (root: string) => checkoutsOnDisk(root).map(real).sort();
+    const all = [main, one, two].map(real).sort();
+    expect(found(main)).toEqual(all);
+    expect(found(one)).toEqual(all);
   });
 
   test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
