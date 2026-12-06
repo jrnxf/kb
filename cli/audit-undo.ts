@@ -15,7 +15,7 @@ import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } f
 import { basename, dirname, join, sep } from "node:path";
 import { type Applied, type AppliedNote, type Audit, type NoteFile, StaleApplyError, bytesOf, findReceipt, laterApplies, lastReceipt, readAll, refuseGitBusy, underLock, waitStep, whatIsLeft, writeAll } from "./audit.ts";
 import { type Need, type Splice, hasRule, replaceFile, shortPath, unsplice } from "./instructions.ts";
-import { checkoutsOnDisk, repoRoot } from "./repos.ts";
+import { checkoutHolding, checkoutsOnDisk, repoRoot } from "./repos.ts";
 import { KbError } from "./note.ts";
 import { type NewFile, type Store, type StoredNote, tilde, writeAtomic, writeNew } from "./store.ts";
 import type { AuditUndone, UndoOutcome } from "./wire.ts";
@@ -298,7 +298,7 @@ function undoRules(store: Store, root: string | null, applied: Applied, rules: N
   // file, in the checkout of the audit, in the checkout of each marked note, and in the linked worktrees of each, which kb reads from git's own files, so no git call can hang under the store lock. A newer
   // audit or the record of a repo may name another checkout than the one of a move. The name counts when it is this
   // file there: through a link, or in another case on a file system that ignores case.
-  const checkouts = new Set([dirname(rules.path), root, ...marked.map((note) => repoRoot(store, note.scope))]);
+  const checkouts = new Set([checkoutHolding(rules.path) ?? dirname(rules.path), root, ...marked.map((note) => repoRoot(store, note.scope))]);
   const roots = [...checkouts].flatMap((checkout) => (checkout ? checkoutsOnDisk(checkout) : []));
   const folders = [...new Set([dirname(rules.path), dirname(tilde(store.config().globalInstructions)), ...roots.flatMap((root) => [root, join(root, ".claude")])])];
   const names = [basename(rules.name), basename(rules.path)];

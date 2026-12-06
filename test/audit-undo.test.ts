@@ -792,6 +792,27 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
   });
 
+  test("a rule in .claude/CLAUDE.md of a checkout, as the global file, stays for a note moved through a link in a linked worktree of it", () => {
+    const { store } = setup();
+    const main = tempRepo();
+    mkdirSync(join(main, ".claude"));
+    const file = join(main, ".claude", "CLAUDE.md");
+    writeFileSync(file, "# Rules\n");
+    machineConfig(store, { globalInstructions: file, sync: false });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
+    symlinkSync(file, join(worktree, "AGENTS.md"));
+    putNote(store, { id: "g", kind: "convention", body: "body of g" });
+    proposeAudit(store, { items: [{ id: "g", action: "promote", why: "x", rule: "- Keep sentences short." }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "g", action: "promote" }] });
+    // The file is in the folder .claude, so its own folder is no checkout. A note of a repo moved its rule through the link.
+    putNote(store, { id: "s", scope: "example.com/team/app", kind: "convention", body: "body of s", promoted_to: "AGENTS.md", promoted_rule: ["- Keep sentences short."] });
+
+    const outcome = undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
   test("a rule that a note records under another case of the link's name stays", () => {
     const { store } = setup();
     const dir = tempRepo({ remote: "https://example.com/team/app.git" });

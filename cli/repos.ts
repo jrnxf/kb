@@ -28,6 +28,14 @@ function worktreeOf(root: string, main: string): boolean {
   }
 }
 
+/** The folder at or above `path` that holds a `.git`, found with no git call. Undefined when `path` is in no checkout. */
+export function checkoutHolding(path: string): string | undefined {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
 /**
  * `root`, the main checkout and every linked worktree of its repo, as git's own files name them,
  * with no git call. Only `root` when it is in no repo, or has no linked worktree.
