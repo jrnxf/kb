@@ -38,15 +38,21 @@ export function lostRules(store: Store, repo: Pick<RepoInfo, "scope" | "root">):
   // An Apply that is not committed yet put its rule in one checkout only, so every checkout counts.
   let checkouts: string[] | undefined;
   const places = () => (checkouts ??= [...new Set([repo.root, repoRoot(store, repo.scope!)].flatMap((root) => (root ? checkoutsOnDisk(root) : [])))]);
+  // Many notes name the same files, so each file is read once.
+  const texts = new Map<string, string | null | undefined>();
+  const read = (path: string) => {
+    if (!texts.has(path)) texts.set(path, textOf(path));
+    return texts.get(path);
+  };
   return moved.filter((note) => {
     if (note.scope === "global") {
-      const text = textOf(tilde(store.config().globalInstructions));
+      const text = read(tilde(store.config().globalInstructions));
       return typeof text === "string" && !holds(text, note.promoted_rule!);
     }
     if (!repo.root) return false;
     const names = [...new Set([...REPO_FILES, note.promoted_to!, join(".claude", note.promoted_to!)])];
     return places().every((checkout) => names.every((name) => {
-      const text = textOf(join(checkout, name));
+      const text = read(join(checkout, name));
       return text === null || (text !== undefined && !holds(text, note.promoted_rule!));
     }));
   });
