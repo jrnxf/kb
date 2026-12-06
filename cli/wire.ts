@@ -50,6 +50,8 @@ export interface AuditRunState {
   cards?: number;
   /** What the agent said last, when it ended with no proposal. */
   said?: string;
+  /** Why kb ended the run, when it did: the time limit. The agent said nothing about it. */
+  reason?: string;
   /** Set for the weekly run that a session start began. */
   auto?: true;
   /** What starting an audit costs, for the user to read. Only the answer to a start has it. */

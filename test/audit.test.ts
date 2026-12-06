@@ -609,6 +609,24 @@ describe("kb audit starts an agent", () => {
       expect(again.started).toBe(first.started);
     }));
 
+  // The weekly runner ends its agent at the limit. A run that a person starts has no runner, so its own shell does.
+  test("a run that a person starts ends at its time limit and shows as failed, with its folder gone", () =>
+    slowRuns(async ({ store, dir, shell }) => {
+      startRun(store, SCOPE, dir, { limitMs: 1500 });
+      const pid = shell();
+      const record = readdirSync(store.statePath(RUN_FOLDERS)).map((name) => JSON.parse(readFileSync(join(store.statePath(RUN_FOLDERS), name), "utf8")) as { dir: string });
+      expect(record).toHaveLength(1);
+      expect(existsSync(record[0]!.dir)).toBe(true);
+      expect(runState(store, SCOPE)!.status).toBe("running");
+      const state = await waitRun(store, SCOPE, 50);
+      expect(state.status).toBe("failed");
+      expect(state.reason).toBe("the run was stopped after 1.5 seconds");
+      // The agent and the shell are gone, not only the record.
+      for (let i = 0; i < 200 && lives(-pid); i++) await Bun.sleep(25);
+      expect(lives(-pid)).toBe(false);
+      expect(existsSync(record[0]!.dir)).toBe(false);
+    }));
+
   // The agent answers once more after its proposal, and the user can apply the picks and press Audit meanwhile.
   test("a second start returns a run that saved its proposal while its agent still works", () =>
     slowRuns(async ({ store, dir, shell, start }) => {
