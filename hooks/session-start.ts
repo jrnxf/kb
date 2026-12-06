@@ -1,6 +1,6 @@
 // Reads the SessionStart JSON on stdin and prints `kb context` for the session's directory (the
-// open work of the repo in short form, and the index), the rule for where rules and facts go, and
-// at most one digest line (hooks/status.ts). With the other files in hooks/ and the skills, this is the only
+// open work of the repo in short form, and the index), the rule for where rules and facts go, at
+// most one digest line (hooks/status.ts) and at most one check of old open work. With the other files in hooks/ and the skills, this is the only
 // code that knows about Claude Code. After the output it adds one `start` line to the event log:
 // which notes this session got, and in what form.
 
@@ -19,6 +19,7 @@ import { MEMORY_RULE, autoMemoryOn } from "./auto-memory.ts";
 import { CHECKPOINT_RULE, COMPACTED_RULE } from "./checkpoint-rule.ts";
 import { startRecovery, wanted } from "./recover-run.ts";
 import { dueScope, startAutoAudit } from "./audit-auto.ts";
+import { type Check, agentMadeT3Thread, handOutCheck } from "./open-work-check.ts";
 import { digestLine, findItems, lookFor } from "./status.ts";
 import { workAfter } from "./transcript.ts";
 
@@ -138,11 +139,27 @@ try {
       output = whole ?? (due ? (fits(digestLine(items, false)) ?? head) : head);
     }
   }
+  // False when the digest line had no room for what it counted. Read before more lines are added.
+  const countedFits = didItems === 0 || output !== head;
+  // At the new start of a session a person watches, the agent checks one old open-work note. In T3
+  // Code that is a thread the user started. The line comes last, so it never takes the room of the
+  // notes or of the digest line. A recovery run or an audit agent gets none.
+  let check: Check | null = null;
+  if (fresh && store.exists() && !agentMadeT3Thread() && !process.env[RECOVER_ENV] && !process.env[RUN_ENV]) {
+    try {
+      check = handOutCheck(store, repo.scope, OUTPUT_LIMIT - output.length - 2);
+      if (check) output = `${output}\n${check.line}\n`;
+    } catch {
+      // the next start tries again
+    }
+  }
   if (store.exists() && text && !stale?.fresh) detached(store, ["stale", "--repo", cwd, "--quiet"]);
   // The reservation is final only when the output is written. A start that dies first gives it back.
   // So does a start whose line has no room for what it counted: the next start counts it.
   const wrote = await new Promise<boolean>((done) => process.stdout.write(output, (error) => done(!error)));
-  if (window) settle(store, key, window, wrote && (didItems === 0 || output !== head), Math.max(0, HOOK_MS - performance.now() - AFTER_SETTLE_MS));
+  // The note of the check is marked only now, so a start whose output is lost leaves it due.
+  check?.settle(wrote);
+  if (window) settle(store, key, window, wrote && countedFits, Math.max(0, HOOK_MS - performance.now() - AFTER_SETTLE_MS));
   // The log comes after the output, so it can never change or delay what the session gets.
   const { briefs, index, bodies } = context.charsBy;
   logEvent(store, {
