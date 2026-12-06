@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readLog } from "../cli/log.ts";
-import { CLAIM_MS, readAttempts, readClaim, readLedger, takeClaim } from "../cli/recovery.ts";
+import { judgments, readLog, summarize } from "../cli/log.ts";
+import { CLAIM_MS, loadedNotes, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim, undoRecovery } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
+import { RUN_FOLDERS, RUN_MARK, sweepFolders, trackFolder } from "../cli/temp.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
-import { ROOT, kb, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
+import { ROOT, kb, logAt, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
 const FAKE = join(ROOT, "test", "fixtures", "fake-recover-agent.sh");
 const HOOK = join(ROOT, "hooks", "session-start.ts");
@@ -141,6 +142,9 @@ describe("the automatic recovery", () => {
     try {
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toMatchObject({ session: "s1" });
+      // The dead runner left its folder with the conversation. Its helper still runs in it.
+      const left = readFileSync(`${pids}.cwd`, "utf8").trim();
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
       process.env.FAKE_RECOVER = "save";
       // Past the 10 minutes of a run, the claim still blocks, and the helper runs on.
       for (const minutes of [0, 11]) expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + minutes * 60_000) })).toEqual([]);
@@ -150,6 +154,12 @@ describe("the automatic recovery", () => {
       expect(done).toMatchObject({ session: "s1", saved: true });
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toBeNull();
+      // The takeover says nothing of the old helper: its folder stays while it runs.
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
+      process.kill(agent, "SIGKILL");
+      for (let i = 0; i < 200 && runs(agent); i++) await Bun.sleep(25);
+      await runRecovery(store, { cwd: dir, by: "now" });
+      expect(existsSync(left)).toBe(false);
     } finally {
       try {
         process.kill(agent, "SIGKILL");
@@ -160,6 +170,69 @@ describe("the automatic recovery", () => {
       delete process.env.FAKE_SLEEP;
     }
   }, 30_000);
+
+  // A record is a file. A later run removes a folder by the path in it, so a wrong path must remove nothing.
+  test("a later run removes only a real folder of a run in the temp folder, and follows no link out of it", () => {
+    const store = tempStore();
+    const base = tempDir();
+    const system = join(base, "tmp");
+    const outside = join(base, "kb-recover-outside");
+    const kept = join(system, "kept");
+    const nested = join(kept, "kb-recover-nested");
+    const link = join(system, "kb-recover-link");
+    const mine = join(system, "kb-recover-mine");
+    for (const dir of [outside, nested, mine]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(kept, "file"), "text");
+    symlinkSync(kept, link);
+    symlinkSync(kept, join(mine, "out"));
+    // Each folder holds the nonce of its record, so only the path of the record can save it.
+    for (const dir of [outside, nested, kept, mine]) writeFileSync(join(dir, RUN_MARK), "n");
+    const dead = Bun.spawnSync(["true"]).pid;
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/${i}.json`), JSON.stringify({ dir, nonce: "n", group: dead }));
+    }
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      sweepFolders(store);
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
+    for (const path of [outside, nested, link, join(kept, "file")]) expect(existsSync(path), path).toBe(true);
+    expect(existsSync(mine)).toBe(false);
+  });
+
+  // A path on a record can name a folder that another run made since, which may still work in it.
+  test("a record removes only the folder that holds the nonce of its run", () => {
+    const store = tempStore();
+    const system = tempDir();
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      const live = join(realpathSync(system), "kb-audit-global-live");
+      mkdirSync(live);
+      trackFolder(store, live);
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/stale.json`), JSON.stringify({ dir: live, nonce: "of another run", group: Bun.spawnSync(["true"]).pid }));
+      sweepFolders(store);
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
+  });
+
+  // A write of a record that crashed leaves a file that no sweep reads as a record.
+  test("a later run removes the old file of a record write that crashed, and not a new one", () => {
+    const store = tempStore();
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    const [old, fresh] = ["1-aaaa", "2-bbbb"].map((end) => store.statePath(`${RUN_FOLDERS}/kb-audit-x.json.tmp-${end}`));
+    for (const path of [old!, fresh!]) writeFileSync(path, "{");
+    const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+    utimesSync(old!, hoursAgo, hoursAgo);
+    sweepFolders(store);
+    expect(existsSync(old!)).toBe(false);
+    expect(existsSync(fresh!)).toBe(true);
+  });
 
   // A helper that hangs must not hold its session, or the runner, for ever.
   test("the runner ends its own helper after the time of a run, and the helper has a turn limit", async () => {
@@ -180,6 +253,40 @@ describe("the automatic recovery", () => {
     }
     const args = recoverArgs("the prompt", dir);
     expect(args[args.indexOf("--max-turns") + 1]).toBe(String(MAX_TURNS));
+  }, 30_000);
+
+  // A process that the helper started would go on after the helper, and the folder of the run would stay.
+  test("the time limit and a stop of the runner end the processes that the helper started too", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const started: number[] = [];
+    const child = (pids: string) => {
+      const pid = Number(readFileSync(`${pids}.child`, "utf8").trim());
+      started.push(pid);
+      return pid;
+    };
+    const ended = async (pid: number) => {
+      for (let i = 0; i < 200 && runs(pid); i++) await Bun.sleep(25);
+      return !runs(pid);
+    };
+    const limit = join(tempDir(), "pids");
+    const stop = join(tempDir(), "pids");
+    Object.assign(process.env, { FAKE_RECOVER: "fork", FAKE_PIDS: limit, FAKE_SLEEP: "20" });
+    try {
+      await runRecovery(store, { cwd: dir, by: "now", runMs: 500 });
+      expect(await ended(child(limit))).toBe(true);
+      const env = { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_PIDS: stop };
+      const runner = Bun.spawn([process.execPath, join(ROOT, "hooks", "recover-run.ts"), "--cwd", dir], { env, stdout: "ignore", stderr: "ignore" });
+      for (let i = 0; i < 400 && !(existsSync(stop) && readFileSync(stop, "utf8")); i++) await Bun.sleep(25);
+      runner.kill("SIGTERM");
+      await runner.exited;
+      expect(await ended(child(stop))).toBe(true);
+    } finally {
+      for (const pid of started) if (runs(pid)) process.kill(pid, "SIGKILL");
+      delete process.env.FAKE_PIDS;
+      delete process.env.FAKE_SLEEP;
+    }
   }, 30_000);
 
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
@@ -365,6 +472,120 @@ describe("the automatic recovery", () => {
     process.env.FAKE_RECOVER = "save";
     expect((await runRecovery(store, { cwd: dir, by: "now" })).map((d) => [d.session, d.saved])).toEqual([["s1", true]]);
     expect(readLog(store).some((e) => e.ev === "unsaved" && e.session === "s1")).toBe(true);
+  });
+});
+
+describe("the verdicts of a recovery", () => {
+  // Without them, a session that ended with no save says nothing of the notes it got. And a run
+  // that read the conversation with nobody there must not confirm a note that no person read.
+  test("judges the notes that loaded in the old session, confirms none, and the undo takes the verdicts back", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    const ended = "2026-01-05T10:00:00Z";
+    lost(store, "s1", dir, ended);
+    putNote(store, { id: "held", title: "The build needs the flag", unconfirmed: true });
+    putNote(store, { id: "false", title: "The tests run with no database" });
+    putNote(store, { id: "unsure", title: "The release has two steps" });
+    putNote(store, { id: "judged", title: "The log is in the temp folder" });
+    putNote(store, { id: "indexed", title: "Only a line of the index" });
+    const at = "2026-01-05T09:00:00Z";
+    logAt(store, at, { ev: "start", source: "startup", session: "s1", bodies: [], briefs: ["unsure"], index: ["indexed"], hidden: [], chars: { fixed: 0, index: 0, bodies: 0, total: 0 } });
+    logAt(store, at, { ev: "fire", session: "s1", kind: "cmd", form: "body", note: "held", tool: "Bash", match: "bun run build" });
+    logAt(store, at, { ev: "show", session: "s1", note: "false", why: "task" });
+    logAt(store, at, { ev: "show", session: "s1", note: "judged", why: "task" });
+    logAt(store, at, { ev: "verdict", session: "s1", note: "judged", verdict: "helped" });
+
+    const copy = join(tempDir(), "conversation.md");
+    // The answer also names a note that did not load and one with a verdict already: neither gets one.
+    Object.assign(process.env, { FAKE_RECOVER: "judge", FAKE_ID: "held", FAKE_COPY: copy, FAKE_HELPED: '["held","indexed"]', FAKE_WRONG: '["false","judged"]' });
+    try {
+      expect(await runRecovery(store, { cwd: dir, by: "now" })).toEqual([expect.objectContaining({ session: "s1", saved: true, notes: 0 })]);
+    } finally {
+      for (const name of ["FAKE_COPY", "FAKE_HELPED", "FAKE_WRONG"]) delete process.env[name];
+    }
+    const text = readFileSync(copy, "utf8");
+    expect(text).toContain("held | The build needs the flag");
+    expect(text).toContain("unsure | The release has two steps");
+    expect(text).not.toContain("Only a line of the index");
+    expect(text).not.toContain("The log is in the temp folder");
+
+    const given = () => readLog(store, { session: "s1" }).flatMap((e) => (e.ev === "verdict" && e.recovery ? [[e.note, e.verdict, e.t]] : []));
+    expect(given()).toEqual([["held", "helped", ended], ["false", "wrong", ended]]);
+    expect(store.find("held")!.unconfirmed).toBe(true);
+    // The read of the run is a check, not a use of the note.
+    expect(readLog(store).flatMap((e) => (e.ev === "show" && e.session !== "s1" ? [e.why] : []))).toEqual(["check"]);
+    const counted = () => Object.fromEntries(summarize(readLog(store)).notes.map((n) => [n.id, [n.verdicts.helped, n.verdicts.wrong]]));
+    expect(counted()).toMatchObject({ held: [1, 0], false: [0, 1], unsure: [0, 0], judged: [1, 0], indexed: [0, 0] });
+    expect(judgments(store).get("false")?.wrong).toBe(ended);
+    const did = readLog(store).flatMap((e) => (e.ev === "did" ? [[e.kind, e.command]] : []));
+    expect(did).toEqual([["recover-verdicts", "kb trash --recovered-from s1"]]);
+
+    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    expect([undo.code, undo.stdout]).toEqual([0, expect.stringContaining("took back the verdicts on: held, false")]);
+    expect(counted()).toMatchObject({ held: [0, 0], false: [0, 0], judged: [1, 0] });
+    expect(judgments(store).get("false")).toBeUndefined();
+  });
+
+  // A session can open a note of another repo. A run reads only this session, so it must not flag that note there.
+  test("judges only the notes of the recovered repo and the global ones", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    const [here, there] = ["github.com/example/here", "github.com/example/there"];
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z", here);
+    putNote(store, { id: "own", scope: here });
+    putNote(store, { id: "everywhere" });
+    putNote(store, { id: "foreign", scope: there });
+    for (const note of ["own", "everywhere", "foreign"]) logAt(store, "2026-01-05T09:00:00Z", { ev: "show", session: "s1", note, why: "task" });
+    const copy = join(tempDir(), "conversation.md");
+    Object.assign(process.env, { FAKE_RECOVER: "judge", FAKE_ID: "own", FAKE_COPY: copy, FAKE_HELPED: "[]", FAKE_WRONG: '["own","everywhere","foreign"]' });
+    try {
+      await runRecovery(store, { cwd: dir, by: "now" });
+    } finally {
+      for (const name of ["FAKE_COPY", "FAKE_HELPED", "FAKE_WRONG"]) delete process.env[name];
+    }
+    expect(readFileSync(copy, "utf8")).not.toContain("foreign |");
+    const judged = () => readLog(store, { session: "s1" }).flatMap((e) => (e.ev === "verdict" ? [e.note] : []));
+    expect(judged()).toEqual(["own", "everywhere"]);
+
+    // The scope is checked again at the record: a note can move while the run works.
+    const mark = { session: "s2", transcript: "", cwd: dir, ended: "2026-01-05T10:00:00Z" };
+    expect(recordRecoveryVerdicts(store, mark, "run-2", here, [{ id: "foreign", verdict: "wrong" }])).toBe(0);
+    expect(readLog(store, { session: "s2" })).toEqual([]);
+  });
+
+  // The list must be of the part that the run reads. The log has whole seconds and a mark has more.
+  test("lists what loaded between the checkpoint and the end, with both seconds", () => {
+    const store = tempStore();
+    const loads: [string, string][] = [["before", "2026-01-05T08:59:59Z"], ["at-checkpoint", "2026-01-05T09:00:00Z"], ["at-end", "2026-01-05T10:00:00Z"], ["after", "2026-01-05T10:00:01Z"]];
+    for (const [note, at] of loads) {
+      putNote(store, { id: note });
+      logAt(store, at, { ev: "show", session: "s1", note, why: "task" });
+    }
+    const mark = { session: "s1", transcript: "", cwd: "", since: "2026-01-05T09:00:00.500Z", ended: "2026-01-05T10:00:00.250Z" };
+    expect(loadedNotes(store, mark, "global").map((n) => n.id)).toEqual(["at-checkpoint", "at-end"]);
+  });
+
+  // `kb log` shows the note as unjudged after the undo, so a later recovery must be able to judge it.
+  test("a note whose verdict was taken back can be judged again", () => {
+    const store = tempStore();
+    putNote(store, { id: "noted" });
+    logAt(store, "2026-01-05T09:00:00Z", { ev: "show", session: "s1", note: "noted", why: "task" });
+    const mark = { session: "s1", transcript: "", cwd: "", ended: "2026-01-05T10:00:00Z" };
+    const listed = () => loadedNotes(store, mark, "global").map((n) => n.id);
+    recordRecoveryVerdicts(store, mark, "run-1", "global", [{ id: "noted", verdict: "wrong" }]);
+    expect(listed()).toEqual([]);
+    undoRecovery(store, "s1");
+    expect(listed()).toEqual(["noted"]);
+  });
+
+  // A recovery verdict has the time of the session end, and a live verdict can have that second too.
+  test("taking a verdict back keeps a live verdict of the same second", () => {
+    const store = tempStore();
+    const at = "2026-01-05T10:00:00Z";
+    logAt(store, at, { ev: "verdict", session: "s1", note: "noted", verdict: "helped" });
+    logAt(store, at, { ev: "verdict", session: "s1", note: "noted", verdict: "wrong", recovery: "run-1" });
+    logAt(store, at, { ev: "unverdict", session: "s1", note: "noted", verdict: "wrong", recovery: "run-1" });
+    expect(summarize(readLog(store)).notes.map((n) => n.verdicts)).toEqual([{ helped: 1, "not-needed": 0, wrong: 0 }]);
   });
 });
 

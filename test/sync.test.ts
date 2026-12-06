@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { buildContext } from "../cli/context.ts";
 import { judgments, lastActivity } from "../cli/log.ts";
+import { recordRecoveryVerdicts, undoRecovery } from "../cli/recovery.ts";
 import { findStale } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { tidyTrash } from "../cli/write.ts";
@@ -76,6 +77,22 @@ describe("kb sync", () => {
       expect(existsSync(join(store.home, "usage"))).toBe(false);
       expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
     }
+  });
+
+  // The roll-up is written once per day. A verdict that was taken back must not stay on the other machine until then.
+  test("a verdict of a recovery that is taken back leaves the other machine with the next sync, on the same day", () => {
+    const { a, b } = twoMachines();
+    putNote(a, { id: "judged" });
+    const mark = { session: "s1", transcript: "", cwd: plain(), ended: daysAgo(2) };
+    recordRecoveryVerdicts(a, mark, "run-1", "global", [{ id: "judged", verdict: "wrong" }]);
+    expect(syncNow(a).status).toBe("ok");
+    expect(syncNow(b).status).toBe("ok");
+    expect(judgments(b).get("judged")?.wrong).toBe(mark.ended);
+
+    undoRecovery(a, "s1");
+    expect(syncNow(a).status).toBe("ok");
+    expect(syncNow(b).status).toBe("ok");
+    expect(judgments(b).get("judged")?.wrong).toBeUndefined();
   });
 
   test("the event log stays on its machine, and its roll-up reaches the other one with a sync", () => {

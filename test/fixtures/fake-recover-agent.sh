@@ -15,6 +15,11 @@ case "$FAKE_RECOVER" in
   save)
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
     answer ;;
+  judge)
+    # The verdicts of the answer, as the test gives them. First the run reads one note, as a real run would.
+    cp "$PWD/conversation.md" "$FAKE_COPY"
+    kb show "$FAKE_ID" > /dev/null
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"report":"ok","rules":[],"failed":"","helped":%s,"wrong":%s}}\n' "$FAKE_HELPED" "$FAKE_WRONG" ;;
   limit)
     # A note, then the user sets the daily limit to 0 while the run works.
     add "{\"title\":\"The build of $session needs a flag\",\"kind\":\"decision\",\"scope\":\"global\",\"new\":true,\"body\":\"Session $session found it.\"}"
@@ -34,6 +39,13 @@ case "$FAKE_RECOVER" in
     answer ;;
   sleep)
     # A run that hangs: it says its process id, then becomes a sleep of FAKE_SLEEP seconds with that id.
+    pwd -P >> "$FAKE_PIDS.cwd"
+    echo "$$" >> "$FAKE_PIDS"
+    exec sleep "${FAKE_SLEEP:-5}" ;;
+  fork)
+    # A run that hangs, with a process of its own that goes on in the background.
+    sleep "${FAKE_SLEEP:-5}" > /dev/null 2>&1 &
+    echo "$!" >> "$FAKE_PIDS.child"
     echo "$$" >> "$FAKE_PIDS"
     exec sleep "${FAKE_SLEEP:-5}" ;;
   beside)
