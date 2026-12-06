@@ -5,7 +5,7 @@ import { basename, join, relative } from "node:path";
 import { idsWithHistory, rollUp } from "./log.ts";
 import { type Note, parseNote, serializeNote } from "./note.ts";
 import { clearStaleCache } from "./stale.ts";
-import { type Store, userHome, withLock, writeAtomic } from "./store.ts";
+import { type Store, gitEnv, userHome, withLock, writeAtomic } from "./store.ts";
 
 export interface SyncResult {
   status: "ok" | "no-remote" | "busy" | "conflict" | "error";
@@ -35,7 +35,7 @@ const LOCK_STALE_MS = 600_000;
 
 function run(store: Store, ...args: string[]): { ok: boolean; out: string; err: string } {
   const env = {
-    ...process.env,
+    ...gitEnv(),
     GIT_TERMINAL_PROMPT: "0", // never wait for a password
     GIT_EDITOR: "true", // a rebase that continues keeps the message of its commit
     GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
