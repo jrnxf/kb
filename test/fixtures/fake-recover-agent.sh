@@ -39,6 +39,13 @@ case "$FAKE_RECOVER" in
     answer ;;
   sleep)
     # A run that hangs: it says its process id, then becomes a sleep of FAKE_SLEEP seconds with that id.
+    pwd -P >> "$FAKE_PIDS.cwd"
+    echo "$$" >> "$FAKE_PIDS"
+    exec sleep "${FAKE_SLEEP:-5}" ;;
+  fork)
+    # A run that hangs, with a process of its own that goes on in the background.
+    sleep "${FAKE_SLEEP:-5}" > /dev/null 2>&1 &
+    echo "$!" >> "$FAKE_PIDS.child"
     echo "$$" >> "$FAKE_PIDS"
     exec sleep "${FAKE_SLEEP:-5}" ;;
   beside)

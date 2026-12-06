@@ -1,5 +1,6 @@
 #!/bin/sh
 # Stands in for `claude -p` in the tests. FAKE_AUDIT says what it does.
+: > "$FAKE_OUT/started"
 # It first runs a bare `kb audit`, as the skill does, to show that an agent never starts another agent.
 kb audit > "$FAKE_OUT/status.txt" 2>&1
 pwd -P > "$FAKE_OUT/cwd.txt"
@@ -61,5 +62,10 @@ case "$FAKE_AUDIT" in
   # Ends with code 0 and no proposal, as a run that was denied its tools does.
   silent) answer 'I could not write the proposal file.' ;;
   slow) sleep 30 ;;
+  # Kills the shell that started it, and goes on alone.
+  orphan)
+    echo "$$" > "$FAKE_OUT/pid"
+    kill -9 "$PPID"
+    exec sleep 30 ;;
   *) echo "boom"; exit 3 ;;
 esac

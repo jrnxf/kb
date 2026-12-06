@@ -4,15 +4,16 @@
 // The user picks in the page, or the weekly run applies the picks that one undo takes back. This
 // file starts that agent and says where its run stands.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import type { Subprocess } from "bun";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readAudit } from "./audit.ts";
 import { KbError } from "./note.ts";
-import { type Store, writeAtomic } from "./store.ts";
+import { type Store, withLock, writeAtomic } from "./store.ts";
 import { NO_SYNC_ENV } from "./sync.ts";
+import { AUDIT_TMP, GATE, lives, openGate, sweepFolders, trackFolder } from "./temp.ts";
 import type { AuditRunState } from "./wire.ts";
 import { nowIso } from "./write.ts";
 
@@ -28,6 +29,8 @@ export const BASE_ENV = "KB_AUDIT_BASE";
 export const READ_FILE = "audit-auto-read.json";
 
 const RUNS = "audit-runs.json";
+/** One start at a time in a store, from the read of the run records to their write. */
+export const LAUNCH_LOCK = "audit-launch-lock";
 const PLUGIN = join(import.meta.dir, "..");
 const BASH = "/bin/bash";
 
@@ -52,14 +55,12 @@ export function readJson<T>(store: Store, name: string): Record<string, T> {
   }
 }
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
+/**
+ * The agent of the run still works: its shell wrote no exit code, and a process of its group lives.
+ * The group, not the shell alone: an agent whose shell died goes on. The pid of a dead shell that a
+ * new process got leads no group, so it does not count.
+ */
+const working = (run: Run) => !existsSync(run.exit) && lives(-run.pid);
 
 /** The last lines of the agent's output: what it said when it stopped. */
 function tail(path: string, lines = 12): string {
@@ -145,7 +146,7 @@ export function runState(store: Store, scope: string): AuditRunState | undefined
   try {
     code = Number(readFileSync(run.exit, "utf8").trim());
   } catch {
-    if (alive(run.pid)) return { ...base, status: "running" };
+    if (lives(-run.pid)) return { ...base, status: "running" };
   }
   // An agent that ends with no proposal found nothing to change only when it says so in its last
   // line. A run that was denied its tools also ends with code 0, so the code alone says nothing.
@@ -280,6 +281,9 @@ function agentCommand(prompt: string, model: string, dir: string, auto: boolean)
   return [claude, ...args];
 }
 
+/** The shell of one run. It leads the process group of the run, and its stdin is the gate. */
+export type Agent = Subprocess<"pipe", number, number>;
+
 /** A model name, or a full model id such as a Bedrock or Vertex ARN. It must not read as a flag. */
 const MODEL = /^[A-Za-z0-9][\w.:/[\]-]*$/;
 
@@ -313,36 +317,54 @@ export function startRun(store: Store, scope: string, root?: string): AuditRunSt
 /**
  * Start the agent, and return its state and its process. The weekly run (`auto`) waits for the
  * process and ends it at its time limit. The run folder is made here and removed when the agent ends.
+ * The shell waits at a gate until the folder record and the run record name its process group, so no
+ * agent runs that a later command cannot find. When a record cannot be written, no agent runs.
+ * One start at a time holds LAUNCH_LOCK, so no start replaces the record of a run that another one made.
  */
-export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: ChildProcess; dir?: string } {
+export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: Agent; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
+  store.ensure();
+  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto), { waitMs: 10_000, staleMs: 60_000 });
+  if (!done) throw new KbError("another command is starting an audit. Run this one again.");
+  return done;
+}
+
+function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun): ReturnType<typeof launch> {
   const now = runState(store, scope);
   const notice = costNotice(store);
-  if (now?.status === "running") return { state: { ...now, notice } };
-  store.ensure();
+  // A run record is replaced only when its agent works no more, also after the agent saved a proposal.
+  if (now && (now.status === "running" || working(readJson<Run>(store, RUNS)[scope]!))) return { state: { ...now, notice } };
+  // The shell removes the run folder when the agent ends. A run whose processes all ended with no
+  // cleanup leaves it, and the sweep removes it. While one process of its group lives, it stays.
+  sweepFolders(store);
   if (scope !== "global" && !root) throw new KbError(`kb does not know where ${scope} is checked out`);
   const started = nowIso();
   const stamp = started.replace(/[^0-9]/g, "");
   const safe = scope.replace(/[^a-z0-9.-]/gi, "_");
   // The real path: a rule with a path that a link leads through matches no file.
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), `kb-audit-${safe}-`)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `${AUDIT_TMP}${safe}-`)));
   const cwd = root ?? dir;
   // Two scopes can have one safe name (a_b/c and a/b_c), so a random part keeps each launch to its own log and exit file.
   const log = store.statePath(`audit-${safe}-${stamp}-${randomBytes(4).toString("hex")}.log`);
   const exit = `${log}.exit`;
-  let child: ChildProcess;
+  let folder: ReturnType<typeof trackFolder> | undefined;
+  let child: Agent | undefined;
   try {
+    folder = trackFolder(store, dir);
     writeAtomic(log, "");
     rmSync(exit, { force: true });
     const [command, ...args] = agentCommand(auditPrompt(dir, auto !== undefined), auditModel(store), dir, auto !== undefined);
     const out = openSync(log, "a");
     // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
     // from an agent that found nothing to change. It also ends with that code, for a runner that waits for it.
-    const script = `"$@"; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
-    child = spawn("/bin/sh", ["-c", script, "sh", command!, ...args], {
+    const script = `${GATE}; "$@" </dev/null; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
+    // Bun.spawn, not node:child_process: node can lose the word of the gate when the command exits at once.
+    child = Bun.spawn(["/bin/sh", "-c", script, "sh", command!, ...args], {
       cwd,
       detached: true,
-      stdio: ["ignore", out, out],
+      stdin: "pipe",
+      stdout: out,
+      stderr: out,
       // The Bash tool loads the functions and aliases of the user's shell, and a zsh function named
       // `kb` wins over PATH. Bash reads no zsh file, so the `kb` of this plugin runs.
       env: {
@@ -359,13 +381,18 @@ export function launch(store: Store, scope: string, root?: string, auto?: AutoRu
       },
     });
     closeSync(out);
+    folder.group(child.pid);
+    const runs = readJson<Run>(store, RUNS);
+    writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
+    openGate(child.stdin);
   } catch (error) {
+    // A closed gate ends the shell before the agent.
+    child?.stdin.end();
     rmSync(dir, { recursive: true, force: true });
+    folder?.drop();
     throw error;
   }
   if (!auto) child.unref();
-  const runs = readJson<Run>(store, RUNS);
-  writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid!, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
   return { state: { scope, started, log, status: "running", notice, ...(auto ? { auto: true as const } : {}) }, child, dir };
 }
 
