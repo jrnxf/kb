@@ -651,6 +651,17 @@ describe("kb sync", () => {
 
   /** The text with one line replaced. */
   const withLine = (text: string, index: number, to: string) => text.split("\n").map((line, i) => (i === index ? to : line)).join("\n");
+  /** Run work as one machine: its own git identity and its own clock, so two machines never make one commit by chance. */
+  function asMachine<T>(name: string, at: string, work: () => T): T {
+    const keys = ["GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"];
+    const saved = keys.map((key) => process.env[key]);
+    Object.assign(process.env, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name, GIT_AUTHOR_EMAIL: `${name}@example.com`, GIT_COMMITTER_EMAIL: `${name}@example.com`, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at });
+    try {
+      return work();
+    } finally {
+      keys.forEach((key, i) => (saved[i] === undefined ? delete process.env[key] : (process.env[key] = saved[i])));
+    }
+  }
   const bothSyncs = ["the machine that verified", "the machine that edited"];
   const trashOrders = ["the machine that trashed first", "the machine that trashed last"];
 
@@ -704,17 +715,19 @@ describe("kb sync", () => {
       syncNow(a);
       syncNow(b);
       // Two weekly audits trash the note at two times, and each also changes a line.
-      const trash = (store: Store, line: number, at: string) => {
-        expect(kb(store, ["trash", "same"]).code).toBe(0);
-        store.writeNote({ ...store.find("same")!, body: withLine(lines("The original line"), line, `Line ${line} changed`), trashed_at: at }, true);
-      };
+      const trash = (store: Store, line: number, at: string) =>
+        asMachine(store === a ? "machine-a" : "machine-b", at, () => {
+          expect(kb(store, ["trash", "same"]).code).toBe(0);
+          store.writeNote({ ...store.find("same")!, body: withLine(lines("The original line"), line, `Line ${line} changed`), trashed_at: at }, true);
+        });
       trash(a, 3, "2026-02-01T00:00:00Z");
       trash(b, 30, "2026-03-01T00:00:00Z");
       const [first, last] = second === trashOrders[0] ? [b, a] : [a, b];
-      expect(syncNow(first).status).toBe("ok");
-      const result = syncNow(last);
+      const sync = (store: Store) => asMachine(store === a ? "machine-a" : "machine-b", store === a ? "2026-02-02T00:00:00Z" : "2026-03-02T00:00:00Z", () => syncNow(store));
+      expect(sync(first).status).toBe("ok");
+      const result = sync(last);
       expect(result).toMatchObject({ status: "ok", combined: ["same"] });
-      expect(syncNow(first).status).toBe("ok");
+      expect(sync(first).status).toBe("ok");
       for (const store of [a, b]) {
         expect(store.notes()).toEqual([]);
         expect(store.notes({ trashed: true }).map((n) => n.id)).toEqual(["same"]);
