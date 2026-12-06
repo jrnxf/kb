@@ -91,6 +91,13 @@ describe("kb audit undo", () => {
     expect(found(one)).toEqual(all);
   });
 
+  test("a lookup from a linked worktree finds the main checkout when its path holds a newline", () => {
+    const main = tempRepo({ name: "ma\nin" });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
+    expect(checkoutsOnDisk(worktree).map((path) => fs.realpathSync(path)).sort()).toEqual([main, worktree].map((path) => fs.realpathSync(path)).sort());
+  });
+
   test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
     const { store, file, picks } = setup();
     const missing = () => (kb(store, ["status", "--json"]).json.items as { kind: string; what: string; command: string }[]).filter((item) => item.kind === "rule-missing");
