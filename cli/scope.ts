@@ -54,6 +54,13 @@ export function mainCheckout(root: string): string {
   }
 }
 
+/** True when the checkout at `root` is a linked worktree: its git dir is not the common one. */
+export function linkedWorktree(root: string): boolean {
+  const dirs = git(root, "rev-parse", "--git-dir", "--git-common-dir");
+  const [own, common] = dirs.out.split("\n");
+  return dirs.ok && !!own && !!common && resolve(root, own) !== resolve(root, common);
+}
+
 /**
  * Resolve the scope for a path.
  * With an origin remote: the normalised remote. Without one: the directory name of the main

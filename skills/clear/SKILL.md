@@ -9,6 +9,7 @@ allowed-tools: Bash(kb *), Bash(kb-transcript --remove-memory *), Bash(kb-transc
 # kb clear
 
 Read `<this skill's base directory>/../save/SKILL.md` and follow every step of it, with these arguments: $ARGUMENTS
+That file reaches you with its placeholders not filled in. The session id in it is `${CLAUDE_SESSION_ID}`, and the project folder is `${CLAUDE_PROJECT_DIR}`.
 
 When this turn ends, kb runs `/clear` by itself if all of these are true:
 
@@ -18,6 +19,6 @@ When this turn ends, kb runs `/clear` by itself if all of these are true:
 
 So:
 
-- When a step needs the user's answer, such as a repo rule that waits for a yes, ask the question and stop. Write no report. The session then stays, and the user runs `/kb:clear` again after the answer.
+- When a step needs the user's answer, such as a repo rule from auto memory that waits for a yes, ask the question and stop. Write no report. The session then stays, and the user runs `/kb:clear` again after the answer.
 - When the verdict is `**Not safe to clear**`, write it as the save skill says. The session then stays.
 - Never write `**Safe to clear**` unless step 6 succeeded.

@@ -447,6 +447,21 @@ describe("plugin files", () => {
     expect(existsSync(join(ROOT, "skills", "recover", "..", "save", "SKILL.md"))).toBe(true);
   });
 
+  // The save by itself skipped every rule. The checks are on commands and field names, not on sentences.
+  test("both skills that write a rule take its file from kb for the session's project, and may run no git", () => {
+    const skill = (name: string) => readFileSync(join(ROOT, "skills", name, "SKILL.md"), "utf8");
+    const auto = skill("save").slice(skill("save").indexOf("\n## A save you started yourself"), skill("save").indexOf("\n## 1. "));
+    expect(auto).not.toMatch(/Skip[^\n]*"Write a rule"/);
+    for (const name of ["save", "note"]) {
+      // A shell has no CLAUDE_PROJECT_DIR: Claude Code writes the folder into the skill text. Without it, a `cd` picks the repo.
+      expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json');
+      for (const field of ["repo.target.path", "outside", "ignored", "tracked", "repo.linkedWorktree"]) expect(skill(name), `${name}: ${field}`).toContain(field);
+      expect(/^allowed-tools: .*$/m.exec(skill(name))?.[0], name).not.toContain("git");
+    }
+    // The clear skill reads the save skill from disk, where no placeholder is filled in.
+    for (const name of ["CLAUDE_SESSION_ID", "CLAUDE_PROJECT_DIR"]) expect(skill("clear")).toContain(`\`\${${name}}\``);
+  });
+
   // /kb:clear runs the steps of /kb:save, so the two cannot drift apart.
   test("the clear skill follows the save skill, which ends with a verdict the clear reads", () => {
     const save = readFileSync(join(ROOT, "skills", "save", "SKILL.md"), "utf8");

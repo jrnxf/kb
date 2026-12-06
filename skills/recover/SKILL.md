@@ -146,7 +146,7 @@ For each session, in order:
 - `kb saved` answers that the session runs again, or that it ran again and ended: say so, leave it unsaved, and go on. A later `/kb:recover` reads it again.
 - Its report lists rules: ask the user which of them still hold. The session is old, and the user can have changed their mind.
   Ask with the AskUserQuestion tool when you have it: one question per rule, with the options "Still holds" and "Drop it".
-  Write each rule the user confirms as /kb:note does: `kb instructions` names the file, and one short line goes in it.
+  Write each rule the user confirms as /kb:note does: `kb instructions --json` names the file (`global.path` or `repo.target.path`), and one short line goes in it.
   A rule of another repo goes to that repo: run `kb instructions --repo <dir>`. With no `dir`, give the user the rule, and write it nowhere.
   Run `kb saved <session> --ended <ended>` after the user answered, and never before.
 
