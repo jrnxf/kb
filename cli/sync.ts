@@ -1,7 +1,7 @@
 // Sync between machines through the store's git remote. Never blocks a session.
 
-import { readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, join, relative } from "node:path";
 import { idsWithHistory, rollUp } from "./log.ts";
 import { type Note, parseNote, serializeNote } from "./note.ts";
 import { clearStaleCache } from "./stale.ts";
@@ -12,6 +12,8 @@ export interface SyncResult {
   detail: string;
   /** The notes that two machines changed, which this sync merged. */
   merged?: MergedNote[];
+  /** The notes that one machine deleted and the other changed, which this sync put in the trash. */
+  deleted?: string[];
   /** The files that two machines changed, which kb could not merge. */
   files?: string[];
 }
@@ -94,6 +96,7 @@ function syncLocked(store: Store, now: Date): SyncResult {
     rollUp(store, now);
     store.commit("kb: sync", { all: true });
     const merged: MergedNote[] = [];
+    const deleted: string[] = [];
     const fail = (status: "conflict" | "error", detail: string): SyncResult => {
       writeFileSync(store.syncErrorPath(), `${detail}\n`);
       return { status, detail };
@@ -112,11 +115,14 @@ function syncLocked(store: Store, now: Date): SyncResult {
       const rebase = store.withGitLock(() => rebaseOnto(store, `${remote}/${branch}`, now));
       // A write that holds the lock for a long time is not a conflict: nothing is wrong, and the next sync tries again.
       if (!rebase) return { status: "busy", detail: "a write holds the store's git lock" };
+      if ("blocked" in rebase) return fail("error", `a file is at ${short(store)}/${rebase.blocked}, on this machine or on the remote, where this sync must write a note. Move it away there, then run \`kb sync\`.`);
+      if ("error" in rebase) return fail("error", rebase.error);
       if ("files" in rebase) {
         const result = fail("conflict", conflictDetail(store, remote, branch, rebase.files));
         return { ...result, files: rebase.files };
       }
       merged.push(...rebase.merged);
+      deleted.push(...rebase.deleted);
     } else if (hasRemoteBranch) {
       return fail("error", `the store has no commit yet but the remote has. Move ${short(store)} away, clone the remote to it, then run \`kb sync\`.`);
     }
@@ -129,11 +135,13 @@ function syncLocked(store: Store, now: Date): SyncResult {
     // Notes may have arrived from another machine, so rebuild the generated files.
     store.writeIndex();
     clearStaleCache(store);
-    if (merged.length > 0) {
-      const lines = merged.map((m) => mergedLine(m.id, m.copy, m.kept));
-      return { status: "ok", detail: `the store matches the remote. ${lines.join(" ")}`, merged };
-    }
-    return { status: "ok", detail: "the store matches the remote" };
+    const lines = [...merged.map((m) => mergedLine(m.id, m.copy, m.kept)), ...deleted.map(deletedLine)];
+    return {
+      status: "ok",
+      detail: lines.length > 0 ? `the store matches the remote. ${lines.join(" ")}` : "the store matches the remote",
+      ...(merged.length > 0 ? { merged } : {}),
+      ...(deleted.length > 0 ? { deleted } : {}),
+    };
   } finally {
     touch(store.statePath("sync-last"));
   }
@@ -157,6 +165,8 @@ function conflictDetail(store: Store, remote: string, branch: string, files: str
 /** The line for a note that a sync merged. It names the copy in the trash, which stays there until someone acts. */
 const mergedLine = (id: string, copy: string, kept?: MergedNote["kept"]) =>
   `Two machines changed ${id}: kb kept the copy verified last${kept ? ` (from ${kept})` : ""} and put the other in the trash as ${copy}. Compare them with \`kb show ${id}\` and \`kb show ${copy}\`, then bring what the copy adds into ${id} and \`kb delete ${copy}\`.`;
+
+const deletedLine = (id: string) => `One machine deleted ${id} and the other changed it: it is in the trash with the change. \`kb restore ${id}\` brings it back.`;
 
 /**
  * A line for each conflict copy in the trash: the session start shows them. The copy is a note
@@ -189,6 +199,8 @@ interface Plan {
   /** A path to remove, when the note moved. */
   remove?: string;
   localWins: boolean;
+  /** One side deleted the note and the other changed it. */
+  deleted?: true;
 }
 
 /**
@@ -198,23 +210,69 @@ interface Plan {
  * names what conflicts. Several local commits that changed one note conflict once for each, so on
  * the first conflict they replay as one commit, and the note gets one decision and one copy.
  */
-function rebaseOnto(store: Store, upstream: string, now: Date): { merged: MergedNote[] } | { files: string[] } {
+type Rebased = { merged: MergedNote[]; deleted: string[] } | { files: string[] } | { blocked: string } | { error: string };
+
+function rebaseOnto(store: Store, upstream: string, now: Date): Rebased {
   const before = run(store, "rev-parse", "HEAD").out;
+  const base = run(store, "merge-base", "HEAD", upstream).out;
+  const moves = base ? deletedAndMoved(store, base, before, upstream) : [];
+  // A move to the trash takes only an empty place, here and on the remote. A file that git has counts
+  // too: the sync commits every stray file before it comes here. Looked at before anything changes.
+  const held = moves.map(counterpart).find((path) => existsSync(join(store.home, path)) || run(store, "cat-file", "-e", `${upstream}:${path}`).ok);
+  if (held) return { blocked: held };
   let squashed = false;
+  // The files that the resolver wrote where there was none. A failed sync must leave none behind.
+  const made: string[] = [];
+  const removeMade = () => {
+    for (const path of made) if (occupied(store, path)) rmSync(join(store.home, path), { force: true });
+  };
   const undo = () => {
     run(store, "rebase", "--abort");
     // The squash is the one change to undo: it left the tree as it was.
     if (squashed) run(store, "reset", "-q", "--soft", before);
+    removeMade();
   };
+  // A delete and a move to another scope can replay with no conflict, and the note is then live
+  // again under the new scope. The delete stays: the note goes to the trash, in a commit of its own.
+  const finish = (merged: MergedNote[], deleted: string[]): Rebased => {
+    const live = moves.flatMap((path) => {
+      const note = readNote(join(store.home, path));
+      return note ? [{ path, note }] : [];
+    });
+    if (live.length === 0) return { merged, deleted };
+    const paths = live.flatMap(({ path }) => [path, counterpart(path)]);
+    const ids = live.map(({ note }) => note.id);
+    const done =
+      live.every(({ path, note }) => "copy" in (apply(store, deletePlan(path, note, now, false), now, new Set(), made) ?? {})) &&
+      run(store, ...identity(store), "commit", "-q", "-m", deletedSubject(ids), "--", ...paths).ok;
+    if (done) return { merged, deleted: [...deleted, ...ids] };
+    // A live note must not reach the remote: take the rebase back.
+    run(store, "reset", "-q", "--", ...paths);
+    run(store, "checkout", "-q", "--", ...live.map(({ path }) => path));
+    removeMade();
+    if (!run(store, "reset", "-q", "--keep", before).ok) return { error: `kb could not commit the trash move, and could not take the rebase back. Run \`git -C ${short(store)} reset --keep ${before}\`, then \`kb sync\`.` };
+    // No rebase by hand here: it would move the merge base past the delete, and the note would stay active.
+    return { error: "kb could not commit the trash move. Run `kb sync` again." };
+  };
+  // The rebase replays one commit at a time, and can find a rename in one that a later commit
+  // hides. As one commit, only the two ends are left, and the check below reads them.
+  const harms = base ? renameCheck(store, base, upstream) : () => false;
+  const commits = run(store, "rev-list", `${upstream}..${before}`).out.split("\n").filter(Boolean);
+  if (commits.length > 1 && commits.some((commit) => harms(`${commit}^`, commit))) {
+    if (!squash(store, upstream)) return { files: [] };
+    squashed = true;
+  }
+  // Without renames, a move shows as a removed and an added file, which planFile reads too.
+  const renames = harms(base, "HEAD") ? ["-X", "no-renames"] : [];
   for (;;) {
-    const step = run(store, "rebase", "-q", "--autostash", upstream);
-    if (step.ok) return { merged: [] };
+    const step = run(store, "rebase", "-q", "--autostash", ...renames, upstream);
+    if (step.ok) return finish([], []);
     const files = run(store, "diff", "--name-only", "--diff-filter=U").out.split("\n").filter(Boolean);
     if (files.length === 0) {
       undo();
       return { files };
     }
-    if (!squashed && Number(run(store, "rev-list", "--count", `${upstream}..${before}`).out) > 1) {
+    if (!squashed && commits.length > 1) {
       run(store, "rebase", "--abort");
       if (!squash(store, upstream)) return { files };
       squashed = true;
@@ -228,29 +286,107 @@ function rebaseOnto(store: Store, upstream: string, now: Date): { merged: Merged
       return { files };
     }
     const merged: MergedNote[] = [];
-    for (const [i, plan] of (plans as Plan[]).entries()) {
-      const copy = apply(store, plan, files[i]!, now, taken);
-      if (copy === null) {
+    const deleted: string[] = [];
+    for (const plan of plans as Plan[]) {
+      const applied = apply(store, plan, now, taken, made);
+      if (!applied || "blocked" in applied) {
         undo();
-        return { files };
+        return applied ?? { files };
       }
+      const { copy } = applied;
       if (copy) merged.push({ id: plan.kept.id, copy, kept: plan.localWins ? "this machine" : "the remote" });
+      if (plan.deleted) deleted.push(plan.kept.id);
     }
     if (!run(store, "rebase", "--continue").ok) {
       undo();
       return { files: [] };
     }
-    return { merged };
+    // The one local commit is the replayed one now (several were squashed). Its message says what the sync did.
+    if (deleted.length > 0) sayDeleted(store, deleted);
+    return finish(merged, deleted);
   }
 }
 
-/** Put the local commits that the remote lacks into one commit. False when git refuses. */
+/**
+ * A check for one step of this side's history, against all that the upstream changed. True when git
+ * reads a note that one side removed, and another note that it added, as one renamed file, and the
+ * other side changed the removed note: a rebase would write that change into the other note. A note
+ * keeps its id, and so its file name, wherever it moves. With no such harm, renames stay on, as
+ * they merge a change into a note that moved.
+ */
+function renameCheck(store: Store, base: string, upstream: string): (from: string, to: string) => boolean {
+  const paths = (from: string, to: string, ...options: string[]) => run(store, "diff", "-z", ...options, from, to, "--", "notes", "trash").out.split("\0").filter(Boolean);
+  const changed = (from: string, to: string) => paths(from, to, "--name-only", "--no-renames");
+  // The old paths of the files that git pairs with a file of another name.
+  const renamedToAnother = (from: string, to: string) => {
+    // Three fields for each rename: the score, the old path and the new one.
+    // -l7000 is the limit of the rebase's own merge. A diff stops at 1000 and would miss renames that the rebase finds.
+    const fields = paths(from, to, "--name-status", "--find-renames", "-l7000", "--diff-filter=R");
+    return fields.filter((path, i) => i % 3 === 1 && basename(path) !== basename(fields[i + 1]!));
+  };
+  const theirs = renamedToAnother(base, upstream);
+  const touched = new Set(changed(base, upstream));
+  return (from, to) => renamedToAnother(from, to).some((path) => touched.has(path)) || (theirs.length > 0 && changed(from, to).some((path) => theirs.includes(path)));
+}
+
+/**
+ * The new places of the notes that one side deleted from notes/ while the other moved them to
+ * another scope. Read from the three trees, so no rename that git finds or misses changes it.
+ */
+function deletedAndMoved(store: Store, base: string, local: string, upstream: string): string[] {
+  const files = (rev: string) => new Set(run(store, "ls-tree", "-r", "-z", "--name-only", rev, "--", "notes", "trash").out.split("\0").filter(Boolean));
+  const read = (rev: string, path: string): Note | null => {
+    try {
+      return parseNote(`${run(store, "show", `${rev}:${path}`).out}\n`);
+    } catch {
+      return null;
+    }
+  };
+  const [was, here, there] = [files(base), files(local), files(upstream)];
+  // A note that both sides lack at its old path: one deleted it, or each moved it somewhere.
+  const gone = [...was].filter((path) => path.startsWith("notes/") && !here.has(path) && !there.has(path));
+  return gone.flatMap((old) => {
+    const note = read(base, old);
+    if (!note) return [];
+    const find = (rev: string, paths: Set<string>) => [...paths].filter((path) => basename(path) === basename(old) && read(rev, path)?.created === note.created);
+    const [mine, theirs] = [find(local, here), find(upstream, there)];
+    // The side with no copy at all deleted it. The other moved it when its copy is active.
+    const moved = mine.length === 0 ? theirs : theirs.length === 0 ? mine : [];
+    return moved.filter((path) => path.startsWith("notes/")).slice(0, 1);
+  });
+}
+
+/** The plan for a deleted note that the other side changed: it goes from `path` in notes/ to the trash, marked. */
+const deletePlan = (path: string, note: Note, now: Date, localWins: boolean): Plan => ({
+  keptPath: counterpart(path),
+  kept: { ...note, trashed_at: isoNow(now), deleted_with_edit: true },
+  other: null,
+  remove: path,
+  localWins,
+  deleted: true,
+});
+
+const deletedSubject = (ids: string[]) => `kb: sync: ${ids.join(" ")} deleted on one machine and changed on the other, so in the trash with the change`;
+
+/** Put what happened to the deleted notes first in the message of the last commit. */
+function sayDeleted(store: Store, ids: string[]): void {
+  const before = run(store, "log", "-1", "--format=%B").out;
+  run(store, ...identity(store), "commit", "--amend", "--only", "-q", "-m", deletedSubject(ids), "-m", before);
+}
+
+/** A machine with no git identity still keeps its history. */
+const identity = (store: Store) => (run(store, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"]);
+
+/** Put the local commits that the remote lacks into one commit. False when git refuses, and then the history stays. */
 function squash(store: Store, upstream: string): boolean {
   const base = run(store, "merge-base", "HEAD", upstream).out;
+  const head = run(store, "rev-parse", "HEAD").out;
   if (!base || !run(store, "reset", "-q", "--soft", base).ok) return false;
-  // A machine with no git identity still keeps its history.
-  const who = run(store, "config", "user.email").out ? [] : ["-c", "user.name=kb", "-c", "user.email=kb@localhost"];
-  return run(store, ...who, "commit", "-q", "-m", "kb: sync").ok;
+  // The commits can undo each other. Then there is nothing to commit, and that is no failure.
+  if (run(store, "diff", "--cached", "--quiet").ok) return true;
+  if (run(store, ...identity(store), "commit", "-q", "-m", "kb: sync").ok) return true;
+  run(store, "reset", "-q", "--soft", head);
+  return false;
 }
 
 /** Every id that a copy must not take: a note in any scope, active or in the trash, and any id with a history. */
@@ -269,19 +405,33 @@ function stage(store: Store, n: 1 | 2 | 3, file: string): Note | null {
   }
 }
 
-const withoutTime = (note: Note): Note => {
-  const { trashed_at: _at, ...rest } = note;
+/** The note without the fields that belong to its place in the trash: its time there and the mark of a synced delete. */
+const outOfTrash = (note: Note): Note => {
+  const { trashed_at: _at, deleted_with_edit: _mark, ...rest } = note;
   return rest;
 };
+
+/** A note that stays in the trash keeps the mark of a synced delete, and its time there, whichever copy wins. */
+const keepMark = (kept: Note, ...sides: Note[]): Note => {
+  const marked = sides.find((side) => side.deleted_with_edit);
+  return marked ? { ...kept, trashed_at: marked.trashed_at, deleted_with_edit: true } : kept;
+};
+
+/** What a note says, without where it is: a move to or from the trash or to another scope changes only that. */
+const content = (note: Note) => JSON.stringify({ ...outOfTrash(note), scope: "" });
+
+const isoNow = (now: Date) => now.toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /** The path of a note's other place: notes/ for trash/, and trash/ for notes/. */
 const counterpart = (file: string) => (file.startsWith("notes/") ? `trash/${file.slice(6)}` : `notes/${file.slice(6)}`);
 
 /**
  * Decide one note that both sides changed. Null for any file that is no note, so the caller can
- * stop before it writes anything. Git reports a note that one side moved to or from the trash as
- * modify/delete when the moved file is too unlike the old one (it was rewritten there). Then the
- * counterpart is in the index, and the note goes where the move put it, with the change.
+ * stop before it writes anything. Git reports a note that one side moved (to or from the trash, or
+ * to another scope) as modify/delete when the moved file is too unlike the old one (it was
+ * rewritten there). Then the new place is in the index, and the note goes there, with the change.
+ * A note that one side removed from notes/ and that is in no other place was deleted: the delete
+ * stays, and the note goes to the trash with the change.
  */
 function planFile(store: Store, file: string, now: Date, taken: Set<string>): Plan | null {
   if (!/^(notes|trash)\/.+\.md$/.test(file)) return null;
@@ -292,23 +442,50 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
     const localWins = l.last_verified > r.last_verified;
     return { kept: localWins ? l : r, other: localWins ? r : l, localWins };
   };
-  if (remote && local) return remote.id === local.id ? { keptPath: file, ...decide(remote, local) } : null;
+  if (remote && local) {
+    if (remote.id !== local.id) return null;
+    const winner = decide(remote, local);
+    return { keptPath: file, ...winner, kept: file.startsWith("trash/") ? keepMark(winner.kept, remote, local) : outOfTrash(winner.kept) };
+  }
   const present = remote ?? local;
   if (!present) return null;
   // One side removed the file. Where did the note go?
-  const moved = counterpart(file);
-  const movedNote = run(store, "cat-file", "-e", `:${moved}`).ok ? readNote(join(store.home, moved)) : null;
-  if (!movedNote) return { keptPath: file, kept: present, other: null, localWins: remote === null };
-  if (movedNote.id !== present.id) return null;
+  const { path: moved, note: movedNote } = movedTo(store, file, present);
   const base = stage(store, 1, file);
-  const at = movedNote.trashed_at ?? now.toISOString().replace(/\.\d{3}Z$/, "Z");
-  const place = (note: Note): Note => (moved.startsWith("trash/") ? { ...note, trashed_at: at } : withoutTime(note));
+  if (!movedNote) {
+    const kept: Plan = { keptPath: file, kept: file.startsWith("trash/") ? present : outOfTrash(present), other: null, localWins: remote === null };
+    // A file in the trash stays there. So does a note that one side restored while the other cleared
+    // the trash: its base is the copy in the trash, and the delete was not of an active note.
+    if (!file.startsWith("notes/") || base?.trashed_at || run(store, "cat-file", "-e", `:${moved}`).ok) return kept;
+    return deletePlan(file, present, now, kept.localWins);
+  }
+  if (movedNote.id !== present.id) return null;
+  const at = movedNote.trashed_at ?? isoNow(now);
+  const place = (note: Note): Note => ({ ...(moved.startsWith("trash/") ? keepMark({ ...note, trashed_at: at }, movedNote) : outOfTrash(note)), scope: movedNote.scope });
   // Only the move: the note takes the change.
-  if (base && JSON.stringify(withoutTime(base)) === JSON.stringify(withoutTime(movedNote))) return { keptPath: moved, kept: place(present), other: null, remove: file, localWins: remote === null };
+  if (base && content(base) === content(movedNote)) return { keptPath: moved, kept: place(present), other: null, remove: file, localWins: remote === null };
   // Both changed it: the mover is the remote side when the remote removed the file.
   const [r, l] = remote === null ? [movedNote, present] : [present, movedNote];
   const winner = decide(r, l);
-  return { keptPath: moved, kept: place(winner.kept), other: winner.other, remove: file, localWins: winner.localWins };
+  return { keptPath: moved, kept: place(winner.kept), other: winner.other && { ...winner.other, scope: movedNote.scope }, remove: file, localWins: winner.localWins };
+}
+
+/**
+ * The place of the note of `file` after the other side removed that file: notes/ or trash/ of the
+ * same scope, or the folder of another scope. With no note in any, `note` is null and `path` is the
+ * other place in the same scope. A note keeps its id and its time of creation when it moves.
+ */
+function movedTo(store: Store, file: string, present: Note): { path: string; note: Note | null } {
+  const other = counterpart(file);
+  const at = (path: string) => (run(store, "cat-file", "-e", `:${path}`).ok ? readNote(join(store.home, path)) : null);
+  const near = at(other);
+  if (near) return { path: other, note: near };
+  const named = run(store, "ls-files", "-z", "--", `:(glob)notes/**/${basename(file)}`, `:(glob)trash/**/${basename(file)}`).out.split("\0");
+  for (const path of named.filter((path) => path && path !== file)) {
+    const note = at(path);
+    if (note && note.id === present.id && note.created === present.created) return { path, note };
+  }
+  return { path: other, note: null };
 }
 
 function readNote(path: string): Note | null {
@@ -319,32 +496,40 @@ function readNote(path: string): Note | null {
   }
 }
 
+/** True when a file is at `path` and git does not have it: that file may be the only copy of its text. */
+const occupied = (store: Store, path: string) => existsSync(join(store.home, path)) && !run(store, "ls-files", "--error-unmatch", "--", `:(literal)${path}`).ok;
+
 /**
- * Write what the plan says, and stage it. Returns the id of the copy in the trash, "" when the
- * plan made none, or null when git refuses.
+ * Write what the plan says, and stage it. `copy` is the id of the copy in the trash, or "" when the
+ * plan made none. `blocked` is a place where a file would be written over: then nothing is written.
+ * Null when git refuses. Each file that is new goes into `made`.
  */
-function apply(store: Store, plan: Plan, file: string, now: Date, taken: Set<string>): string | null {
-  const keptPath = join(store.home, plan.keptPath);
-  writeAtomic(keptPath, serializeNote(plan.kept));
-  store.track(keptPath);
-  const staged = [plan.keptPath];
+function apply(store: Store, plan: Plan, now: Date, taken: Set<string>, made: string[]): { copy: string } | { blocked: string } | null {
   let copy = "";
+  const writes: [string, Note][] = [[plan.keptPath, plan.kept]];
   if (plan.other) {
     copy = `${plan.kept.id}-conflict`;
     for (let n = 2; taken.has(copy); n++) copy = `${plan.kept.id}-conflict-${n}`;
     taken.add(copy);
-    const copyPath = store.notePath({ scope: plan.other.scope, id: copy }, true);
-    writeAtomic(copyPath, serializeNote({ ...withoutTime(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: now.toISOString().replace(/\.\d{3}Z$/, "Z") }));
-    // The rebase commits both files. Tracking them keeps a later commit from missing them.
-    store.track(copyPath);
-    staged.push(relative(store.home, copyPath));
+    const copyPath = relative(store.home, store.notePath({ scope: plan.other.scope, id: copy }, true));
+    writes.push([copyPath, { ...outOfTrash(plan.other), id: copy, conflict_of: plan.kept.id, trashed_at: isoNow(now) }]);
+  }
+  // The first write is the note itself, whose file can be there. A copy takes a new name.
+  const blocked = writes.map(([path]) => path).find((path, i) => (i === 0 ? occupied(store, path) : existsSync(join(store.home, path))));
+  if (blocked) return { blocked };
+  for (const [path, note] of writes) {
+    const full = join(store.home, path);
+    if (!existsSync(full)) made.push(path);
+    writeAtomic(full, serializeNote(note));
+    // The rebase commits the file. Tracking it keeps a later commit from missing it.
+    store.track(full);
   }
   if (plan.remove) {
     store.track(join(store.home, plan.remove));
     if (!run(store, "rm", "-q", "--cached", "--", plan.remove).ok) return null;
     rmSync(join(store.home, plan.remove), { force: true });
   }
-  return run(store, "add", "--", ...staged).ok ? copy : null;
+  return run(store, "add", "--", ...writes.map(([path]) => path)).ok ? { copy } : null;
 }
 
 /** Set to stop kickSync, so a writer that nobody watches (the audit agent) never pushes the store. */
