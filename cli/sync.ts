@@ -489,7 +489,8 @@ function mergeNotes(base: Note, one: Note, two: Note): Note | null {
   const [first, second] = canon(one) <= canon(two) ? [one, two] : [two, one];
   const [was, x, y] = [base, first, second] as unknown as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown>];
   const result: Record<string, unknown> = {};
-  const later = (p: unknown, q: unknown) => (String(p) >= String(q) ? p : q);
+  // The later of two times. A missing time is the earliest.
+  const later = (p: unknown, q: unknown) => ((typeof p === "string" ? p : "") >= (typeof q === "string" ? q : "") ? p : q);
   // The value of a field that one side changed, or that both changed to one value. Not found when both differ.
   const settled = (key: string): { value: unknown } | null => {
     if (canon(x[key]) === canon(y[key]) || canon(y[key]) === canon(was[key])) return { value: x[key] };
@@ -514,7 +515,6 @@ function mergeNotes(base: Note, one: Note, two: Note): Note | null {
   const text = settleBody(base.body, first.body, second.body);
   if (text === null) return null;
   result.body = text;
-  // A hash is only for an anchor that the note has.
   // One machine confirmed the note, and the other changed what it says. Nobody read that change, so the note stays unconfirmed.
   if (was.unconfirmed && !result.unconfirmed) {
     const unread = [x, y].find((side) => side.unconfirmed && wording(side) !== wording(was));
@@ -523,6 +523,7 @@ function mergeNotes(base: Note, one: Note, two: Note): Note | null {
       result.unconfirmed_by = unread.unconfirmed_by;
     }
   }
+  // A hash is only for an anchor that the note has.
   const hashes = result.anchor_hashes as Record<string, string> | undefined;
   if (hashes) result.anchor_hashes = Object.fromEntries(Object.entries(hashes).filter(([path]) => (result.anchors as string[]).includes(path)));
   return Object.fromEntries(Object.entries(result).filter(([, value]) => value !== undefined)) as unknown as Note;
@@ -578,7 +579,7 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
     // Both changed the note, and git could not tell where one change ends. The base says what each side changed.
     const base = baseOf(store, file);
     const both = base && mergeNotes(base, remote, local);
-    if (both) return { keptPath: file, kept: file.startsWith("trash/") ? keepMark(both, remote, local) : outOfTrash(both), other: null, localWins: false, combined: true };
+    if (both) return { keptPath: file, kept: file.startsWith("trash/") ? both : outOfTrash(both), other: null, localWins: false, combined: true };
     const winner = decide(remote, local);
     return { keptPath: file, ...winner, kept: file.startsWith("trash/") ? keepMark(winner.kept, remote, local) : outOfTrash(winner.kept) };
   }
