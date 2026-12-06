@@ -6,6 +6,7 @@ import { type Served, linkToRunning, pagePolicy, serve } from "../cli/serve.ts";
 import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { Store } from "../cli/store.ts";
+import { moveNotes, updateNote } from "../cli/write.ts";
 import { MAIN, daysAgo, kb, machineConfig, plain, putNote, sh, tempDir, tempStore, watchPolicy } from "./helpers.ts";
 
 /** The JSON that a `kb serve --json` child prints. A child that exits first fails the test with what it wrote to stderr. */
@@ -131,8 +132,9 @@ describe("kb serve", () => {
     putNote(store, { id: "a", title: "Old title", body: "old", anchors: ["src/a.ts"], triggers: ["cmd: zorp --wipe", "err: flux capacitor underflow"] });
     const { call } = start(store);
     // The page shows the triggers, and its edit form has no field for them.
-    expect((await call("GET", "/api/page")).json.notes[0].triggers).toEqual(["cmd: zorp --wipe", "err: flux capacitor underflow"]);
-    const saved = await call("PUT", "/api/notes/a", { title: "New title", kind: "decision", confidence: "high", body: "new body", scope: "other", id: "evil", created: "1999-01-01T00:00:00Z", triggers: ["cmd: other"] });
+    const shown = (await call("GET", "/api/page")).json.notes[0];
+    expect(shown.triggers).toEqual(["cmd: zorp --wipe", "err: flux capacitor underflow"]);
+    const saved = await call("PUT", "/api/notes/a", { rev: shown.rev, title: "New title", kind: "decision", confidence: "high", body: "new body", scope: "other", id: "evil", created: "1999-01-01T00:00:00Z", triggers: ["cmd: other"] });
     expect(saved.status).toBe(200);
     const note = store.find("a")!;
     // An edit in the page never drops or changes the triggers and the anchors: only the CLI writes them.
@@ -147,11 +149,44 @@ describe("kb serve", () => {
     const store = tempStore();
     putNote(store, { id: "a", body: "kept" });
     const { call } = start(store);
-    const bad = await call("PUT", "/api/notes/a", { kind: "nonsense", body: "" });
+    const rev = (await call("GET", "/api/page")).json.notes[0].rev;
+    const bad = await call("PUT", "/api/notes/a", { rev, kind: "nonsense", body: "" });
     expect(bad.status).toBe(400);
     expect(bad.json.error).toContain("kind");
     expect(store.find("a")!.body).toBe("kept");
     expect((await call("PUT", "/api/notes/ghost", { body: "x" })).status).toBe(400);
+  });
+
+  test("a save from a page that is out of date is refused with 409, and keeps the newer text", async () => {
+    const store = tempStore();
+    putNote(store, { id: "a", title: "Old title", body: "old" });
+    const { call } = start(store);
+    const shown = (await call("GET", "/api/page")).json.notes[0];
+    updateNote(store, { id: "a", body: "the newer body from the CLI" }, { scope: null, head: null });
+    const saved = await call("PUT", "/api/notes/a", { rev: shown.rev, title: "New title", kind: shown.kind, confidence: shown.confidence, body: shown.body });
+    expect(saved.status).toBe(409);
+    expect(saved.json.error).toContain("press Esc to see the newer text");
+    expect(store.find("a")).toMatchObject({ title: "Old title", body: "the newer body from the CLI" });
+    // A save without the revision of the note is refused too.
+    expect((await call("PUT", "/api/notes/a", { title: "New title" })).status).toBe(400);
+  });
+
+  test("a delete from the trash keeps a note that a restore took out of the trash before the delete got the lock", async () => {
+    const store = tempStore();
+    putNote(store, { id: "a", trashed_at: daysAgo(1) }, true);
+    const other = new Store(store.home);
+    const { call } = start(store);
+    const withGitLock = store.withGitLock.bind(store);
+    let once = false;
+    store.withGitLock = (fn) => {
+      if (!once) {
+        once = true;
+        moveNotes(other, ["a"], false);
+      }
+      return withGitLock(fn);
+    };
+    expect((await call("DELETE", "/api/notes/a")).status).toBe(400);
+    expect(store.find("a")?.trashed).toBe(false);
   });
 
   test("trash and restore move the note and keep it", async () => {

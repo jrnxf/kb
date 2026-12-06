@@ -17,7 +17,7 @@ The arguments are: $ARGUMENTS
 When they are `auto`, you started this save, and the user did not ask for it. No person reads these notes before they are stored. First run this:
 
 ```bash
-kb saved ${CLAUDE_SESSION_ID} --check
+kb saved --check
 ```
 
 When it fails, the session did nothing since its last save. Stop: write `kb: nothing new to save`, and nothing else. Else follow every step below, with these changes:
@@ -26,7 +26,8 @@ When it fails, the session did nothing since its last save. Stop: write `kb: not
 - Skip "Move Claude Code's auto memory into kb" and "Write a rule". They wait for a save that the user types.
 - Never ask the user a question. Skip a candidate that needs an answer.
 - In step 5, run no `kb verify`. Give verdicts only. A note that this session wrote stays unconfirmed, whatever the verdict.
-- In place of the report of step 7, write one line, and nothing after it: `kb: saved <n> notes, updated <n>, closed <n>`. Leave out a count that is 0. When nothing was worth a note, write `kb: nothing new to save`. Then go on with the work of the session.
+- In place of the report of step 7, copy the first line that `kb saved` printed in step 6, such as `kb: saved 2 notes, updated 1`, and write nothing after it. When nothing was worth a note, write `kb: nothing new to save`. Then go on with the work of the session.
+- The output of `kb saved` lists each note and each undo. The user expands that tool call to see them, so do not list them again.
 
 ## 1. Find what is worth a note
 
@@ -194,10 +195,11 @@ If this session did not read the code, leave the note as it is.
 Run this once, after the writes above succeed:
 
 ```bash
-kb saved ${CLAUDE_SESSION_ID}
+kb saved
 ```
 
-It tells the session hooks that this session saved its knowledge. Skip it when a `kb` command failed.
+Run it as written, with no session id: kb takes the id of this session from the shell. It tells the session hooks that this session saved its knowledge. Skip it when a `kb` command failed.
+Its output starts with one summary line, such as `kb: saved 2 notes, updated 1`. Below that, it lists each note that this save wrote, and the command that takes back each write by itself.
 
 ## 7. Report
 

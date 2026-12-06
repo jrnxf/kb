@@ -3,16 +3,16 @@
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
-import { dropExpiredReceipts, heldInTrash, underLock } from "./audit.ts";
-import { type WriteOp, logEvent, rollUp } from "./log.ts";
+import { dropExpiredReceipts, heldInTrash, underLock, underLockPrepared } from "./audit.ts";
+import { VERDICTS, type Verdict, type WriteOp, logEvent, readLog, rollUp } from "./log.ts";
 import { BODY_CHARS, KbError, type Note, isValidScope, serializeNote, validateNote } from "./note.ts";
 import { moveRepo } from "./repos.ts";
-import { type RepoInfo, commitAt } from "./scope.ts";
+import { type RepoInfo, commitAt, headOf } from "./scope.ts";
 import { rejectSecrets } from "./secrets.ts";
 import { pruneFolder, pruneMemoryBackups } from "./session.ts";
 import { pruneVersions, revertReceipt, saveReceipt } from "./versions.ts";
-import { clearStaleCache } from "./stale.ts";
-import { type Store, type StoredNote, writeAtomic } from "./store.ts";
+import { clearStaleCache, recordVerdicts } from "./stale.ts";
+import { type Store, type StoredNote, noteRev, writeAtomic } from "./store.ts";
 import { kickSync } from "./sync.ts";
 import { requireTriggers } from "./trigger.ts";
 
@@ -129,24 +129,30 @@ export function checkedHashes(anchors: unknown, root: string, commit?: string | 
  * `onReceipt` gets the receipt after it is saved and before the write: a recovery puts it on its
  * list there, so a write that stops half way is on the list too. When it throws, nothing is written.
  * `confirm`: a person made the change, in the page, so it ends the mark, and the mark of an automatic audit rewrite (Note.rewritten_by_audit).
+ * `rev`: the revision of the note that the writer saw (noteRev). A note that changed since then is refused with ChangedNoteError.
  */
-export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError } = {}): { id: string; path: string; op?: string } {
-  let written: { id: string; path: string; op?: string } | undefined;
+export function updateNote(store: Store, given: Record<string, unknown> & { id: string }, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf?: string, from?: string, { auto, confirm = false, onReceipt, unchanged, rev }: { auto?: { by?: string }; confirm?: boolean; onReceipt?: (id: string, op: string) => void; unchanged?: (id: string) => KbError; rev?: string } = {}): { id: string; path: string; op?: string } {
   // The hashes of the anchors run git, and its filters, which may be slow: kb finds them before it takes the lock.
   // Under the lock the note must still be the one they were found for. Else kb finds them again.
-  for (let tries = 0; written === undefined; tries++) {
+  const prepare = () => {
     const seen = store.notes().find((n) => n.id === given.id);
     if (!seen) throw new KbError(`no active note with id "${given.id}"`);
-    if (tries === 3) throw new KbError(`${given.id} changed while kb wrote it, three times. Nothing changed. Try again.`);
-    const checks = anchorChecks(seen, given, repo, asOf);
-    // Under the lock, from the read of the note to its write: an Apply or an undo that writes the note in between would lose this edit, or this edit theirs.
-    const held = store.withGitLock((): { id: string; path: string; op?: string } | null => {
-      const existing = store.notes().find((n) => n.id === given.id);
-      // Old text must not go under a check that landed while this write waited for the lock.
-      if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
-      if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
-      const { note } = buildUpdate(store, given, repo, asOf, auto, confirm, checks);
-      if (!auto) return { id: note.id, path: store.writeNote(note) };
+    return anchorChecks(seen, given, repo, asOf);
+  };
+  // Under the lock, from the read of the note to its write and commit: a writer in between would lose this edit, or this edit theirs.
+  return underLockPrepared(store, `update ${given.id}`, prepare, (checks): { id: string; path: string; op?: string } | null => {
+    const existing = store.notes().find((n) => n.id === given.id);
+    // The writer saw an older text: a save of the whole form would put it back over the newer one.
+    if (existing && rev !== undefined && noteRev(existing) !== rev) throw new ChangedNoteError(existing.id);
+    // Old text must not go under a check that landed while this write waited for the lock.
+    if (existing && asOf !== undefined && Date.parse(existing.last_verified) > Date.parse(asOf)) throw new NewerNoteError(existing.id, existing.last_verified);
+    if (existing && checks && anchorsOf(existing, given) !== checks.anchors) return null;
+    // The hashes go with the commit that was out when kb found them. A commit since then: find both again.
+    if (checks?.head !== undefined && headOf(checks.head.root) !== checks.head.commit) return null;
+    const { note } = buildUpdate(store, given, repo, asOf, auto, confirm, checks);
+    let written: { id: string; path: string; op?: string };
+    if (!auto) written = { id: note.id, path: store.writeNote(note) };
+    else {
       const stored = existing!;
       if (unchanged && !changesContent(note, stored)) throw unchanged(stored.id);
       const before = readFileSync(stored.path);
@@ -155,15 +161,12 @@ export function updateNote(store: Store, given: Record<string, unknown> & { id: 
       onReceipt?.(note.id, op);
       writeAtomic(stored.path, after);
       store.track(stored.path);
-      return { id: note.id, path: stored.path, op };
-    });
-    if (held === undefined) throw new KbError(`another kb command holds the store, so kb changed nothing in ${given.id}. Try again.`);
-    if (held !== null) written = held;
-  }
-  // The commit takes the git lock itself, so it runs after the lock above is free.
-  afterWrite(store, `kb: update ${written.id}`);
-  logWrites(store, "update", [written.id], [], from);
-  return written;
+      written = { id: note.id, path: stored.path, op };
+    }
+    afterWrite(store, `kb: update ${written.id}`);
+    logWrites(store, "update", [written.id], [], from);
+    return written;
+  });
 }
 
 /** The note was checked after the time of `--as-of`, so kb changed nothing. */
@@ -176,6 +179,13 @@ export class NewerNoteError extends KbError {
   }
 }
 
+/** The note changed after the writer read it, so kb changed nothing. The page answers 409. */
+export class ChangedNoteError extends KbError {
+  constructor(readonly id: string) {
+    super(`${id} changed after this page loaded it. Copy your change, press Esc to see the newer text, then edit again. Nothing was saved.`);
+  }
+}
+
 /** The scope and the anchors that an update leaves, as one string to compare. */
 const anchorsOf = (existing: Note, given: Record<string, unknown>) => `${existing.scope} ${JSON.stringify("anchors" in given ? given.anchors : existing.anchors)}`;
 
@@ -184,15 +194,19 @@ interface AnchorChecks {
   anchors: string;
   commit: string | null;
   hashes?: AnchorHashes;
+  /** The checkout and the commit it had out when kb found the hashes of its files now. */
+  head?: { root: string; commit: string | null };
 }
 
 function anchorChecks(existing: StoredNote, given: Record<string, unknown>, repo: Pick<RepoInfo, "scope" | "head"> & { root?: string | null }, asOf: string | undefined): AnchorChecks | undefined {
   if (!["title", "body", "anchors"].some((key) => key in given)) return undefined;
-  const commit = asOf === undefined ? repo.head : commitAt(repo.root ?? null, asOf);
+  // HEAD is read again for each try, so the commit and the hashes of the files come from one moment.
+  const now = asOf === undefined && repo.root ? { root: repo.root, commit: headOf(repo.root) } : undefined;
+  const commit = asOf === undefined ? (now ? now.commit : repo.head) : commitAt(repo.root ?? null, asOf);
   const anchors = "anchors" in given ? given.anchors : existing.anchors;
   // In the repo of the note, the check saw the files: their hashes go with it.
   const hashes = repo.scope === existing.scope && repo.root ? checkedHashes(anchors, repo.root, asOf === undefined ? undefined : commit) : undefined;
-  return { anchors: anchorsOf(existing, given), commit, hashes };
+  return { anchors: anchorsOf(existing, given), commit, hashes, ...(now ? { head: now } : {}) };
 }
 
 /** The fields of a note that hold what it says and when it loads. */
@@ -262,26 +276,138 @@ export function noteWarnings(note: Pick<Note, "kind" | "scope" | "body" | "ancho
   return warnings;
 }
 
+/** The session wrote this unconfirmed note itself, so it cannot confirm it. */
+export const ownWrite = (note: Note, session: string | undefined) => note.unconfirmed === true && note.unconfirmed_by !== undefined && note.unconfirmed_by === session;
+
+/**
+ * End the mark of the active notes among `ids` that kb wrote by itself. Nothing else of a note
+ * changes. A note that `session` wrote keeps the mark. Returns the ids of those notes.
+ */
+export function confirmNotes(store: Store, ids: string[], session: string | undefined): string[] {
+  // The write is the note as kb read it, so the read is under the lock too: an edit in between would be lost.
+  return underLock(store, "confirm notes", () => {
+    const marked = store.notes().filter((n) => ids.includes(n.id) && (n.unconfirmed || n.rewritten_by_audit));
+    const own = marked.filter((n) => ownWrite(n, session));
+    const confirmed = marked.filter((n) => !own.includes(n));
+    if (confirmed.length > 0) {
+      // A helped verdict also ends the mark of a note that the automatic audit rewrote.
+      for (const { path: _path, trashed: _trashed, unconfirmed: _mark, unconfirmed_by: _by, rewritten_by_audit: _audit, ...note } of confirmed) store.writeNote(note);
+      afterWrite(store, `kb: confirm ${confirmed.map((n) => n.id).join(" ")}`);
+    }
+    return own.map((n) => n.id);
+  });
+}
+
+/**
+ * `kb verdict`: record a verdict of each note among `ids`, active or in the trash. A helped verdict also confirms the note
+ * (confirmNotes). Its log and its confirm run in one hold of the store's lock: a verdict that cannot get the lock logs nothing.
+ * The log comes first, so a log that fails confirms nothing.
+ */
+export function recordVerdict(store: Store, verdict: string | undefined, ids: string[], session: string | undefined): { notes: string[]; unknown: string[]; kept: string[] } {
+  if (!VERDICTS.includes(verdict as Verdict) || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
+  const record = () => {
+    // A session may judge a note that it trashed a moment ago, for example a note that was wrong.
+    const known = new Set([...store.notes(), ...store.notes({ trashed: true })].map((n) => n.id));
+    const notes = [...new Set(ids.filter((id) => known.has(id)))];
+    const unknown = ids.filter((id) => !known.has(id));
+    if (notes.length === 0) throw new KbError(`no note with id: ${unknown.join(", ")}`);
+    // "not-needed" says that a trigger loaded a note for nothing. A note that every session gets at
+    // its start has no bearing on most sessions, so three of them would send it to the audit.
+    if (verdict === "not-needed" && session !== undefined) {
+      const fired = new Set(readLog(store, { session }).flatMap((event) => (event.ev === "fire" ? [event.note] : [])));
+      const never = notes.filter((id) => !fired.has(id));
+      if (never.length > 0) {
+        throw new KbError(`not-needed is only for a note that a trigger loaded in the session: "fired" in \`kb log --session\`. Session ${session} has no fire of: ${never.join(", ")}. A note from the session start gets helped, wrong or no verdict. Nothing was recorded.`);
+      }
+    }
+    // The log is all a verdict writes, so here a log that fails is an error.
+    // It also tells `kb stale` that its count is old now.
+    if (!recordVerdicts(store, notes.map((note) => ({ ev: "verdict" as const, note, verdict: verdict as Verdict })))) throw new KbError("the verdict was not recorded: kb could not write its log");
+    // A note that helped is confirmed: a note that kb wrote by itself loads in the index from now on.
+    // The session that wrote the note cannot confirm it: it reads its own write back.
+    const kept = verdict === "helped" ? confirmNotes(store, notes, session) : [];
+    return { notes, unknown, kept };
+  };
+  // Only a helped verdict writes notes. Another verdict writes only the log, and needs no lock.
+  return verdict === "helped" ? underLock(store, "record the verdict", record) : record();
+}
+
+/**
+ * `kb verify`: record a check now of each note that `find` gives, in the repo at `repo`. kb calls `find` before the lock,
+ * to hash the anchors (git, which may be slow) at the commit that is out then, and again under the lock, to write each
+ * note. A note that changed after the first read is refused: kb records no check of a text that it did not see. When the
+ * checkout has another commit out under the lock, kb finds the commit and the hashes again. A note that `session` wrote by
+ * itself is kept as it is. Returns the commit that kb saved with each check.
+ */
+export function verifyNotes(store: Store, find: () => StoredNote[], repo: Pick<RepoInfo, "head" | "root">, session: string | undefined): { ids: string[]; kept: string[]; commit: string | null } {
+  // The text of each note when kb first read it. A note is checked as it was then, or not at all.
+  let seen: Map<string, string> | undefined;
+  const prepare = () => {
+    const notes = find();
+    seen ??= new Map(notes.map((note) => [note.id, noteRev(note)]));
+    // HEAD before the hashes: when it is the same under the lock, the hashes are of files that the commit had out.
+    const head = repo.root ? headOf(repo.root) : repo.head;
+    const hashes = new Map(notes.filter((note) => !ownWrite(note, session)).map((note) => [note.id, note.scope !== "global" && repo.root ? checkedHashes(note.anchors, repo.root) : undefined]));
+    return { head, hashes };
+  };
+  return underLockPrepared(store, "verify the notes", prepare, ({ head, hashes }) => {
+    const notes = find();
+    const changed = notes.filter((note) => noteRev(note) !== seen!.get(note.id)).map((note) => note.id);
+    if (changed.length > 0) throw new KbError(`${changed.join(", ")} changed while kb verified ${changed.length === 1 ? "it" : "them"}. Nothing was written. Read ${changed.length === 1 ? "it" : "them"} again, then run kb verify again.`);
+    if (repo.root && headOf(repo.root) !== head) return null;
+    // The time of the check is after kb read the notes under the lock.
+    const now = nowIso();
+    const kept: string[] = [];
+    const ids: string[] = [];
+    for (const { path: _path, trashed: _trashed, ...note } of notes) {
+      // The session that wrote a note by itself cannot check its own write. A check would also change
+      // the bytes, and then the undo of the write refuses. So kb writes nothing to that note.
+      if (ownWrite(note, session)) {
+        kept.push(note.id);
+        continue;
+      }
+      note.last_verified = now;
+      if (note.scope !== "global" && head) note.verified_at_commit = head;
+      // The check saw the files as they are now, so the note takes their hashes. This ends the mark of a changed file.
+      if (note.scope !== "global" && repo.root) note.anchor_hashes = hashes.get(note.id);
+      // A check of the note confirms a note that kb wrote by itself: it loads in the index from now on.
+      delete note.unconfirmed;
+      delete note.unconfirmed_by;
+      delete note.rewritten_by_audit;
+      store.writeNote(note);
+      ids.push(note.id);
+    }
+    if (ids.length > 0) {
+      afterWrite(store, `kb: verify ${ids.join(" ")}`);
+      logWrites(store, "verify", ids);
+    }
+    return { ids, kept, commit: head };
+  });
+}
+
 /**
  * Move notes between notes/ and trash/. The trash is the normal way to retire a note: it can
  * come back until the trash clears it, `trashDays` after it went there.
  */
 export function moveNotes(store: Store, ids: string[], toTrash: boolean): string[] {
-  // Two words can name one note. Every note is checked before the first one moves.
-  const unique = [...new Set(ids)];
-  const notes = unique.map((id) => {
-    const note = requireNote(store, id);
-    if (note.trashed === toTrash) throw new KbError(`${id} is already ${toTrash ? "in the trash" : "active"}`);
-    return note;
+  // A move writes the note as it read it, so the read is under the lock too: an edit in between would be lost.
+  return underLock(store, toTrash ? "trash notes" : "restore notes", () => {
+    // Two words can name one note. Every note is checked before the first one moves.
+    const unique = [...new Set(ids)];
+    const notes = unique.map((id) => {
+      const note = requireNote(store, id);
+      if (note.trashed === toTrash) throw new KbError(`${id} is already ${toTrash ? "in the trash" : "active"}`);
+      return note;
+    });
+    const moved: string[] = [];
+    for (const note of notes) {
+      store.move(note, toTrash, nowIso());
+      moved.push(note.id);
+    }
+    afterWrite(store, `kb: ${toTrash ? "trash" : "restore"} ${moved.join(" ")}`);
+    logWrites(store, toTrash ? "trash" : "restore", moved);
+    return moved;
   });
-  const moved: string[] = [];
-  for (const note of notes) {
-    store.move(note, toTrash, nowIso());
-    moved.push(note.id);
-  }
-  afterWrite(store, `kb: ${toTrash ? "trash" : "restore"} ${moved.join(" ")}`);
-  logWrites(store, toTrash ? "trash" : "restore", moved);
-  return moved;
 }
 
 /**
@@ -312,6 +438,35 @@ export function deleteNotes(store: Store, ids: string[]): string[] {
   );
 }
 
+/** Remove one note for good, only while it is in the trash. The check runs in the same hold of the lock as the removal. */
+export function deleteTrashed(store: Store, id: string): string[] {
+  return removeNotes(
+    store,
+    () => {
+      const note = requireNote(store, id);
+      if (!note.trashed) throw new KbError(`${id} is not in the trash`);
+      return [note];
+    },
+    () => `kb: delete ${id}`,
+  );
+}
+
+/**
+ * Write a new note and commit it, in one hold of the store's lock: a sync that commits in between would take the
+ * file as its own. `before` runs under the lock before the write, as the list of a recovery. An id that another
+ * kb command saved since kb chose it is refused, and nothing is written.
+ */
+export function createNote(store: Store, note: Note, { before, from, shown = [] }: { before?: () => void; from?: string; shown?: string[] } = {}): string {
+  return underLock(store, `add ${note.id}`, () => {
+    if (store.find(note.id)) throw new KbError(`another kb command saved a note with the id ${note.id} a moment ago. Nothing was written. Run kb add again.`);
+    before?.();
+    const path = store.writeNote(note);
+    afterWrite(store, `kb: add ${note.id}`);
+    logWrites(store, "add", [note.id], shown, from);
+    return path;
+  });
+}
+
 /** Remove every note in the trash for good, or only the notes of one scope. */
 export function emptyTrash(store: Store, scope?: string): string[] {
   return removeNotes(
@@ -337,35 +492,39 @@ function requireProject(store: Store, scope: string): void {
  * Every target is checked before the first file moves.
  */
 export function trashProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const notes = store.notes().filter((n) => n.scope === scope);
-  if (notes.length === 0) throw new KbError(`${scope} has no active notes. Its notes are in the trash already.`);
-  for (const note of notes) {
-    if (existsSync(store.notePath(note, true))) throw new KbError(`cannot move ${note.id}: the trash has a note with that id`);
-  }
-  const at = nowIso();
-  for (const note of notes) store.move(note, true, at);
-  const ids = notes.map((n) => n.id).sort();
-  afterWrite(store, `kb: trash the project ${scope} (${ids.length})`);
-  logWrites(store, "trash", ids);
-  return ids;
+  return underLock(store, `trash the project ${scope}`, () => {
+    requireProject(store, scope);
+    const notes = store.notes().filter((n) => n.scope === scope);
+    if (notes.length === 0) throw new KbError(`${scope} has no active notes. Its notes are in the trash already.`);
+    for (const note of notes) {
+      if (existsSync(store.notePath(note, true))) throw new KbError(`cannot move ${note.id}: the trash has a note with that id`);
+    }
+    const at = nowIso();
+    for (const note of notes) store.move(note, true, at);
+    const ids = notes.map((n) => n.id).sort();
+    afterWrite(store, `kb: trash the project ${scope} (${ids.length})`);
+    logWrites(store, "trash", ids);
+    return ids;
+  });
 }
 
 /** Bring back the notes of a project that went to the trash last, together. */
 export function restoreProject(store: Store, scope: string): string[] {
-  requireProject(store, scope);
-  const trashed = store.notes({ trashed: true }).filter((n) => n.scope === scope);
-  if (trashed.length === 0) throw new KbError(`${scope} has no notes in the trash`);
-  const last = trashed.map((n) => n.trashed_at ?? "").sort().at(-1);
-  const notes = trashed.filter((n) => (n.trashed_at ?? "") === last);
-  for (const note of notes) {
-    if (existsSync(store.notePath(note))) throw new KbError(`cannot restore ${note.id}: an active note has that id`);
-  }
-  for (const note of notes) store.move(note, false, nowIso());
-  const ids = notes.map((n) => n.id).sort();
-  afterWrite(store, `kb: restore the project ${scope} (${ids.length})`);
-  logWrites(store, "restore", ids);
-  return ids;
+  return underLock(store, `restore the project ${scope}`, () => {
+    requireProject(store, scope);
+    const trashed = store.notes({ trashed: true }).filter((n) => n.scope === scope);
+    if (trashed.length === 0) throw new KbError(`${scope} has no notes in the trash`);
+    const last = trashed.map((n) => n.trashed_at ?? "").sort().at(-1);
+    const notes = trashed.filter((n) => (n.trashed_at ?? "") === last);
+    for (const note of notes) {
+      if (existsSync(store.notePath(note))) throw new KbError(`cannot restore ${note.id}: an active note has that id`);
+    }
+    for (const note of notes) store.move(note, false, nowIso());
+    const ids = notes.map((n) => n.id).sort();
+    afterWrite(store, `kb: restore the project ${scope} (${ids.length})`);
+    logWrites(store, "restore", ids);
+    return ids;
+  });
 }
 
 export interface ScopeMove {
@@ -398,6 +557,11 @@ export function checkMove(store: Store, from: string, to: string): { active: Sto
  * nothing is written.
  */
 export function moveScope(store: Store, from: string, to: string, dryRun = false): ScopeMove {
+  // A dry run writes nothing. A move writes each note as it read it, so the read is under the lock too.
+  return dryRun ? moveScopeNow(store, from, to, true) : underLock(store, `move the scope ${from}`, () => moveScopeNow(store, from, to, false));
+}
+
+function moveScopeNow(store: Store, from: string, to: string, dryRun: boolean): ScopeMove {
   const { active, trashed } = checkMove(store, from, to);
   for (const note of [...active, ...trashed]) {
     for (const inTrash of [false, true]) {
