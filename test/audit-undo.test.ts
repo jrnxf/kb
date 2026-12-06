@@ -813,6 +813,30 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
   });
 
+  test("an undo makes no git call about worktrees: a git that hangs on them changes nothing, and the undo is not slow", () => {
+    const { store, file, picks } = setup();
+    const before = snapshot(store, file);
+    applyAudit(store, "global", { picks });
+    const bin = tempDir();
+    const marker = join(bin, "called");
+    // Every other git call goes through: the undo commits with git. A call about worktrees is marked, then it hangs.
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *worktree*) echo "$*" >> ${marker}; exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    const started = Date.now();
+    let outcome;
+    try {
+      outcome = undoAudit(store, "global");
+    } finally {
+      process.env.PATH = path;
+    }
+    expect(existsSync(marker) ? readFileSync(marker, "utf8") : "").toBe("");
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 2 } } });
+    expect(snapshot(store, file)).toBe(before);
+  });
+
   test("a rule that a note records under another case of the link's name stays", () => {
     const { store } = setup();
     const dir = tempRepo({ remote: "https://example.com/team/app.git" });
