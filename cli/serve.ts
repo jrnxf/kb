@@ -14,7 +14,7 @@ import { KbError } from "./note.ts";
 import { pageData, storeVersion } from "./page.ts";
 import { repoRoot } from "./repos.ts";
 import { type Store, writeAtomic } from "./store.ts";
-import { deleteNotes, emptyTrash, moveNotes, requireNote, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
+import { ChangedNoteError, deleteTrashed, emptyTrash, moveNotes, requireNote, restoreProject, tidyTrash, trashProject, updateNote } from "./write.ts";
 
 export const DEFAULT_PORT = 4810;
 
@@ -154,17 +154,18 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     return json({ id, trashed: action === "trash" });
   }
   if (request.method === "DELETE" && !action) {
-    // The page deletes only from the trash. An active note goes to the trash first.
-    if (!requireNote(store, id).trashed) return json({ error: `${id} is not in the trash` }, 400);
-    return json({ deleted: deleteNotes(store, [id]) });
+    // The page deletes only from the trash. An active note goes to the trash first. The check holds the lock with the delete.
+    return json({ deleted: deleteTrashed(store, id) });
   }
   if (request.method === "PUT" && !action) {
     const edit = await body(request);
     if (edit === null) throw new KbError("the request needs one JSON object");
+    // The form sends every field, so a save from an old page would put its old text back over a newer one.
+    if (typeof edit.rev !== "string") throw new KbError("rev: must be the revision of the note that the page shows");
     const input: Record<string, unknown> & { id: string } = { id };
     for (const key of EDITABLE) if (key in edit) input[key] = edit[key];
     // An edit in the page is made outside any repo, so it records no commit. A person made it, so it confirms the note.
-    return json(updateNote(store, input, { scope: null, head: null }, undefined, undefined, { confirm: true }));
+    return json(updateNote(store, input, { scope: null, head: null }, undefined, undefined, { confirm: true, rev: edit.rev }));
   }
   return json({ error: "not found" }, 404);
 }
@@ -339,7 +340,7 @@ async function answer(store: Store, key: Key, port: number, request: Request): P
   try {
     return await handle(store, key, port, request);
   } catch (error) {
-    if (error instanceof StaleApplyError) return json({ error: error.message }, 409);
+    if (error instanceof StaleApplyError || error instanceof ChangedNoteError) return json({ error: error.message }, 409);
     if (error instanceof KbError) return json({ error: error.message }, error.message.startsWith("no note") ? 404 : 400);
     return json({ error: `kb failed: ${(error as Error)?.message ?? error}` }, 500);
   }

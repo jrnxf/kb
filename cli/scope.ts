@@ -66,8 +66,7 @@ export function resolveRepo(path: string, store: Store, options: { record?: bool
   const top = git(path, "rev-parse", "--show-toplevel");
   if (!top.ok || !top.out) return none;
   const root = top.out;
-  const headResult = git(root, "rev-parse", "--short", "HEAD");
-  const head = headResult.ok ? headResult.out : null;
+  const head = headOf(root);
 
   const remote = git(root, "config", "--get", "remote.origin.url");
   const fromRemote = remote.ok ? normalizeRemote(remote.out) : null;
@@ -92,6 +91,12 @@ export function resolveRepo(path: string, store: Store, options: { record?: bool
     }
   }
   return { scope, root, head };
+}
+
+/** The commit that a checkout has out now, as `head` is written, or null when it has none. */
+export function headOf(root: string): string | null {
+  const found = git(root, "rev-parse", "--short", "HEAD");
+  return found.ok && found.out ? found.out : null;
 }
 
 /** The newest commit of a checkout at or before a time, as `head` is written, or null. */
