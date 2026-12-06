@@ -98,7 +98,8 @@ export function ruleTarget(root: string): { file: string; path: string; link: bo
   const outside = within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within);
   const tracked = !outside && git(root, "ls-files", "--error-unmatch", "--", within).ok;
   const ignored = !outside && git(root, "check-ignore", "-q", "--", within).ok;
-  return { file: found.name, path: found.path, link: found.link, exists: !found.create, tracked, ignored, outside };
+  // A link that stays in the repo is named by the file at its end, as `git diff` shows it. One that leaves keeps the name of the link.
+  return { file: outside ? found.name : within, path: found.path, link: found.link, exists: !found.create, tracked, ignored, outside };
 }
 
 /**

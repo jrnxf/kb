@@ -52,6 +52,12 @@ describe("kb instructions", () => {
     writeFileSync(join(ignoring, ".gitignore"), "CLAUDE.md\n");
     expect(seen(ignoring).target).toMatchObject({ exists: false, tracked: false, ignored: true });
 
+    // A CLAUDE.md that links to AGENTS.md: the line must name the file that git diff shows.
+    const linked = tempRepo();
+    writeFileSync(join(linked, "AGENTS.md"), "# Rules\n");
+    sh(linked, "ln", "-s", "AGENTS.md", "CLAUDE.md");
+    expect(seen(linked).target).toMatchObject({ file: "AGENTS.md", path: join(realpathSync(linked), "AGENTS.md"), link: true, outside: false });
+
     const outside = join(tempDir(), "shared.md");
     writeFileSync(outside, "# Shared\n");
     const linking = tempRepo();
