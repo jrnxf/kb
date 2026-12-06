@@ -433,6 +433,23 @@ function stage(store: Store, n: 1 | 2 | 3, file: string): Note | null {
   }
 }
 
+/**
+ * The note that both sides of a conflict started from. Git has it as stage 1, unless it did not pair
+ * a move to or from the trash with the file (one side rewrote most of the note). Then the base is the
+ * note in its other place, in the commit before the one that the rebase replays.
+ */
+function baseOf(store: Store, file: string): Note | null {
+  const staged = stage(store, 1, file);
+  if (staged) return staged;
+  const shown = run(store, "show", `REBASE_HEAD^:${counterpart(file)}`);
+  if (!shown.ok) return null;
+  try {
+    return parseNote(`${shown.out}\n`);
+  } catch {
+    return null;
+  }
+}
+
 /** The note without the fields that belong to its place in the trash: its time there and the mark of a synced delete. */
 const outOfTrash = (note: Note): Note => {
   const { trashed_at: _at, deleted_with_edit: _mark, ...rest } = note;
@@ -545,7 +562,7 @@ function planFile(store: Store, file: string, now: Date, taken: Set<string>): Pl
   if (remote && local) {
     if (remote.id !== local.id) return null;
     // Both changed the note, and git could not tell where one change ends. The base says what each side changed.
-    const base = stage(store, 1, file);
+    const base = baseOf(store, file);
     const both = base && mergeNotes(base, remote, local);
     if (both) return { keptPath: file, kept: file.startsWith("trash/") ? keepMark(both, remote, local) : outOfTrash(both), other: null, localWins: false, combined: true };
     const winner = decide(remote, local);

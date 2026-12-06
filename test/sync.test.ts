@@ -741,6 +741,36 @@ describe("kb sync", () => {
     });
   }
 
+  for (const second of trashOrders) {
+    test(`a note that both machines trashed, where git cannot pair one move as a rename, still merges, when ${second} syncs second`, () => {
+      const { a, b } = twoMachines();
+      putNote(a, { id: "same", body: lines("The original line") });
+      syncNow(a);
+      syncNow(b);
+      // Machine A rewrites most of the body, so git sees no rename. Machine B changes one line.
+      const rewritten = lines("The original line").split("\n").map((line, i) => (i < 30 ? `Rewritten line ${i}, a text of its own.` : line)).join("\n");
+      const trash = (store: Store, body: string, at: string) =>
+        asMachine(store === a ? "machine-a" : "machine-b", at, () => {
+          expect(kb(store, ["trash", "same"]).code).toBe(0);
+          store.writeNote({ ...store.find("same")!, body, trashed_at: at }, true);
+        });
+      trash(a, rewritten, "2026-02-01T00:00:00Z");
+      trash(b, withLine(lines("The original line"), 38, "Line 38 changed"), "2026-03-01T00:00:00Z");
+      const sync = (store: Store) => asMachine(store === a ? "machine-a" : "machine-b", store === a ? "2026-02-02T00:00:00Z" : "2026-03-02T00:00:00Z", () => syncNow(store));
+      const [first, last] = second === trashOrders[0] ? [b, a] : [a, b];
+      expect(sync(first).status).toBe("ok");
+      expect(sync(last)).toMatchObject({ status: "ok", combined: ["same"] });
+      expect(sync(first).status).toBe("ok");
+      for (const store of [a, b]) {
+        expect(store.notes({ trashed: true }).map((n) => n.id)).toEqual(["same"]);
+        const note = store.find("same")!;
+        expect(note.body).toContain("Rewritten line 29");
+        expect(note.body).toContain("Line 38 changed");
+      }
+      expect(readFileSync(a.find("same")!.path!, "utf8")).toBe(readFileSync(b.find("same")!.path!, "utf8"));
+    });
+  }
+
   test("a note that one machine restored while the other emptied the trash stays restored", () => {
     const { a, b } = twoMachines();
     putNote(a, { id: "same", body: "original" });
