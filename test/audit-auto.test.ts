@@ -5,6 +5,7 @@ import { applyAudit, auditBase, lastReceipt, noteRevs, openAudits, proposeAudit,
 import { AGENT_ENV, agentArgs, launch, waitRun } from "../cli/audit-run.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import type { Store } from "../cli/store.ts";
+import { lives, sweepFolders } from "../cli/temp.ts";
 import { due, runAutoAudit } from "../hooks/audit-auto.ts";
 import { daysAgo, kb, logged, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -236,6 +237,25 @@ describe("the weekly audit", () => {
     expect(store.find("old")?.trashed).toBe(true);
     kb(store, ["list", "--json"]);
     expect(store.find("old")).toBeUndefined();
+  });
+
+  // The time limit of the run must hold also when the shell of the agent dies and the agent goes on.
+  test("a run whose shell alone dies leaves no agent behind", async () => {
+    const { store } = setup();
+    const out = tempDir();
+    try {
+      expect((await weekly(store, "orphan", { FAKE_OUT: out })).status).toBe("failed");
+      const agent = Number(readFileSync(join(out, "pid"), "utf8"));
+      for (let i = 0; i < 200 && lives(agent); i++) await Bun.sleep(25);
+      expect(lives(agent)).toBe(false);
+    } finally {
+      if (existsSync(join(out, "pid"))) {
+        const agent = Number(readFileSync(join(out, "pid"), "utf8"));
+        if (lives(agent)) process.kill(agent, "SIGKILL");
+        for (let i = 0; i < 200 && lives(agent); i++) await Bun.sleep(25);
+      }
+      sweepFolders(store);
+    }
   });
 
   test("a run that ends with no proposal and no line of a run that found nothing failed", async () => {

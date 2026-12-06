@@ -1,15 +1,16 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { type Browser, chromium } from "playwright";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, auditData, openAudits, proposeAudit, readAll, readAudit, writeAll } from "../cli/audit.ts";
-import { AGENT_ENV, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
+import { AGENT_ENV, LAUNCH_LOCK, agentArgs, agentTools, auditModel, auditPrompt, costNotice, runState, skillTools, startRun, waitRun } from "../cli/audit-run.ts";
 import { kickSync } from "../cli/sync.ts";
+import { RUN_FOLDERS, lives, sweepFolders } from "../cli/temp.ts";
 import { buildContext, contextBudget, contextFor, indexLine } from "../cli/context.ts";
 import { auditableScopes, rememberRepo, repoRoot } from "../cli/repos.ts";
 import type { RepoInfo } from "../cli/scope.ts";
 import { type Served, runningPort, serve } from "../cli/serve.ts";
-import type { Store } from "../cli/store.ts";
+import { type Store, dropLock, takeLock } from "../cli/store.ts";
 import type { AuditCard, AuditData, AuditNote } from "../cli/wire.ts";
 import { type Pick, changes, choiceForKey, choiceLabel, choices, leaving, steps, stillHidden, summary, toPicks } from "../web/src/lib/audit.ts";
 import { MAIN, machineConfig, putNote, sh, tempDir, tempRepo, tempStore, watchPolicy } from "./helpers.ts";
@@ -518,6 +519,139 @@ describe("kb audit starts an agent", () => {
       const runs = JSON.parse(readFileSync(store.statePath("audit-runs.json"), "utf8"));
       process.kill(-runs[SCOPE].pid, "SIGTERM");
       expect((await waitRun(store, SCOPE, 50)).status).toBe("failed");
+    } finally {
+      for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    }
+  });
+
+  interface SlowRuns {
+    store: Store;
+    dir: string;
+    /** The shell of the run on record. Its group is ended after the test. */
+    shell(): number;
+    /** Start a new run, and wait until its agent has written its folder to the ready file. */
+    start(): Promise<{ shell: number; folder: string; started: string }>;
+  }
+
+  /** Run `fn` with the stand-in that hangs. */
+  async function slowRuns(fn: (runs: SlowRuns) => Promise<void>) {
+    const store = setup();
+    const dir = tempRepo({ remote: REMOTE });
+    const out = tempDir();
+    const env = { [AGENT_ENV]: FAKE, FAKE_AUDIT: "slow", FAKE_OUT: out, KB_HOME: store.home };
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    const groups = new Set<number>();
+    const ready = join(out, "dir.txt");
+    const shell = () => {
+      const pid = JSON.parse(readFileSync(store.statePath("audit-runs.json"), "utf8"))[SCOPE].pid as number;
+      groups.add(pid);
+      return pid;
+    };
+    const start = async () => {
+      rmSync(ready, { force: true });
+      const { started } = startRun(store, SCOPE, dir);
+      const pid = shell();
+      for (let i = 0; i < 400 && !(existsSync(ready) && readFileSync(ready, "utf8")); i++) await Bun.sleep(25);
+      return { shell: pid, folder: readFileSync(ready, "utf8"), started };
+    };
+    try {
+      await fn({ store, dir, shell, start });
+    } finally {
+      for (const group of groups) await endProcess(-group);
+      for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+      sweepFolders(store);
+    }
+  }
+
+  /** Kill the process, or the group when `pid` is negative, and wait until it is gone. */
+  async function endProcess(pid: number) {
+    if (lives(pid)) process.kill(pid, "SIGKILL");
+    for (let i = 0; i < 200 && lives(pid); i++) await Bun.sleep(25);
+  }
+
+  // The shell removes the run folder. When the OS ends the shell and the agent at once, nothing does.
+  test("the next run of a scope removes the run folder that a killed run left", () =>
+    slowRuns(async ({ store, start }) => {
+      const first = await start();
+      await endProcess(-first.shell);
+      expect((await waitRun(store, SCOPE, 50)).status).toBe("failed");
+      expect(existsSync(first.folder)).toBe(true);
+      const next = await start();
+      expect(existsSync(first.folder)).toBe(false);
+      expect(existsSync(next.folder)).toBe(true);
+    }));
+
+  test("a shell that dies while its agent works leaves the run running, and a second start returns it", () =>
+    slowRuns(async ({ store, dir, shell, start }) => {
+      const first = await start();
+      await endProcess(first.shell);
+      expect(runState(store, SCOPE)!.status).toBe("running");
+      const again = startRun(store, SCOPE, dir);
+      // The read of the shell comes first: it ends the group of a second agent after the test.
+      expect(shell()).toBe(first.shell);
+      expect(again.started).toBe(first.started);
+    }));
+
+  // The agent answers once more after its proposal, and the user can apply the picks and press Audit meanwhile.
+  test("a second start returns a run that saved its proposal while its agent still works", () =>
+    slowRuns(async ({ store, dir, shell, start }) => {
+      const first = await start();
+      proposeAudit(store, { items: ITEMS.slice(0, 1) }, repo());
+      expect(runState(store, SCOPE)!.status).toBe("proposed");
+      const again = startRun(store, SCOPE, dir);
+      expect(shell()).toBe(first.shell);
+      expect(again.started).toBe(first.started);
+    }));
+
+  // Two starts at once would each start an agent, and one record would take the place of the other.
+  test("a start waits while another start of the store holds the lock", () =>
+    slowRuns(async ({ store, dir, shell }) => {
+      const lock = store.statePath(LAUNCH_LOCK);
+      const token = takeLock(lock)!;
+      const script = `import { startRun } from ${JSON.stringify(join(import.meta.dir, "..", "cli", "audit-run.ts"))};
+        import { Store } from ${JSON.stringify(join(import.meta.dir, "..", "cli", "store.ts"))};
+        startRun(new Store(), ${JSON.stringify(SCOPE)}, ${JSON.stringify(dir)});`;
+      const other = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env }, stdout: "ignore", stderr: "inherit" });
+      await Bun.sleep(1000);
+      const early = existsSync(store.statePath("audit-runs.json"));
+      dropLock(lock, token);
+      expect(await other.exited).toBe(0);
+      // The run of the other process: the read of its shell ends its group after the test.
+      expect(shell()).toBeGreaterThan(0);
+      expect(early).toBe(false);
+    }));
+
+  test("a new process with the pid of a dead run's shell does not read as that run", () => {
+    const store = setup();
+    const other = Bun.spawn(["sleep", "30"], { stdout: "ignore" });
+    try {
+      const run = { scope: SCOPE, root: "/home/user/app", pid: other.pid, started: "2026-01-05T10:00:00Z", log: store.statePath("a.log"), exit: store.statePath("a.log.exit") };
+      mkdirSync(store.statePath("."), { recursive: true });
+      writeFileSync(store.statePath("audit-runs.json"), JSON.stringify({ [SCOPE]: run }));
+      expect(runState(store, SCOPE)!.status).toBe("failed");
+    } finally {
+      other.kill();
+    }
+  });
+
+  // The agent must not run before the records of its run are on disk: no later command could find it.
+  test("a start whose run record cannot be written runs no agent and keeps no folder", async () => {
+    const store = setup();
+    const dir = tempRepo({ remote: REMOTE });
+    const out = tempDir();
+    const system = tempDir();
+    const env = { [AGENT_ENV]: FAKE, FAKE_AUDIT: "propose", FAKE_OUT: out, FAKE_ITEMS: JSON.stringify({ items: ITEMS.slice(0, 1) }), KB_HOME: store.home, TMPDIR: system };
+    const saved = Object.fromEntries([...Object.keys(env), "TMPDIR"].map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    mkdirSync(store.statePath("audit-runs.json"), { recursive: true });
+    try {
+      expect(() => startRun(store, SCOPE, dir)).toThrow();
+      // The shell of a start that failed gets time to run an agent, if it would.
+      await Bun.sleep(500);
+      expect(existsSync(join(out, "started"))).toBe(false);
+      expect(readdirSync(system)).toEqual([]);
+      expect(readdirSync(store.statePath(RUN_FOLDERS))).toEqual([]);
     } finally {
       for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     }

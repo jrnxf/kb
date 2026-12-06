@@ -14,14 +14,15 @@
 // One runner per machine: a lock folder (takeLock). The run's token goes with its proposal, so the
 // runner applies only its own, and the proposal is saved only while the audit of the scope is as it
 // was when the run started (cli/main.ts autoPropose). No process signals a process that it did not
-// start: the runner ends its own agent after RUN_MS, and the agent ends by itself at MAX_TURNS.
+// start: the runner ends its own agent after RUN_MS, and what is left of its process group when its
+// shell ends. The agent also ends by itself at MAX_TURNS.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Audit, SEEN_FILE, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
-import { NOTHING, PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
+import { type Agent, NOTHING, PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
 import { logEvent } from "../cli/log.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
@@ -147,10 +148,10 @@ export function dueScope(store: Store, repo: { scope: string | null; root: strin
 }
 
 /** The agent that runs now. A runner that is stopped ends it through its own handle. */
-let running: ChildProcess | null = null;
+let running: Agent | null = null;
 
 /** End the agent's process group: the shell that the runner started, and the agent in it. */
-function endAgent(child: ChildProcess): void {
+function endAgent(child: Agent): void {
   try {
     if (child.pid) process.kill(-child.pid, "SIGKILL");
   } catch {
@@ -224,16 +225,17 @@ export async function runAutoAudit(store: Store, { scope, root, signal, clock = 
       let code: number | null = null;
       const ended = await new Promise<boolean>((done) => {
         const timer = setTimeout(() => done(false), runMs);
-        run.child!.once("exit", (exit) => {
+        void run.child!.exited.then((exit) => {
           code = exit;
           clearTimeout(timer);
           done(true);
         });
       });
       running = null;
+      // At each end, not only at the time limit: a shell that died alone leaves its agent, with no limit.
+      endAgent(run.child);
       const log = run.state.log;
       if (!ended) {
-        endAgent(run.child);
         // The shell did not write the exit code, nor remove the run folder: the runner does both.
         writeFileSync(`${log}.exit`, "137\n");
         if (run.dir) rmSync(run.dir, { recursive: true, force: true });

@@ -17,9 +17,13 @@
 //
 // One helper per session: the runner takes the claim of the session with an exclusive create
 // before the spawn (takeClaim). No process signals a process that it did not start: only the
-// runner that started a helper ends it, through its own handle, after RUN_MS. The helper also ends
+// runner that started a helper ends it, with its process group, after RUN_MS. The helper also ends
 // by itself at MAX_TURNS. A runner that dies leaves its helper to run until that turn limit, and
 // its claim blocks a second helper of that session until the claim is stale (CLAIM_MS).
+//
+// A runner that dies leaves the temp folder of its run too, which holds the masked conversation.
+// The folder has its own record with the process group of the helper (cli/temp.ts), and a later
+// runner removes it only once that group has ended. The age of a claim says nothing of that.
 //
 // Each write of a helper is fenced (runFence): the claim must still hold the token of its runner
 // and the end that the runner read, and the mark of the session must still have that end. A
@@ -39,6 +43,7 @@ import { maskSecrets } from "../cli/secrets.ts";
 import { type UnsavedSession, allUnsaved, endedHere } from "../cli/session.ts";
 import { Store, dropLock, takeLock } from "../cli/store.ts";
 import { NO_SYNC_ENV } from "../cli/sync.ts";
+import { GATE, RECOVER_TMP, openGate, sweepFolders, trackFolder } from "../cli/temp.ts";
 import { nowIso } from "../cli/write.ts";
 import { LOADED_HEAD, conversationOf } from "./recover-file.ts";
 import { settle } from "./unsaved-notice.ts";
@@ -279,28 +284,37 @@ function isAnswer(value: unknown): value is RunAnswer {
 /** The helpers that run now. A runner that is stopped ends them through its own handles. */
 const helpers = new Set<Subprocess>();
 
+/** End the helper and each process that it started: they are its process group. */
+function endHelper(helper: Subprocess): void {
+  try {
+    process.kill(-helper.pid, "SIGKILL");
+  } catch {
+    // it ended already
+  }
+}
+
 /** One line for the log and for `kb status`: never more than 200 characters, and masked. */
 const oneLine = (text: string) => maskSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 200) || "no error text";
 
 /**
  * Run the agent for one session in `dir`. `run` is the id of the run, `mark` and `place` the
- * session it recovers. The runner ends it after `runMs`, through its own handle. Returns its
+ * session it recovers. After `runMs` the runner ends its process group. Returns its
  * answer, or the error of a failed run.
  */
-async function runAgent(prompt: string, dir: string, store: Store, run: string, token: string, mark: UnsavedSession, place: Place, runMs: number): Promise<{ answer: RunAnswer } | { error: string }> {
+async function runAgent(prompt: string, dir: string, folder: ReturnType<typeof trackFolder>, store: Store, run: string, token: string, mark: UnsavedSession, place: Place, runMs: number): Promise<{ answer: RunAnswer } | { error: string }> {
   const fake = process.env[RECOVER_AGENT_ENV];
   const claude = fake || Bun.which("claude");
   if (!claude) return { error: "the claude CLI is not on PATH" };
   const begin = performance.now();
-  let child: Subprocess<"ignore", "pipe", "pipe">;
+  let child: Subprocess<"pipe", "pipe", "pipe">;
   try {
-    child = Bun.spawn([claude, ...recoverArgs(prompt, dir)], {
+    // The shell waits at the gate, then becomes claude with the same process id, in its own group.
+    child = Bun.spawn(["/bin/sh", "-c", `${GATE}; exec "$@" </dev/null`, "sh", claude, ...recoverArgs(prompt, dir)], {
       cwd: dir,
-      stdin: "ignore",
+      detached: true,
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      timeout: runMs,
-      killSignal: "SIGKILL",
       // The run variable keeps its own SessionStart and SessionEnd away, should a hook run anyway. Its
       // value is the id of the run, which each list entry of the run keeps. With the session, the
       // folder and the checkout, it holds each `kb` command to the limits of the run (checkRunCommand).
@@ -314,7 +328,21 @@ async function runAgent(prompt: string, dir: string, store: Store, run: string, 
     return { error: oneLine(`claude did not start: ${error instanceof Error ? error.message : String(error)}`) };
   }
   helpers.add(child);
+  try {
+    folder.group(child.pid);
+    openGate(child.stdin);
+  } catch (error) {
+    // The group is not on record, so the helper must not run: the gate closes with no line.
+    child.stdin.end();
+    await child.exited;
+    helpers.delete(child);
+    return { error: oneLine(`claude did not start: ${error instanceof Error ? error.message : String(error)}`) };
+  }
+  // Not the timeout of Bun.spawn: it ends the helper alone, and a process that the helper started
+  // would go on, hold the output open and keep the folder of the run.
+  const limit = setTimeout(() => endHelper(child), runMs);
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  clearTimeout(limit);
   helpers.delete(child);
   if (child.signalCode) return { error: performance.now() - begin >= runMs ? `the run was stopped after ${runMs / 60_000} minutes` : `the run ended on ${child.signalCode}` };
   let result: { is_error?: boolean; result?: string; subtype?: string; errors?: string[]; structured_output?: unknown } | null = null;
@@ -351,13 +379,15 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
     const attempts = (readAttempts(store, mark)?.attempts ?? 0) + 1;
     const run = operationId();
     let dir: string | null = null;
+    let folder: ReturnType<typeof trackFolder> | undefined;
     let outcome: { answer: RunAnswer } | { error: string };
     let loaded: { id: string; title: string }[] = [];
     try {
       loaded = loadedNotes(store, mark, place.scope ?? "global");
       const text = conversationOf(store, mark, { least: true, loaded }).text;
       // A new private folder holds the one conversation, so the run can read nothing of another session.
-      dir = realpathSync(mkdtempSync(join(tmpdir(), "kb-recover-")));
+      dir = realpathSync(mkdtempSync(join(tmpdir(), RECOVER_TMP)));
+      folder = trackFolder(store, dir);
       const file = join(dir, "conversation.md");
       writeFileSync(file, text, { mode: 0o600 });
       copyFileSync(SAVE_SKILL, join(dir, SAVE_COPY));
@@ -366,11 +396,12 @@ async function recoverOne(store: Store, mark: UnsavedSession, place: Place, by: 
       if (!reserveRun(store, clock())) return "full";
       // Counted before the spawn: a runner that dies leaves an attempt that did not finish.
       writeAttempts(store, mark, { attempts });
-      outcome = await runAgent(recoverPrompt(mark, place, file, loaded.length > 0), dir, store, run, token, mark, place, runMs);
+      outcome = await runAgent(recoverPrompt(mark, place, file, loaded.length > 0), dir, folder, store, run, token, mark, place, runMs);
     } catch (error) {
       outcome = { error: oneLine(error instanceof Error ? error.message : String(error)) };
     } finally {
       if (dir) rmSync(dir, { recursive: true, force: true });
+      folder?.drop();
     }
     // Only what this run wrote: a /kb:recover of the same session may write beside it.
     const wrote = new Set((readLedger(store, mark.session)?.entries ?? []).filter((entry) => entry.run === run).map((entry) => entry.id)).size;
@@ -458,6 +489,7 @@ export async function runRecovery(store: Store, { cwd, root = null, by, clock = 
   if (token === undefined) return done;
   try {
     trimLog(store);
+    sweepFolders(store);
     const room = Math.min(PER_START, store.config().recoverPerDay - startedToday(store, clock()));
     if (room <= 0) return done;
     // A start measures little in its 5 seconds. Here no person waits, so the rest is measured now.
@@ -489,7 +521,7 @@ if (import.meta.main) {
   // turn limit, and its claim blocks a second helper of the session until the claim is stale.
   for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) {
     process.on(signal, () => {
-      for (const helper of helpers) helper.kill("SIGKILL");
+      for (const helper of helpers) endHelper(helper);
       process.exit(1);
     });
   }

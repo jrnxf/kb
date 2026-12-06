@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { judgments, readLog, summarize } from "../cli/log.ts";
 import { CLAIM_MS, loadedNotes, readAttempts, readClaim, readLedger, recordRecoveryVerdicts, takeClaim, undoRecovery } from "../cli/recovery.ts";
 import { allUnsaved, recordUnsaved, recordWorth, unsavedSession } from "../cli/session.ts";
 import type { Store } from "../cli/store.ts";
+import { RUN_FOLDERS, RUN_MARK, sweepFolders, trackFolder } from "../cli/temp.ts";
 import { LOG, MAX_TURNS, recoverArgs, runRecovery, wanted } from "../hooks/recover-run.ts";
 import { ROOT, kb, logAt, machineConfig, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -141,6 +142,9 @@ describe("the automatic recovery", () => {
     try {
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toMatchObject({ session: "s1" });
+      // The dead runner left its folder with the conversation. Its helper still runs in it.
+      const left = readFileSync(`${pids}.cwd`, "utf8").trim();
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
       process.env.FAKE_RECOVER = "save";
       // Past the 10 minutes of a run, the claim still blocks, and the helper runs on.
       for (const minutes of [0, 11]) expect(await runRecovery(store, { cwd: dir, by: "now", clock: () => new Date(Date.now() + minutes * 60_000) })).toEqual([]);
@@ -150,6 +154,12 @@ describe("the automatic recovery", () => {
       expect(done).toMatchObject({ session: "s1", saved: true });
       expect(runs(agent)).toBe(true);
       expect(readClaim(store, "s1")).toBeNull();
+      // The takeover says nothing of the old helper: its folder stays while it runs.
+      expect(existsSync(join(left, "conversation.md"))).toBe(true);
+      process.kill(agent, "SIGKILL");
+      for (let i = 0; i < 200 && runs(agent); i++) await Bun.sleep(25);
+      await runRecovery(store, { cwd: dir, by: "now" });
+      expect(existsSync(left)).toBe(false);
     } finally {
       try {
         process.kill(agent, "SIGKILL");
@@ -160,6 +170,69 @@ describe("the automatic recovery", () => {
       delete process.env.FAKE_SLEEP;
     }
   }, 30_000);
+
+  // A record is a file. A later run removes a folder by the path in it, so a wrong path must remove nothing.
+  test("a later run removes only a real folder of a run in the temp folder, and follows no link out of it", () => {
+    const store = tempStore();
+    const base = tempDir();
+    const system = join(base, "tmp");
+    const outside = join(base, "kb-recover-outside");
+    const kept = join(system, "kept");
+    const nested = join(kept, "kb-recover-nested");
+    const link = join(system, "kb-recover-link");
+    const mine = join(system, "kb-recover-mine");
+    for (const dir of [outside, nested, mine]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(kept, "file"), "text");
+    symlinkSync(kept, link);
+    symlinkSync(kept, join(mine, "out"));
+    // Each folder holds the nonce of its record, so only the path of the record can save it.
+    for (const dir of [outside, nested, kept, mine]) writeFileSync(join(dir, RUN_MARK), "n");
+    const dead = Bun.spawnSync(["true"]).pid;
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    for (const [i, dir] of [outside, nested, kept, link, `${mine}/../kept`, mine].entries()) {
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/${i}.json`), JSON.stringify({ dir, nonce: "n", group: dead }));
+    }
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      sweepFolders(store);
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
+    for (const path of [outside, nested, link, join(kept, "file")]) expect(existsSync(path), path).toBe(true);
+    expect(existsSync(mine)).toBe(false);
+  });
+
+  // A path on a record can name a folder that another run made since, which may still work in it.
+  test("a record removes only the folder that holds the nonce of its run", () => {
+    const store = tempStore();
+    const system = tempDir();
+    const before = process.env.TMPDIR;
+    process.env.TMPDIR = system;
+    try {
+      const live = join(realpathSync(system), "kb-audit-global-live");
+      mkdirSync(live);
+      trackFolder(store, live);
+      writeFileSync(store.statePath(`${RUN_FOLDERS}/stale.json`), JSON.stringify({ dir: live, nonce: "of another run", group: Bun.spawnSync(["true"]).pid }));
+      sweepFolders(store);
+      expect(existsSync(live)).toBe(true);
+    } finally {
+      before === undefined ? delete process.env.TMPDIR : (process.env.TMPDIR = before);
+    }
+  });
+
+  // A write of a record that crashed leaves a file that no sweep reads as a record.
+  test("a later run removes the old file of a record write that crashed, and not a new one", () => {
+    const store = tempStore();
+    mkdirSync(store.statePath(RUN_FOLDERS), { recursive: true });
+    const [old, fresh] = ["1-aaaa", "2-bbbb"].map((end) => store.statePath(`${RUN_FOLDERS}/kb-audit-x.json.tmp-${end}`));
+    for (const path of [old!, fresh!]) writeFileSync(path, "{");
+    const hoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+    utimesSync(old!, hoursAgo, hoursAgo);
+    sweepFolders(store);
+    expect(existsSync(old!)).toBe(false);
+    expect(existsSync(fresh!)).toBe(true);
+  });
 
   // A helper that hangs must not hold its session, or the runner, for ever.
   test("the runner ends its own helper after the time of a run, and the helper has a turn limit", async () => {
@@ -180,6 +253,40 @@ describe("the automatic recovery", () => {
     }
     const args = recoverArgs("the prompt", dir);
     expect(args[args.indexOf("--max-turns") + 1]).toBe(String(MAX_TURNS));
+  }, 30_000);
+
+  // A process that the helper started would go on after the helper, and the folder of the run would stay.
+  test("the time limit and a stop of the runner end the processes that the helper started too", async () => {
+    const store = tempStore();
+    const dir = tempDir("kb-plain-");
+    lost(store, "s1", dir, "2026-01-05T10:00:00Z");
+    const started: number[] = [];
+    const child = (pids: string) => {
+      const pid = Number(readFileSync(`${pids}.child`, "utf8").trim());
+      started.push(pid);
+      return pid;
+    };
+    const ended = async (pid: number) => {
+      for (let i = 0; i < 200 && runs(pid); i++) await Bun.sleep(25);
+      return !runs(pid);
+    };
+    const limit = join(tempDir(), "pids");
+    const stop = join(tempDir(), "pids");
+    Object.assign(process.env, { FAKE_RECOVER: "fork", FAKE_PIDS: limit, FAKE_SLEEP: "20" });
+    try {
+      await runRecovery(store, { cwd: dir, by: "now", runMs: 500 });
+      expect(await ended(child(limit))).toBe(true);
+      const env = { ...process.env, KB_HOME: store.home, KB_RECOVER_AGENT: FAKE, FAKE_PIDS: stop };
+      const runner = Bun.spawn([process.execPath, join(ROOT, "hooks", "recover-run.ts"), "--cwd", dir], { env, stdout: "ignore", stderr: "ignore" });
+      for (let i = 0; i < 400 && !(existsSync(stop) && readFileSync(stop, "utf8")); i++) await Bun.sleep(25);
+      runner.kill("SIGTERM");
+      await runner.exited;
+      expect(await ended(child(stop))).toBe(true);
+    } finally {
+      for (const pid of started) if (runs(pid)) process.kill(pid, "SIGKILL");
+      delete process.env.FAKE_PIDS;
+      delete process.env.FAKE_SLEEP;
+    }
   }, 30_000);
 
   // A session with no place to write to would start a runner that does nothing at each start, and nobody would see it.
