@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { COMMAND_FLAGS } from "../cli/args.ts";
 import { beforeCommand } from "../cli/fire.ts";
@@ -30,6 +30,39 @@ describe("kb instructions", () => {
     expect(kb(store, ["instructions"]).stdout).toContain(`AGENTS.md (${join(dir, "CLAUDE.md")} links here)`);
     machineConfig(store, { globalInstructions: join(dir, "AGENTS.md") });
     expect(kb(store, ["instructions"]).stdout).not.toContain("links here");
+  });
+
+  // The agent said "see git diff" for a file that git does not show, and wrote through a link out of the repo.
+  test("says what git makes of the repo file, whether it leads out of the repo, and whether the checkout is a linked worktree", () => {
+    const store = tempStore();
+    const repo = tempRepo();
+    const seen = (root: string) => kb(store, ["instructions", "--repo", root, "--json"]).json.repo;
+    expect(seen(repo)).toMatchObject({ linkedWorktree: false, target: { file: "CLAUDE.md", exists: false, tracked: false, ignored: false, outside: false } });
+    writeFileSync(join(repo, "AGENTS.md"), "# Rules\n");
+    expect(seen(repo).target).toMatchObject({ file: "AGENTS.md", exists: true, tracked: false, ignored: false });
+    sh(repo, "git", "add", "AGENTS.md");
+    sh(repo, "git", "commit", "-qm", "rules");
+    expect(seen(repo).target).toMatchObject({ tracked: true, ignored: false });
+
+    const worktree = join(tempDir(), "wt");
+    sh(repo, "git", "worktree", "add", "-q", worktree);
+    expect(seen(worktree)).toMatchObject({ linkedWorktree: true, root: realpathSync(worktree), target: { path: join(realpathSync(worktree), "AGENTS.md"), tracked: true } });
+
+    const ignoring = tempRepo();
+    writeFileSync(join(ignoring, ".gitignore"), "CLAUDE.md\n");
+    expect(seen(ignoring).target).toMatchObject({ exists: false, tracked: false, ignored: true });
+
+    // A CLAUDE.md that links to AGENTS.md: the line must name the file that git diff shows.
+    const linked = tempRepo();
+    writeFileSync(join(linked, "AGENTS.md"), "# Rules\n");
+    sh(linked, "ln", "-s", "AGENTS.md", "CLAUDE.md");
+    expect(seen(linked).target).toMatchObject({ file: "AGENTS.md", path: join(realpathSync(linked), "AGENTS.md"), link: true, outside: false });
+
+    const outside = join(tempDir(), "shared.md");
+    writeFileSync(outside, "# Shared\n");
+    const linking = tempRepo();
+    sh(linking, "ln", "-s", outside, "AGENTS.md");
+    expect(seen(linking).target).toMatchObject({ path: realpathSync(outside), outside: true, tracked: false });
   });
 });
 
