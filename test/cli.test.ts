@@ -967,6 +967,19 @@ describe("the event log from the CLI", () => {
     expect(kb(store, ["saved"], { env }).stdout).toBe("kb: nothing new saved\nrecorded s1\n");
   });
 
+  test("the undo lines of kb saved, run from the top, take back several writes of one note", () => {
+    const store = tempStore();
+    const env = { KB_SESSION: "s1" };
+    const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
+    add({ title: "Undo fact", kind: "decision", body: "one", scope: "global" });
+    kb(store, ["saved"], { env });
+    for (const body of ["two", "three", "four"]) add({ id: "undo-fact", body }, "--auto");
+    const undo = kb(store, ["saved"], { env }).stdout.split("\n").filter((line) => line.startsWith("undo: "));
+    expect(undo).toHaveLength(3);
+    for (const line of undo) kb(store, line.slice("undo: kb ".length).split(" "), { env });
+    expect(kb(store, ["show", "undo-fact"]).stdout.trimEnd().endsWith("\none")).toBe(true);
+  });
+
   test("an add that kb holds for a close note logs the notes it showed, and so does the write that follows", () => {
     const store = tempStore();
     const env = { KB_SESSION: "s1" };
