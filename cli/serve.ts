@@ -8,7 +8,7 @@ import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "no
 import { dirname } from "node:path";
 import { join, normalize, sep } from "node:path";
 import { StaleApplyError, applyAudit, auditData } from "./audit.ts";
-import { startRun } from "./audit-run.ts";
+import { BusyError, startRun } from "./audit-run.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
 import { KbError } from "./note.ts";
 import { pageData, storeVersion } from "./page.ts";
@@ -91,10 +91,11 @@ async function handle(store: Store, key: Key, port: number, request: Request): P
     const scope = (await body(request))?.scope;
     if (typeof scope !== "string") throw new KbError("scope: must be a repo id or global");
     // The global audit runs in an empty folder of its own, so it needs no checkout.
-    if (scope === "global") return json(startRun(store, scope));
+    // The server answers at once: a start that finds another one under way gets a 409, not a wait of up to 10 s.
+    if (scope === "global") return json(startRun(store, scope, undefined, { waitMs: 0 }));
     const root = repoRoot(store, scope);
     if (!root) throw new KbError(`kb does not know where ${scope} is checked out. Start a session in it once, or run kb audit there.`);
-    return json(startRun(store, scope, root));
+    return json(startRun(store, scope, root, { waitMs: 0 }));
   }
   if (url.pathname === "/api/audit/apply") {
     if (request.headers.get("x-kb-token") !== key.token) return json({ error: NO_KEY }, 403);
@@ -340,7 +341,7 @@ async function answer(store: Store, key: Key, port: number, request: Request): P
   try {
     return await handle(store, key, port, request);
   } catch (error) {
-    if (error instanceof StaleApplyError || error instanceof ChangedNoteError) return json({ error: error.message }, 409);
+    if (error instanceof StaleApplyError || error instanceof ChangedNoteError || error instanceof BusyError) return json({ error: error.message }, 409);
     if (error instanceof KbError) return json({ error: error.message }, error.message.startsWith("no note") ? 404 : 400);
     return json({ error: `kb failed: ${(error as Error)?.message ?? error}` }, 500);
   }

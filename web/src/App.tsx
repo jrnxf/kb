@@ -57,7 +57,7 @@ export function App() {
     auditing.current = null;
     if (data!.audits.includes(scope)) location.hash = `#audit=${encodeURIComponent(scope)}`;
     else if (run.status === "nothing") toast(`The agent found nothing to change in ${scopeName(scope)}`, { id: "kb" });
-    else toast(`The audit agent stopped with no cards. Its log: ${run.log}`, { id: "kb" });
+    else toast(`The audit agent stopped with no cards${run.reason ? `: ${run.reason}` : ""}. Its log: ${run.log}`, { id: "kb" });
   }, [data]);
 
   const notes = data?.notes ?? [];

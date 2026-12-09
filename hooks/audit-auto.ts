@@ -22,7 +22,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Audit, SEEN_FILE, applyAuto, auditBase, blockedBy, noteRevs, readAudit } from "../cli/audit.ts";
-import { type Agent, NOTHING, PROPOSED, READ_FILE, RUN_ENV, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
+import { type Agent, NOTHING, PROPOSED, READ_FILE, RUN_ENV, RUN_MS, endedWith, launch, readResult, runState, saidIn } from "../cli/audit-run.ts";
 import { logEvent } from "../cli/log.ts";
 import { RECOVER_ENV } from "../cli/recovery.ts";
 import { cachedStaleCount } from "../cli/stale.ts";
@@ -35,8 +35,6 @@ import { nowIso } from "../cli/write.ts";
 export const PER_DAY = 3;
 /** A scope whose run failed this many times in a row waits for the user. */
 export const FAILURES = 2;
-/** A run that takes longer is ended by its runner. A measured run took a few minutes. */
-const RUN_MS = 15 * 60_000;
 /** One runner per machine: a lock folder, which holds its process id. */
 const LOCK = "audit-auto-lock";
 /** When each scope last ran on this machine, its failures, and the runs of the day. */
