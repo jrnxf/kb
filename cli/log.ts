@@ -3,7 +3,8 @@
 // of a note is no longer a write to the store. The audit reads the log through `kb log`.
 // What the other machines need of it syncs as a small roll-up, one file per machine in activity/.
 
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, closeSync, linkSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DIR_MODE, FILE_MODE, type Store, writeAtomic } from "./store.ts";
 
@@ -832,16 +833,49 @@ export function foldOldCounters(store: Store): void {
 /** The day of the last roll-up. */
 const rolledUp = (store: Store) => join(logDir(store), "rolled-up");
 
-/**
- * Make the roll-up due again on the same day: a verdict was taken back, and the other machines
- * hold it until this machine writes its roll-up again. It never throws.
- */
-export function rollUpAgain(store: Store): void {
+/** The file that says the roll-up is due again on the day it was written. Its text is a stamp. */
+const dueFile = (store: Store) => join(logDir(store), "rollup-due");
+
+const readDue = (store: Store): string | null => {
   try {
-    rmSync(rolledUp(store), { force: true });
+    return readFileSync(dueFile(store), "utf8");
   } catch {
-    // the roll-up of the next day takes it back
+    return null;
   }
+};
+
+/**
+ * Make the roll-up due again on the same day: a verdict is taken back, and the other machines
+ * hold it until this machine writes its roll-up again. A new stamp goes in the file each time. A
+ * roll-up clears the file only when it holds the stamp that the roll-up saw at its start, so a
+ * roll-up that began before this call never clears it. False when the file cannot be written.
+ */
+export function markRollUpDue(store: Store): boolean {
+  try {
+    writeAtomic(dueFile(store), `${randomBytes(8).toString("hex")}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the due file when it still holds `seen`. The file moves aside first, so a stamp that
+ * comes in between is never removed: it goes back, or a newer file there wins. Never throws.
+ */
+function clearDue(store: Store, seen: string): void {
+  const held = `${dueFile(store)}.${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(dueFile(store), held);
+  } catch {
+    return;
+  }
+  try {
+    if (readFileSync(held, "utf8") !== seen) linkSync(held, dueFile(store));
+  } catch {
+    // a newer stamp is there, or the file could not be read: the next roll-up tries again
+  }
+  rmSync(held, { force: true });
 }
 
 /**
@@ -850,6 +884,7 @@ export function rollUpAgain(store: Store): void {
  * Each machine writes only its own file, so two machines never change the same one. Nothing is
  * committed here: a command that writes a note calls this before its commit, and so does a sync.
  * A read never calls it. It never throws. Returns true when the roll-up file changed.
+ * A due file (`markRollUpDue`) makes it run again on the same day.
  */
 export function rollUp(store: Store, now: Date = new Date()): boolean {
   try {
@@ -858,10 +893,14 @@ export function rollUp(store: Store, now: Date = new Date()): boolean {
     if (logFiles(store).length === 0) return false;
     const day = stamp(now).slice(0, 10);
     const mark = rolledUp(store);
-    try {
-      if (readFileSync(mark, "utf8").trim() === day) return false;
-    } catch {
-      // no mark yet
+    // The stamp of the due file, as of the start of this roll-up.
+    const due = readDue(store);
+    if (due === null) {
+      try {
+        if (readFileSync(mark, "utf8").trim() === day) return false;
+      } catch {
+        // no mark yet
+      }
     }
 
     let changed = false;
@@ -886,6 +925,8 @@ export function rollUp(store: Store, now: Date = new Date()): boolean {
     // The day is done only now. A roll-up that failed above left no mark, so the next write tries
     // again, and no month is removed before its last activity is in the roll-up.
     writeAtomic(mark, `${day}\n`);
+    // This roll-up read the log after that stamp was written, so it holds what the stamp is for.
+    if (due !== null) clearDue(store, due);
 
     // The roll-up is written first, so the last activity in a month that goes now is kept. A file
     // that cannot be removed waits for the next day: the roll-up of this day still counts.
