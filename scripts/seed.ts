@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { logEvent } from "../cli/log.ts";
 import { type Kind, type Note, slugify } from "../cli/note.ts";
-import { Store } from "../cli/store.ts";
+import { Store, gitEnv } from "../cli/store.ts";
 
 const root = resolve(process.argv[2] ?? "");
 if (!process.argv[2] || (existsSync(root) && readdirSync(root).length > 0)) {
@@ -20,7 +20,7 @@ if (!process.argv[2] || (existsSync(root) && readdirSync(root).length > 0)) {
 }
 
 const GIT_ENV = {
-  ...process.env,
+  ...gitEnv(),
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_CONFIG_SYSTEM: "/dev/null",
   GIT_AUTHOR_NAME: "kb seed",
