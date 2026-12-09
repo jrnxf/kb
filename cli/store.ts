@@ -168,7 +168,9 @@ export function git(cwd: string, ...args: string[]): { ok: boolean; out: string 
 export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boolean; out: string; late: boolean } {
   if (ms <= 0) return { ok: false, out: "", late: true };
   try {
-    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env, timeout: Math.ceil(ms), killSignal: "SIGKILL" });
+    // A kill can come at any time, so git takes no optional lock: `git status` rewrites the index
+    // under index.lock by itself, and a kill in that write left the lock in the user's repo.
+    const result = Bun.spawnSync(["git", "--no-optional-locks", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env, timeout: Math.ceil(ms), killSignal: "SIGKILL" });
     const late = result.exitedDueToTimeout === true;
     return { ok: !late && result.exitCode === 0, out: late ? "" : result.stdout.toString(), late };
   } catch {
