@@ -421,6 +421,8 @@ describe("a repo audit moves a rule to the repo's own file", () => {
     applyAudit(store, SCOPE, { picks: [{ id: "v", action: "promote" }] });
     expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain(MOVE.rule);
     expect(readFileSync(join(root, "CLAUDE.md"), "utf8")).not.toContain(MOVE.rule);
+    // A session start in the repo is told that the file holds a rule that nobody committed.
+    expect(JSON.parse(readFileSync(join(store.home, ".state", "rule-files.json"), "utf8"))).toEqual([{ scope: SCOPE, path: join(realpathSync(root), "AGENTS.md"), hash: expect.stringMatching(/^[0-9a-f]{64}$/), at: expect.any(String) }]);
     // With a rule of its own, CLAUDE.md is the file again.
     writeFileSync(join(root, "CLAUDE.md"), "@AGENTS.md\n\n- One rule of its own.\n");
     expect(kb(store, ["instructions", "--repo", root, "--json"]).json.repo.target.file).toBe("CLAUDE.md");

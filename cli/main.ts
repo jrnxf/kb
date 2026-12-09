@@ -13,6 +13,7 @@ import { BASE_ENV, checkWeeklyCommand, costNotice, READ_FILE, RUN_ENV, startRun,
 import { rememberRepo } from "./repos.ts";
 import { buildBudget, buildContext, contextFor, dismissMove, rank } from "./context.ts";
 import { REPO_FILES, globalInstructions, ruleTarget } from "./instructions.ts";
+import { recordRuleFile } from "./rule-files.ts";
 import { MAX_NEIGHBORS, NOT_WRITTEN, type Neighbor, findNeighbors } from "./neighbors.ts";
 import { FORGET_WHYS, type ForgetWhy, type Logged, type NoteLog, VERDICTS, type Why, emptyNoteLog, idsWithHistory, lastActivity, logEvent, readLog, saysWorth, sessionOf, setActor, summarize } from "./log.ts";
 import { BODY_CHARS, CONFIDENCES, KINDS, KbError, byTrashedAt, type Note, isValidScope, serializeNote, titleId, titleKey, validateNote } from "./note.ts";
@@ -120,7 +121,10 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          file keeps the receipt and says what to fix first
   kb instructions [--repo .]             the instruction files for a rule the user states: the global
                                          one, and the repo's CLAUDE.md and AGENTS.md. The "rules" line
-                                         is the repo file a rule goes into
+                                         is the repo file a rule goes into. --wrote, after you wrote
+                                         a rule into that file, keeps a record on this machine, so a
+                                         later session start tells its agent to leave the file out of
+                                         unrelated commits until it is committed
   kb saved [<session-id>]                record that this session saved its knowledge, and print what
                                          the save wrote: a summary line, each note, and each undo,
                                          newest first, to run from the top.
@@ -1245,6 +1249,7 @@ function cmdInstructions(store: Store, args: Args): Output {
   if (repo.root) for (const f of files) lines.push(`repo    ${f.path}${f.exists ? "" : " (does not exist yet)"}`);
   else lines.push("repo    none: this directory is not in a git repo");
   let target: ReturnType<typeof ruleTarget> | { error: string } | undefined;
+  let recorded: boolean | undefined;
   if (repo.root) {
     try {
       target = ruleTarget(repo.root);
@@ -1252,8 +1257,13 @@ function cmdInstructions(store: Store, args: Args): Output {
       target = { error: (error as Error).message };
     }
     lines.push(`rules   ${"path" in target ? `${target.path}${target.outside ? " (outside the repo)" : ""}` : target.error}`);
+    // The skill runs this after it wrote a rule into the file. A file that leads out of the repo is not one that a commit of the repo sweeps in.
+    if (args.flags.has("wrote") && "path" in target && !target.outside) {
+      recorded = recordRuleFile(store, repo.scope, target.path);
+      lines.push(recorded ? `wrote   ${target.path} is on record: a new session in this repo is told to leave it out of unrelated commits until it is committed` : `wrote   no record: ${target.path} is not there`);
+    }
   }
-  return { json: { global, repo: repo.root ? { scope: repo.scope, root: repo.root, linkedWorktree: linkedWorktree(repo.root), target, files } : null }, text: lines.join("\n") };
+  return { json: { global, repo: repo.root ? { scope: repo.scope, root: repo.root, linkedWorktree: linkedWorktree(repo.root), target, files } : null, ...(recorded === undefined ? {} : { recorded }) }, text: lines.join("\n") };
 }
 
 function cmdSync(store: Store): Output {
