@@ -2,6 +2,7 @@
 
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { closest } from "./closest.ts";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
 import { dropExpiredReceipts, heldInTrash, underLock, underLockPrepared } from "./audit.ts";
 import { VERDICTS, type Verdict, type WriteOp, logEvent, readLog, rollUp } from "./log.ts";
@@ -87,7 +88,10 @@ export function requireNote(store: Store, id: string): StoredNote {
   if (note) return note;
   const close = closeIds(store, id);
   const more = close.length > 8 ? `, and ${close.length - 8} more` : "";
-  throw new KbError(`no note with id "${id}"${close.length > 0 ? `. Ids with that text: ${close.slice(0, 8).join(", ")}${more}` : ""}`);
+  // The guess runs only when no id contains the text. It is a hint: kb never acts on it.
+  const guess = close.length === 0 ? closest(id.toLowerCase(), poolOf(store).map((n) => n.id)) : [];
+  const hint = guess.length > 0 ? `. Did you mean ${guess.join(" or ")}?` : "";
+  throw new KbError(`no note with id "${id}"${close.length > 0 ? `. Ids with that text: ${close.slice(0, 8).join(", ")}${more}` : hint}`);
 }
 
 // A date, a time to the second or finer, and a zone. `Date.parse` alone takes "1" for the year 2001.

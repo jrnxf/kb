@@ -1754,6 +1754,22 @@ describe("review fixes of the strict CLI", () => {
     expect((json.json ?? JSON.parse(json.stderr)).error).toBe('unknown command "shwo". Did you mean kb show? Run `kb help`.');
   });
 
+  test("an unknown note id names the closest id, and a command never acts on it", () => {
+    const store = tempStore();
+    putNote(store, { id: "atlas-amounts" });
+    const typo = kb(store, ["show", "atlas-amunts"]);
+    expect(typo).toMatchObject({ code: 1, stdout: "" });
+    expect(typo.stderr).toBe('no note with id "atlas-amunts". Did you mean atlas-amounts?\n');
+    const trash = kb(store, ["trash", "atlas-amunts"]);
+    expect(trash.code).toBe(1);
+    expect(trash.stderr).toContain("Did you mean atlas-amounts?");
+    expect(kb(store, ["show", "atlas-amounts"]).code).toBe(0);
+    expect(kb(store, ["show", "qqqqqqqqqqqq"]).stderr).toBe('no note with id "qqqqqqqqqqqq"\n');
+    expect(kb(store, ["show", "amounts"]).stderr).not.toContain("Did you mean");
+    const json = kb(store, ["show", "atlas-amunts", "--json"]);
+    expect((json.json ?? JSON.parse(json.stderr)).error).toBe('no note with id "atlas-amunts". Did you mean atlas-amounts?');
+  });
+
   test("a name of Object.prototype is no command and no flag", () => {
     const store = tempStore();
     for (const word of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
