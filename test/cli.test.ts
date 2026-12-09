@@ -1569,7 +1569,7 @@ describe("the flags of a command", () => {
     const store = tempStore();
     putNote(store, { id: "force", title: "Use --force with care", body: "Push --force rewrites history." });
     expect(kb(store, ["search", "--", "--force"]).stdout).toStartWith("force | global | Use --force with care");
-    expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Run `kb help`.\n' });
+    expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Did you mean kb list? Run `kb help`.\n' });
   });
 
   // One test for each command: a kb run for each flag took about 2 s alone and over 5 s on a busy machine.
@@ -1738,6 +1738,16 @@ describe("review fixes of the strict CLI", () => {
     putNote(store, { id: "active-gotcha", scope: "github.com/acme/web" });
     expect(kb(store, ["verify", "active-got"]).stderr).toBe("active-gotcha belongs to github.com/acme/web. Run kb verify inside that repo, so the commit is recorded.\n");
     expect(kb(store, ["verify", "zzz"]).stderr).toContain('no note with id "zzz"');
+  });
+
+  test("an unknown command names the closest command, and never runs it", () => {
+    const store = tempStore();
+    expect(kb(store, ["shwo", "x"])).toMatchObject({ code: 1, stdout: "", stderr: 'unknown command "shwo". Did you mean kb show? Run `kb help`.\n' });
+    expect(kb(store, ["xqzvwk"])).toMatchObject({ code: 1, stderr: 'unknown command "xqzvwk". Run `kb help`.\n' });
+    expect(kb(store, ["use", "a", "b"]).stderr).toContain("It is gone");
+    const json = kb(store, ["shwo", "x", "--json"]);
+    expect(json.code).toBe(1);
+    expect((json.json ?? JSON.parse(json.stderr)).error).toBe('unknown command "shwo". Did you mean kb show? Run `kb help`.');
   });
 
   test("a name of Object.prototype is no command and no flag", () => {
