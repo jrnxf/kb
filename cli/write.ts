@@ -304,7 +304,8 @@ export function confirmNotes(store: Store, ids: string[], session: string | unde
  * The log comes first, so a log that fails confirms nothing.
  */
 export function recordVerdict(store: Store, verdict: string | undefined, ids: string[], session: string | undefined): { notes: string[]; unknown: string[]; kept: string[] } {
-  if (!VERDICTS.includes(verdict as Verdict) || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
+  if (verdict && !VERDICTS.includes(verdict as Verdict)) throw new KbError(`unknown verdict "${verdict}". It takes ${VERDICTS.slice(0, -1).join(", ")} or ${VERDICTS[VERDICTS.length - 1]}.`);
+  if (!verdict || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
   const record = () => {
     // A session may judge a note that it trashed a moment ago, for example a note that was wrong.
     const known = new Set([...store.notes(), ...store.notes({ trashed: true })].map((n) => n.id));
