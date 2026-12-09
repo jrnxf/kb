@@ -1198,7 +1198,7 @@ async function cmdAudit(store: Store, args: Args, input: () => Promise<string>):
       return { ...done, json: { ...(done.json as object), notice } };
     }
     if (state.status === "nothing") return { json: state, text: `the agent found nothing to change in ${scope}${state.said ? `:\n${state.said}` : ""}` };
-    throw new KbError(`the audit agent stopped with no proposal. Its last lines:\n${state.said || "(no output)"}\nlog: ${state.log}`);
+    throw new KbError(`the audit agent stopped with no proposal${state.reason ? `: ${state.reason}` : ""}. Its last lines:\n${state.said || "(no output)"}\nlog: ${state.log}`);
   }
   const audit = readAudit(store, scope);
   if (!audit) return { json: { scope, status: "none" }, text: `no audit for ${scope}` };

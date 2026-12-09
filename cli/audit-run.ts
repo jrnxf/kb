@@ -28,6 +28,17 @@ export const BASE_ENV = "KB_AUDIT_BASE";
 /** The state file where the weekly runner keeps the revision of each note when its agent starts, with the run's token. */
 export const READ_FILE = "audit-auto-read.json";
 
+/** The time limit of a run. The weekly runner ends its agent then, and the shell of a run that a person starts does too. A measured run took a few minutes. */
+export const RUN_MS = 15 * 60_000;
+/** The code that the shell of a run writes to its exit file when its time limit ended the agent. It is the code of GNU `timeout`. */
+export const LIMIT_CODE = 124;
+
+/** A time limit in words: 15 minutes, 1 minute, 2.5 seconds. */
+export function spellLimit(ms: number): string {
+  if (ms >= 60_000 && ms % 60_000 === 0) return `${ms / 60_000} minute${ms === 60_000 ? "" : "s"}`;
+  return `${ms / 1000} second${ms === 1000 ? "" : "s"}`;
+}
+
 const RUNS = "audit-runs.json";
 /** One start at a time in a store, from the read of the run records to their write. */
 export const LAUNCH_LOCK = "audit-launch-lock";
@@ -44,6 +55,8 @@ interface Run {
   exit: string;
   /** Set for the weekly run of a session start. */
   auto?: true;
+  /** The time limit in ms, for a run whose shell ends its agent at the limit (a run that a person starts). */
+  limit?: number;
 }
 
 export function readJson<T>(store: Store, name: string): Record<string, T> {
@@ -147,6 +160,10 @@ export function runState(store: Store, scope: string): AuditRunState | undefined
     code = Number(readFileSync(run.exit, "utf8").trim());
   } catch {
     if (lives(-run.pid)) return { ...base, status: "running" };
+  }
+  // The shell wrote the limit's code: it ended the agent, which said nothing about why. The reason is kb's.
+  if (code === LIMIT_CODE && run.limit !== undefined) {
+    return { ...base, status: "failed", reason: `the run was stopped after ${spellLimit(run.limit)}`, said: tail(run.log) };
   }
   // An agent that ends with no proposal found nothing to change only when it says so in its last
   // line. A run that was denied its tools also ends with code 0, so the code alone says nothing.
@@ -281,6 +298,34 @@ function agentCommand(prompt: string, model: string, dir: string, auto: boolean)
   return [claude, ...args];
 }
 
+/**
+ * The shell of a run with a time limit. The agent runs in the background, and a timer of the same
+ * shell waits beside it. When the timer ends first, it writes the limit's code, removes the run
+ * folder and ends the whole group, itself last. When the agent ends first, the shell ends the timer
+ * and goes on as the shell of a run with no limit does.
+ *
+ * The timer waits on short ticks, and a TERM ends the wait at once. After each tick it stops when
+ * its trap set the flag or when the agent is gone, and it checks the agent again before the limit
+ * path, so an agent that ended in the last tick keeps its own exit code. A TERM to the group at the
+ * start of a run can miss the timer or leave its sleep with no parent (seen in about 1 of 40 runs on
+ * Linux). A timer that waited in one long sleep then kept the group, and so the run, alive until the
+ * limit.
+ */
+const LIMITED = [
+  GATE,
+  '"$@" </dev/null & agent=$!',
+  '( stop=; trap \'stop=1\' TERM; n="$KB_AUDIT_TICKS"; while [ -z "$stop" ] && [ "$n" -gt 0 ] && kill -0 "$agent" 2>/dev/null; do sleep "$KB_AUDIT_TICK" & nap=$!; wait "$nap"; n=$((n - 1)); done; kill "$nap" 2>/dev/null; [ -n "$stop" ] || [ "$n" -gt 0 ] && exit 0; kill -0 "$agent" 2>/dev/null || exit 0; echo "$KB_AUDIT_LIMIT_CODE" > "$KB_AUDIT_EXIT"; rm -rf "$KB_AUDIT_TMP"; kill -s KILL -- "-$$" ) & timer=$!',
+  'wait "$agent"; code=$?',
+  'kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null',
+  'rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code',
+].join("\n");
+
+/** The timer's tick and the number of ticks for a limit: 1 s, or 0.1 s for a limit of 5 s or less (tests). */
+function ticks(limitMs: number): { KB_AUDIT_TICK: string; KB_AUDIT_TICKS: string } {
+  const tickMs = limitMs <= 5000 ? 100 : 1000;
+  return { KB_AUDIT_TICK: String(tickMs / 1000), KB_AUDIT_TICKS: String(Math.ceil(limitMs / tickMs)) };
+}
+
 /** The shell of one run. It leads the process group of the run, and its stdin is the gate. */
 export type Agent = Subprocess<"pipe", number, number>;
 
@@ -305,13 +350,25 @@ export interface AutoRun {
   base: string;
 }
 
+/** What a start may change: how long it waits for another start, and when the run's own shell ends the agent. */
+export interface StartOptions {
+  /** How long to wait while another start holds the lock. 0 tries once. The default is 10 s. */
+  waitMs?: number;
+  /** The shell ends the agent, with the rest of its group, after this long. A start by hand has RUN_MS. */
+  limitMs?: number;
+}
+
+/** A start that was told not to wait found the store's launch lock taken. Another start is under way. */
+export class BusyError extends KbError {}
+
 /**
  * Start the agent for the scope in its checkout, or return the run that is already going. It runs
  * detached: it keeps going when the command or the server that started it stops. The global audit
- * runs in its run folder, so no repo's scope or hooks reach it.
+ * runs in its run folder, so no repo's scope or hooks reach it. The run has a time limit, and its own
+ * shell enforces it, so it holds also when the command or the server that started it is gone.
  */
-export function startRun(store: Store, scope: string, root?: string): AuditRunState {
-  return launch(store, scope, root).state;
+export function startRun(store: Store, scope: string, root?: string, options: StartOptions = {}): AuditRunState {
+  return launch(store, scope, root, undefined, { limitMs: RUN_MS, ...options }).state;
 }
 
 /**
@@ -321,15 +378,16 @@ export function startRun(store: Store, scope: string, root?: string): AuditRunSt
  * agent runs that a later command cannot find. When a record cannot be written, no agent runs.
  * One start at a time holds LAUNCH_LOCK, so no start replaces the record of a run that another one made.
  */
-export function launch(store: Store, scope: string, root?: string, auto?: AutoRun): { state: AuditRunState; child?: Agent; dir?: string } {
+export function launch(store: Store, scope: string, root?: string, auto?: AutoRun, options: StartOptions = {}): { state: AuditRunState; child?: Agent; dir?: string } {
   if (process.env[RUN_ENV]) throw new KbError("an audit agent cannot start another audit");
   store.ensure();
-  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto), { waitMs: 10_000, staleMs: 60_000 });
-  if (!done) throw new KbError("another command is starting an audit. Run this one again.");
+  const waitMs = options.waitMs ?? 10_000;
+  const done = withLock(store.statePath(LAUNCH_LOCK), () => launchLocked(store, scope, root, auto, options.limitMs), { waitMs, staleMs: 60_000 });
+  if (!done) throw waitMs === 0 ? new BusyError("an audit is already starting") : new KbError("another command is starting an audit. Run this one again.");
   return done;
 }
 
-function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun): ReturnType<typeof launch> {
+function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun, limitMs?: number): ReturnType<typeof launch> {
   const now = runState(store, scope);
   const notice = costNotice(store);
   // A run record is replaced only when its agent works no more, also after the agent saved a proposal.
@@ -357,7 +415,8 @@ function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun
     const out = openSync(log, "a");
     // The shell writes the exit code when the agent ends, so a later `kb audit` can tell a failure
     // from an agent that found nothing to change. It also ends with that code, for a runner that waits for it.
-    const script = `${GATE}; "$@" </dev/null; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code`;
+    // A run with a limit (limitMs) has a timer in the shell, so the limit holds when its starter is gone.
+    const script = limitMs === undefined ? `${GATE}; "$@" </dev/null; code=$?; rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code` : LIMITED;
     // Bun.spawn, not node:child_process: node can lose the word of the gate when the command exits at once.
     child = Bun.spawn(["/bin/sh", "-c", script, "sh", command!, ...args], {
       cwd,
@@ -375,6 +434,7 @@ function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun
         [NO_SYNC_ENV]: "1",
         KB_AUDIT_EXIT: exit,
         KB_AUDIT_TMP: dir,
+        ...(limitMs === undefined ? {} : { ...ticks(limitMs), KB_AUDIT_LIMIT_CODE: String(LIMIT_CODE) }),
         PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`,
         ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}),
         ...(auto ? { [TOKEN_ENV]: auto.token, [BASE_ENV]: auto.base } : {}),
@@ -383,7 +443,7 @@ function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun
     closeSync(out);
     folder.group(child.pid);
     const runs = readJson<Run>(store, RUNS);
-    writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid, started, log, exit, ...(auto ? { auto: true } : {}) } }, null, 2)}\n`);
+    writeAtomic(store.statePath(RUNS), `${JSON.stringify({ ...runs, [scope]: { scope, root: cwd, pid: child.pid, started, log, exit, ...(auto ? { auto: true } : {}), ...(limitMs === undefined ? {} : { limit: limitMs }) } }, null, 2)}\n`);
     openGate(child.stdin);
   } catch (error) {
     // A closed gate ends the shell before the agent.
