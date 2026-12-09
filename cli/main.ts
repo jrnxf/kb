@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
+import { closest } from "./closest.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
 import { auditBase, blockedBy, openAudits, proposeAudit, readAudit, recordSeen, seenOther } from "./audit.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
@@ -1306,7 +1307,9 @@ async function main(): Promise<number> {
     // The flags are checked against the command, so an unknown command is named first.
     if (command !== undefined && !Object.hasOwn(HANDLERS, command) && !INFO_COMMANDS.includes(command)) {
       const gone = Object.hasOwn(REMOVED_COMMANDS, command) ? REMOVED_COMMANDS[command] : undefined;
-      throw new UsageError(`unknown command "${command}". ${gone ?? "Run `kb help`."}`);
+      const guess = gone ? [] : closest(command, [...Object.keys(HANDLERS), "help", "version"]);
+      const hint = guess.length > 0 ? `Did you mean ${guess.map((k) => `kb ${k}`).join(" or ")}? ` : "";
+      throw new UsageError(`unknown command "${command}". ${gone ?? `${hint}Run \`kb help\`.`}`);
     }
     const args = parseArgs(rest, command);
     json = args.flags.has("json");
