@@ -4,11 +4,28 @@ import { join } from "node:path";
 import type { Page } from "playwright";
 import { type LogEvent, type NoteRollUp, logEvent, readLog } from "../cli/log.ts";
 import type { Note } from "../cli/note.ts";
-import { Store } from "../cli/store.ts";
+import { REPO_ENV, Store } from "../cli/store.ts";
 
 // Keep the tests independent of the developer's git identity, signing and hooks.
 process.env.GIT_CONFIG_GLOBAL = "/dev/null";
 process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+// And of the repo that runs them. A git hook, `git rebase -x` and a shell with GIT_DIR set make
+// every git of a test act on that repo, and write to it. The config that `git -c` passes on goes too.
+for (const name of [...REPO_ENV, "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_TEMPLATE_DIR"]) delete process.env[name];
+for (const name of Object.keys(process.env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)) delete process.env[name];
+// A folder of a test sits in the temp folder, which can be inside a repo: git looks for a repo no higher than that.
+process.env.GIT_CEILING_DIRECTORIES = realpathSync(tmpdir());
+
+// Bun gives a child the environment of the start when a call has no `env`: a variable that is set or
+// deleted above would not reach `git init` of a test or a kb that a test starts. So a call with no `env` gets this one.
+for (const name of ["spawn", "spawnSync"] as const) {
+  const real = Bun[name].bind(Bun) as (...args: unknown[]) => unknown;
+  (Bun as unknown as Record<string, unknown>)[name] = (...args: any[]) => {
+    const [first, second, ...rest] = args;
+    if (Array.isArray(first)) return real(first, { ...second, env: second?.env ?? process.env }, ...rest);
+    return real({ ...first, env: first?.env ?? process.env });
+  };
+}
 process.env.GIT_AUTHOR_NAME = process.env.GIT_COMMITTER_NAME = "kb test";
 process.env.GIT_AUTHOR_EMAIL = process.env.GIT_COMMITTER_EMAIL = "kb@example.com";
 
