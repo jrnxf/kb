@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { type Args, USAGE_EXIT, UsageError, parseArgs } from "./args.ts";
+import { closest } from "./closest.ts";
 import { type ChangedLines, changedLines } from "./anchors.ts";
 import { auditBase, blockedBy, openAudits, proposeAudit, readAudit, recordSeen, seenOther } from "./audit.ts";
 import { undoAudit, undoText } from "./audit-undo.ts";
@@ -121,7 +122,8 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          one, and the repo's CLAUDE.md and AGENTS.md. The "rules" line
                                          is the repo file a rule goes into
   kb saved [<session-id>]                record that this session saved its knowledge, and print what
-                                         the save wrote: a summary line, each note, and each undo.
+                                         the save wrote: a summary line, each note, and each undo,
+                                         newest first, to run from the top.
                                          The id defaults to this session's. A recovery adds
                                          --ended <time>, the end it read: a session that ran again
                                          since then is not marked. --check fails when the session
@@ -862,7 +864,7 @@ function cmdSaved(store: Store, args: Args): Output {
   };
 }
 
-/** What one save wrote: the notes of each kind of write, and the commands that take back a write by itself. */
+/** What one save wrote: the notes of each kind of write, and the commands that take back a write by itself, newest first. */
 interface Receipt {
   saved: { id: string; title: string }[];
   updated: { id: string; title: string }[];
@@ -891,7 +893,8 @@ function saveReceipt(store: Store, by: string, from?: string): Receipt {
     ops.set(e.note, seen);
   }
   const receipt = emptyReceipt();
-  receipt.undo = undo;
+  // Newest first: `kb revert` refuses a note that changed after its write, so the undos of one note work only in that order.
+  receipt.undo = undo.reverse();
   for (const [id, seen] of ops) {
     const entry = { id, title: store.find(id)?.title ?? id };
     // The last state of the note decides: a note added then trashed is trashed.
@@ -1304,7 +1307,9 @@ async function main(): Promise<number> {
     // The flags are checked against the command, so an unknown command is named first.
     if (command !== undefined && !Object.hasOwn(HANDLERS, command) && !INFO_COMMANDS.includes(command)) {
       const gone = Object.hasOwn(REMOVED_COMMANDS, command) ? REMOVED_COMMANDS[command] : undefined;
-      throw new UsageError(`unknown command "${command}". ${gone ?? "Run `kb help`."}`);
+      const guess = gone ? [] : closest(command, [...Object.keys(HANDLERS), "help", "version"]);
+      const hint = guess.length > 0 ? `Did you mean ${guess.map((k) => `kb ${k}`).join(" or ")}? ` : "";
+      throw new UsageError(`unknown command "${command}". ${gone ?? `${hint}Run \`kb help\`.`}`);
     }
     const args = parseArgs(rest, command);
     json = args.flags.has("json");

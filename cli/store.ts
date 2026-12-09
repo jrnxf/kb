@@ -156,6 +156,38 @@ export function kbHome(): string {
   return resolve(process.env.KB_HOME || join(userHome(), ".kb"));
 }
 
+/**
+ * The variables that make git act on a repo other than the one of its folder (`git rev-parse
+ * --local-env-vars` lists them, less the three of the config). A git hook and `git rebase -x` set
+ * them for their children. kb finds a repo by the folder that it is given, never by the shell: the
+ * store gets its own commits, and a folder gets its own scope.
+ */
+export const REPO_ENV = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_DIR",
+  "GIT_GRAFT_FILE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_NAMESPACE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_PREFIX",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_SHALLOW_FILE",
+  "GIT_WORK_TREE",
+] as const;
+
+/**
+ * The environment for a git child: the one of this process, without the variables that name a repo.
+ * Bun gives a child the environment of the start without `env`, so a change to process.env would not reach git.
+ */
+export function gitEnv(env: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  const clean = { ...env };
+  for (const name of REPO_ENV) delete clean[name];
+  return clean;
+}
+
 export function git(cwd: string, ...args: string[]): { ok: boolean; out: string } {
   const result = gitRaw(cwd, ...args);
   return { ok: result.ok, out: result.out.trim() };
@@ -168,7 +200,7 @@ export function git(cwd: string, ...args: string[]): { ok: boolean; out: string 
 export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boolean; out: string; late: boolean } {
   if (ms <= 0) return { ok: false, out: "", late: true };
   try {
-    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env, timeout: Math.ceil(ms), killSignal: "SIGKILL" });
+    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: gitEnv(), timeout: Math.ceil(ms), killSignal: "SIGKILL" });
     const late = result.exitedDueToTimeout === true;
     return { ok: !late && result.exitCode === 0, out: late ? "" : result.stdout.toString(), late };
   } catch {
@@ -179,8 +211,7 @@ export function gitWithin(cwd: string, ms: number, ...args: string[]): { ok: boo
 /** git with its output as git wrote it, for output where a leading space counts. */
 function gitRaw(cwd: string, ...args: string[]): { ok: boolean; out: string } {
   try {
-    // Bun gives a child the environment of the start without `env`, so a change to process.env would not reach git.
-    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: process.env });
+    const result = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: gitEnv() });
     return { ok: result.exitCode === 0, out: result.stdout.toString() };
   } catch {
     return { ok: false, out: "" };

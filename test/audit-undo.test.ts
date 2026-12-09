@@ -91,6 +91,13 @@ describe("kb audit undo", () => {
     expect(found(one)).toEqual(all);
   });
 
+  test("a lookup from a linked worktree finds the main checkout when its path holds a newline", () => {
+    const main = tempRepo({ name: "ma\nin" });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
+    expect(checkoutsOnDisk(worktree).map((path) => fs.realpathSync(path)).sort()).toEqual([main, worktree].map((path) => fs.realpathSync(path)).sort());
+  });
+
   test("kb status names each note that a git revert of an undo left promoted with no rule, and its command loads the note again", () => {
     const { store, file, picks } = setup();
     const missing = () => (kb(store, ["status", "--json"]).json.items as { kind: string; what: string; command: string }[]).filter((item) => item.kind === "rule-missing");
@@ -783,6 +790,51 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     const outcome = undoAudit(store, scope, applied);
     expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
     expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
+  test("a rule in .claude/CLAUDE.md of a checkout, as the global file, stays for a note moved through a link in a linked worktree of it", () => {
+    const { store } = setup();
+    const main = tempRepo();
+    mkdirSync(join(main, ".claude"));
+    const file = join(main, ".claude", "CLAUDE.md");
+    writeFileSync(file, "# Rules\n");
+    machineConfig(store, { globalInstructions: file, sync: false });
+    const worktree = join(tempDir(), "worktree");
+    sh(main, "git", "worktree", "add", "-q", "--detach", worktree);
+    symlinkSync(file, join(worktree, "AGENTS.md"));
+    putNote(store, { id: "g", kind: "convention", body: "body of g" });
+    proposeAudit(store, { items: [{ id: "g", action: "promote", why: "x", rule: "- Keep sentences short." }] }, GLOBAL);
+    applyAudit(store, "global", { picks: [{ id: "g", action: "promote" }] });
+    // The file is in the folder .claude, so its own folder is no checkout. A note of a repo moved its rule through the link.
+    putNote(store, { id: "s", scope: "example.com/team/app", kind: "convention", body: "body of s", promoted_to: "AGENTS.md", promoted_rule: ["- Keep sentences short."] });
+
+    const outcome = undoAudit(store, "global");
+    expect(readFileSync(file, "utf8")).toContain("- Keep sentences short.");
+    expect(outcome).toMatchObject({ undone: { instructions: { removed: 0, held: [{ notes: ["s"] }] } } });
+  });
+
+  test("an undo makes no git call about worktrees: a git that hangs on them changes nothing, and the undo is not slow", () => {
+    const { store, file, picks } = setup();
+    const before = snapshot(store, file);
+    applyAudit(store, "global", { picks });
+    const bin = tempDir();
+    const marker = join(bin, "called");
+    // Every other git call goes through: the undo commits with git. A call about worktrees (worktree, --git-common-dir) is marked, then it hangs.
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *worktree*|*common-dir*) echo "$*" >> ${marker}; exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    const started = Date.now();
+    let outcome;
+    try {
+      outcome = undoAudit(store, "global");
+    } finally {
+      process.env.PATH = path;
+    }
+    expect(existsSync(marker) ? readFileSync(marker, "utf8") : "").toBe("");
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(outcome).toMatchObject({ status: "undone", undone: { instructions: { removed: 2 } } });
+    expect(snapshot(store, file)).toBe(before);
   });
 
   test("a rule that a note records under another case of the link's name stays", () => {

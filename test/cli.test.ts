@@ -860,11 +860,15 @@ describe("the event log from the CLI", () => {
       { ev: "verdict", session: "s1", scope: "global", note: "b", verdict: "not-needed" },
       { ev: "verdict", session: "s1", scope: "global", note: "trashed", verdict: "wrong" },
     ]);
-    for (const args of [["verdict"], ["verdict", "helped"], ["verdict", "useful", "a"], ["verdict", "helped", "ghost"]]) {
+    for (const args of [["verdict"], ["verdict", "helped"], ["verdict", "helped", "ghost"]]) {
       const bad = kb(store, args, { env });
       expect(bad.code).toBe(1);
       expect(bad.stderr).toMatch(/usage: kb verdict <helped\|not-needed\|wrong> <id>\.\.\.|no note with id: ghost/);
     }
+    // A bad verdict word is named, with the words kb takes. Nothing is logged.
+    const maybe = kb(store, ["verdict", "maybe", "a"], { env });
+    expect(maybe).toMatchObject({ code: 1, stderr: 'unknown verdict "maybe". It takes helped, not-needed or wrong.\n' });
+    expect(kb(store, ["verdict", "maybe", "a", "--json"], { env })).toMatchObject({ code: 1, json: { error: 'unknown verdict "maybe". It takes helped, not-needed or wrong.' } });
     expect(logged(store)).toHaveLength(4);
     // The help names verdict, not use.
     const help = kb(store, ["help"]).stdout;
@@ -965,6 +969,19 @@ describe("the event log from the CLI", () => {
       "",
     ]);
     expect(kb(store, ["saved"], { env }).stdout).toBe("kb: nothing new saved\nrecorded s1\n");
+  });
+
+  test("the undo lines of kb saved, run from the top, take back several writes of one note", () => {
+    const store = tempStore();
+    const env = { KB_SESSION: "s1" };
+    const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
+    add({ title: "Undo fact", kind: "decision", body: "one", scope: "global" });
+    kb(store, ["saved"], { env });
+    for (const body of ["two", "three", "four"]) add({ id: "undo-fact", body }, "--auto");
+    const undo = kb(store, ["saved"], { env }).stdout.split("\n").filter((line) => line.startsWith("undo: "));
+    expect(undo).toHaveLength(3);
+    for (const line of undo) kb(store, line.slice("undo: kb ".length).split(" "), { env });
+    expect(kb(store, ["show", "undo-fact"]).stdout.trimEnd().endsWith("\none")).toBe(true);
   });
 
   test("an add that kb holds for a close note logs the notes it showed, and so does the write that follows", () => {
@@ -1556,7 +1573,7 @@ describe("the flags of a command", () => {
     const store = tempStore();
     putNote(store, { id: "force", title: "Use --force with care", body: "Push --force rewrites history." });
     expect(kb(store, ["search", "--", "--force"]).stdout).toStartWith("force | global | Use --force with care");
-    expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Run `kb help`.\n' });
+    expect(kb(store, ["lsit", "--scope", "global"])).toMatchObject({ code: 1, stderr: 'unknown command "lsit". Did you mean kb list? Run `kb help`.\n' });
   });
 
   // One test for each command: a kb run for each flag took about 2 s alone and over 5 s on a busy machine.
@@ -1725,6 +1742,32 @@ describe("review fixes of the strict CLI", () => {
     putNote(store, { id: "active-gotcha", scope: "github.com/acme/web" });
     expect(kb(store, ["verify", "active-got"]).stderr).toBe("active-gotcha belongs to github.com/acme/web. Run kb verify inside that repo, so the commit is recorded.\n");
     expect(kb(store, ["verify", "zzz"]).stderr).toContain('no note with id "zzz"');
+  });
+
+  test("an unknown command names the closest command, and never runs it", () => {
+    const store = tempStore();
+    expect(kb(store, ["shwo", "x"])).toMatchObject({ code: 1, stdout: "", stderr: 'unknown command "shwo". Did you mean kb show? Run `kb help`.\n' });
+    expect(kb(store, ["xqzvwk"])).toMatchObject({ code: 1, stderr: 'unknown command "xqzvwk". Run `kb help`.\n' });
+    expect(kb(store, ["use", "a", "b"]).stderr).toContain("It is gone");
+    const json = kb(store, ["shwo", "x", "--json"]);
+    expect(json.code).toBe(1);
+    expect((json.json ?? JSON.parse(json.stderr)).error).toBe('unknown command "shwo". Did you mean kb show? Run `kb help`.');
+  });
+
+  test("an unknown note id names the closest id, and a command never acts on it", () => {
+    const store = tempStore();
+    putNote(store, { id: "atlas-amounts" });
+    const typo = kb(store, ["show", "atlas-amunts"]);
+    expect(typo).toMatchObject({ code: 1, stdout: "" });
+    expect(typo.stderr).toBe('no note with id "atlas-amunts". Did you mean atlas-amounts?\n');
+    const trash = kb(store, ["trash", "atlas-amunts"]);
+    expect(trash.code).toBe(1);
+    expect(trash.stderr).toContain("Did you mean atlas-amounts?");
+    expect(kb(store, ["show", "atlas-amounts"]).code).toBe(0);
+    expect(kb(store, ["show", "qqqqqqqqqqqq"]).stderr).toBe('no note with id "qqqqqqqqqqqq"\n');
+    expect(kb(store, ["show", "amounts"]).stderr).not.toContain("Did you mean");
+    const json = kb(store, ["show", "atlas-amunts", "--json"]);
+    expect((json.json ?? JSON.parse(json.stderr)).error).toBe('no note with id "atlas-amunts". Did you mean atlas-amounts?');
   });
 
   test("a name of Object.prototype is no command and no flag", () => {
