@@ -305,14 +305,16 @@ function agentCommand(prompt: string, model: string, dir: string, auto: boolean)
  * and goes on as the shell of a run with no limit does.
  *
  * The timer waits on short ticks, and a TERM ends the wait at once. After each tick it stops when
- * its trap set the flag or when the agent is gone. A TERM to the group at the start of a run can miss the timer or leave its sleep
- * with no parent (seen in about 1 of 40 runs on Linux). A timer that waited in one long sleep then
- * kept the group, and so the run, alive until the limit.
+ * its trap set the flag or when the agent is gone, and it checks the agent again before the limit
+ * path, so an agent that ended in the last tick keeps its own exit code. A TERM to the group at the
+ * start of a run can miss the timer or leave its sleep with no parent (seen in about 1 of 40 runs on
+ * Linux). A timer that waited in one long sleep then kept the group, and so the run, alive until the
+ * limit.
  */
 const LIMITED = [
   GATE,
   '"$@" </dev/null & agent=$!',
-  '( stop=; trap \'stop=1\' TERM; n="$KB_AUDIT_TICKS"; while [ -z "$stop" ] && [ "$n" -gt 0 ] && kill -0 "$agent" 2>/dev/null; do sleep "$KB_AUDIT_TICK" & nap=$!; wait "$nap"; n=$((n - 1)); done; kill "$nap" 2>/dev/null; [ -n "$stop" ] || [ "$n" -gt 0 ] && exit 0; echo "$KB_AUDIT_LIMIT_CODE" > "$KB_AUDIT_EXIT"; rm -rf "$KB_AUDIT_TMP"; kill -s KILL -- "-$$" ) & timer=$!',
+  '( stop=; trap \'stop=1\' TERM; n="$KB_AUDIT_TICKS"; while [ -z "$stop" ] && [ "$n" -gt 0 ] && kill -0 "$agent" 2>/dev/null; do sleep "$KB_AUDIT_TICK" & nap=$!; wait "$nap"; n=$((n - 1)); done; kill "$nap" 2>/dev/null; [ -n "$stop" ] || [ "$n" -gt 0 ] && exit 0; kill -0 "$agent" 2>/dev/null || exit 0; echo "$KB_AUDIT_LIMIT_CODE" > "$KB_AUDIT_EXIT"; rm -rf "$KB_AUDIT_TMP"; kill -s KILL -- "-$$" ) & timer=$!',
   'wait "$agent"; code=$?',
   'kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null',
   'rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code',
