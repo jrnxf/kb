@@ -225,6 +225,8 @@ kb saved
 ```
 
 Run it as written, with no session id: kb takes the id of this session from the shell. It tells the session hooks that this session saved its knowledge. Skip it when a `kb` command failed.
+Run `kb saved` as its own Bash call: the command `kb saved` and nothing else. Add no pipe (`| head`), no redirect (`2>&1`) and no other command (`;` or `&&`). Give the verdicts of step 5 in calls before it.
+The user expands this one call to see what the save wrote. A pipe cuts that list, and other commands in the call hide which call is the save.
 Its output starts with one summary line, such as `kb: saved 2 notes, updated 1`. Below that, it lists each note that this save wrote, and the command that takes back each write by itself.
 
 ## 7. Report

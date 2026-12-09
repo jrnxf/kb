@@ -4,7 +4,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
-import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent, rollUpAgain } from "./log.ts";
+import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent, markRollUpDue } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
 import { resolveRepo } from "./scope.ts";
 import { git, type Store, type StoredNote, writeAtomic } from "./store.ts";
@@ -234,12 +234,17 @@ export function cachedStaleCount(store: Store, scope: string | null, head: strin
 /**
  * Write verdicts, or what takes them back, to the log: `kb verdict` and a recovery both do. A
  * verdict changes what `kb stale` says, so the count that a session start reads is old then.
- * False when the log was not written.
+ * What takes a verdict back makes the roll-up due. False when the log was not written.
  */
 export function recordVerdicts(store: Store, events: Extract<LogEvent, { ev: "verdict" | "unverdict" }>[], at?: Date): boolean {
+  const retracts = events.some((e) => e.ev === "unverdict");
+  // The roll-up is due before the log changes, so a stop after the line cannot lose it. A taken-back
+  // verdict that the other machines keep is worse than a roll-up that runs for nothing.
+  if (retracts && !markRollUpDue(store)) return false;
   if (!logEvent(store, events, at)) return false;
+  // Again, now that the log has the line: a roll-up that began in between read the log without it, and must not clear the first stamp.
+  if (retracts) markRollUpDue(store);
   clearStaleCache(store);
-  if (events.some((e) => e.ev === "unverdict")) rollUpAgain(store);
   return true;
 }
 

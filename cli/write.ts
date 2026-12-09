@@ -2,6 +2,7 @@
 
 import { existsSync, readFileSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { closest } from "./closest.ts";
 import { type AnchorHashes, hashAnchors, hashAnchorsAt } from "./anchors.ts";
 import { dropExpiredReceipts, heldInTrash, underLock, underLockPrepared } from "./audit.ts";
 import { VERDICTS, type Verdict, type WriteOp, logEvent, readLog, rollUp } from "./log.ts";
@@ -87,7 +88,10 @@ export function requireNote(store: Store, id: string): StoredNote {
   if (note) return note;
   const close = closeIds(store, id);
   const more = close.length > 8 ? `, and ${close.length - 8} more` : "";
-  throw new KbError(`no note with id "${id}"${close.length > 0 ? `. Ids with that text: ${close.slice(0, 8).join(", ")}${more}` : ""}`);
+  // The guess runs only when no id contains the text. It is a hint: kb never acts on it.
+  const guess = close.length === 0 ? closest(id.toLowerCase(), poolOf(store).map((n) => n.id)) : [];
+  const hint = guess.length > 0 ? `. Did you mean ${guess.join(" or ")}?` : "";
+  throw new KbError(`no note with id "${id}"${close.length > 0 ? `. Ids with that text: ${close.slice(0, 8).join(", ")}${more}` : hint}`);
 }
 
 // A date, a time to the second or finer, and a zone. `Date.parse` alone takes "1" for the year 2001.
@@ -304,7 +308,8 @@ export function confirmNotes(store: Store, ids: string[], session: string | unde
  * The log comes first, so a log that fails confirms nothing.
  */
 export function recordVerdict(store: Store, verdict: string | undefined, ids: string[], session: string | undefined): { notes: string[]; unknown: string[]; kept: string[] } {
-  if (!VERDICTS.includes(verdict as Verdict) || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
+  if (verdict && !VERDICTS.includes(verdict as Verdict)) throw new KbError(`unknown verdict "${verdict}". It takes ${VERDICTS.slice(0, -1).join(", ")} or ${VERDICTS[VERDICTS.length - 1]}.`);
+  if (!verdict || ids.length === 0) throw new KbError(`usage: kb verdict <${VERDICTS.join("|")}> <id>...`);
   const record = () => {
     // A session may judge a note that it trashed a moment ago, for example a note that was wrong.
     const known = new Set([...store.notes(), ...store.notes({ trashed: true })].map((n) => n.id));

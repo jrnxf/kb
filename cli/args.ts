@@ -1,6 +1,7 @@
 // The flags of each command. A flag that the command does not know is an error, so a typo never
 // runs the command as if the flag were not there.
 
+import { closest } from "./closest.ts";
 import { KbError } from "./note.ts";
 
 /** An error in how the command was called: nothing ran. Exit code 1, as for any error: 2 is an answer of `kb add`. */
@@ -44,25 +45,6 @@ export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
 /** The flags that `command` takes, by name. */
 export function flagsOf(command: string | undefined): Record<string, Kind> {
   return { ...GLOBAL, ...(command ? COMMAND_FLAGS[command] : undefined) };
-}
-
-/** The number of single-letter edits between two words. */
-function distance(a: string, b: string): number {
-  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
-    row = next;
-  }
-  return row[b.length]!;
-}
-
-/** The known flags that `name` is most likely a typo of: all that are equally close, or none. */
-function closest(name: string, known: string[]): string[] {
-  const ranked = known.map((k) => ({ k, d: k.startsWith(name) || name.startsWith(k) ? 1 : distance(name, k) })).sort((a, b) => a.d - b.d || a.k.localeCompare(b.k));
-  const best = ranked[0];
-  if (!best || best.d > Math.max(1, Math.floor(name.length / 3))) return [];
-  return ranked.filter((r) => r.d === best.d).map((r) => r.k);
 }
 
 /**
