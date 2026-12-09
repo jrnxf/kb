@@ -28,6 +28,14 @@ function worktreeOf(root: string, main: string): boolean {
   }
 }
 
+/** The folder at or above `path` that holds a `.git`, found with no git call. Undefined when `path` is in no checkout. */
+export function checkoutHolding(path: string): string | undefined {
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
 /**
  * `root`, the main checkout and every linked worktree of its repo, as git's own files name them,
  * with no git call. Only `root` when it is in no repo, or has no linked worktree.
@@ -35,13 +43,15 @@ function worktreeOf(root: string, main: string): boolean {
 export function checkoutsOnDisk(root: string): string[] {
   try {
     const dot = join(root, ".git");
-    const gitDir = statSync(dot).isDirectory() ? dot : resolve(root, /^gitdir: (.+)$/m.exec(readFileSync(dot, "utf8"))![1]!);
-    const common = existsSync(join(gitDir, "commondir")) ? resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()) : gitDir;
+    // Git ends each of these files with one newline. A newline inside a path is part of the path.
+    const value = (text: string) => text.replace(/\r?\n$/, "");
+    const gitDir = statSync(dot).isDirectory() ? dot : resolve(root, value(readFileSync(dot, "utf8")).replace(/^gitdir: /, ""));
+    const common = existsSync(join(gitDir, "commondir")) ? resolve(gitDir, value(readFileSync(join(gitDir, "commondir"), "utf8"))) : gitDir;
     // An entry with no gitdir file, as a prune leaves it, costs only itself.
     const linked = readdirSync(join(common, "worktrees")).flatMap((name) => {
       const dir = join(common, "worktrees", name);
       try {
-        return [dirname(resolve(dir, readFileSync(join(dir, "gitdir"), "utf8").replace(/\r?\n$/, "")))];
+        return [dirname(resolve(dir, value(readFileSync(join(dir, "gitdir"), "utf8"))))];
       } catch {
         return [];
       }
