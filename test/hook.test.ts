@@ -457,6 +457,8 @@ describe("plugin files", () => {
       expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json');
       for (const field of ["repo.target.path", "outside", "ignored", "tracked", "repo.linkedWorktree"]) expect(skill(name), `${name}: ${field}`).toContain(field);
       expect(/^allowed-tools: .*$/m.exec(skill(name))?.[0], name).not.toContain("git");
+      // After the write, the skill tells kb, so a later session in the repo is told to leave the file out of unrelated commits.
+      expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json --wrote');
     }
     // The clear skill reads the save skill from disk, where no placeholder is filled in.
     for (const name of ["CLAUDE_SESSION_ID", "CLAUDE_PROJECT_DIR"]) expect(skill("clear")).toContain(`\`\${${name}}\``);

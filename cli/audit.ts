@@ -10,6 +10,7 @@ import { appendFileSync, existsSync, lstatSync, readFileSync, rmSync } from "nod
 import { join, relative, resolve } from "node:path";
 import type { AnchorHashes } from "./anchors.ts";
 import { budgetOf } from "./context.ts";
+import { recordRuleFile } from "./rule-files.ts";
 import { type InstructionsFile, type Splice, checkWritable, fileName, instructionsFor, hasRule, insertRule, readInstructions, shortPath, spliceOf, writeInstructions, type Written } from "./instructions.ts";
 import { KbError, type Note, serializeNote, validateNote } from "./note.ts";
 import type { RepoInfo } from "./scope.ts";
@@ -970,6 +971,8 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
           `kb could not create ${shortPath(rules.file.path)} here without risk to a file you save at the same time, ${why}. Nothing changed. Make the file yourself, or leave out the promote, and Apply again.`,
         );
       }
+      // The file stays uncommitted until the user commits it: a session start in the repo says so.
+      if (scope !== "global") recordRuleFile(store, scope, rules.file.path);
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);
