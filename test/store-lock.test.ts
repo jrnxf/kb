@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { applyAudit, proposeAudit } from "../cli/audit.ts";
 import { recordInLedger, sha256, undoRecovery } from "../cli/recovery.ts";
-import type { RepoInfo } from "../cli/scope.ts";
+import { type RepoInfo, headOf } from "../cli/scope.ts";
 import { readLog } from "../cli/log.ts";
 import { Store, type StoredNote } from "../cli/store.ts";
 import { checkedHashes, confirmNotes, createNote, moveNotes, moveScope, recordVerdict, trashProject, updateNote, verifyNotes } from "../cli/write.ts";
@@ -161,6 +161,17 @@ describe("a check that another kb command overtakes", () => {
     });
   head("kb verify", (store, repo) => verifyNotes(store, find(store), repo, undefined));
   head("kb add of an update", (store, repo) => updateNote(store, { id: "n", body: "the new body" }, repo));
+
+  // With a checkout and no `--as-of`, kb reads HEAD for the update. Only the repo of the note may take that commit.
+  test("kb add of an update takes the commit of its own repo and never the commit of another one", () => {
+    const { store } = setup();
+    const { root } = anchoredRepo();
+    putNote(store, { id: "n", scope: SCOPE, kind: "convention", body: "the old body", anchors: ["src/a.ts"], verified_at_commit: "abc1234" });
+    updateNote(store, { id: "n", body: "a body from another repo" }, { scope: "example.com/team/other", root, head: "abc9999" });
+    expect(store.find("n")).toMatchObject({ body: "a body from another repo", verified_at_commit: "abc1234" });
+    updateNote(store, { id: "n", body: "a body from its own repo" }, { scope: SCOPE, root, head: "abc9999" });
+    expect(store.find("n")!.verified_at_commit).toBe(headOf(root)!);
+  });
 });
 
 describe("a verdict and a new note while another kb command holds the lock", () => {

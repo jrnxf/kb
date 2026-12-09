@@ -429,28 +429,30 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     time or check field that the run passes (`last_verified`, `verified_at_commit` and the like).
     An update of a run must change the content of the note (title, body, kind, anchors,
     triggers, `promoted_to` or `supersedes`). `kb trash` is not allowed in a run.
-  - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a
-    session confirms it), has low confidence, and is verified at the time the old session ended.
-    Each recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the
-    digest line, and `kb trash --recovered-from <session>` in `kb status`. That command takes back
-    that recovery and nothing else: its verdicts stop counting, each note it made goes to the trash, and each note it updated
-    gets its old text back with `kb revert`, the newest first. A note it made goes to the trash
-    only while it holds the exact bytes the recovery wrote. kb keeps and names a note that you
-    edited or confirmed, or that a later write changed. A second run does only what is
-    left. The other machines drop a verdict with the next sync. A verdict that is taken back keeps one trace: a `helped` still counts as a use of the
-    note on the day the old session ended. The list of a recovery is in `.state/recovered/`, and it goes after `trashDays`.
+  - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a session
+    confirms it), has low confidence, and is verified at the time the old session ended. Each
+    recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the digest
+    line, and `kb trash --recovered-from <session>` in `kb status`. That command takes back that
+    recovery and nothing else: its verdicts stop counting, each note it made goes to the trash,
+    and each note it updated gets its old text back with `kb revert`, the newest first. A note it
+    made goes to the trash only while it holds the exact bytes the recovery wrote. kb keeps and
+    names a note that you edited or confirmed, or that a later write changed. A second run does
+    only what is left. Another machine drops a verdict at the next sync of this machine. A verdict
+    that is taken back keeps one trace: a `helped` still counts as a use of the note on the day
+    the old session ended. The list of a recovery is in `.state/recovered/`, and it goes after
+    `trashDays`.
   - The run also judges the notes that loaded in the old session. The runner takes them from the
     log, as `/kb:save` would see them: a body or a brief at a start, a `kb show` for a task and a
     trigger, with no verdict yet. An index line and a search count for nothing. Only notes of the
-    repo of that session and global notes count, and the runner checks this again at the record. A load
-    counts from the second of the last save to the second of the end, both included. The conversation
-    file lists each with its title, and the answer of the run names those that `helped` and those
-    that were `wrong`. Every other note gets no verdict, and so does a note that the answer names
-    as both. The runner records them only when the run saved the session. The log has each in the
-    old session, at its end time, marked as from a recovery. So a `wrong` counts against a note
-    only when nobody checked it after that time. A `helped` of a recovery confirms no note: only
-    a live session, `kb verify` or an edit does. A recovery that gave verdicts and wrote no note
-    has its own `did` line. `/kb:recover` gives no verdicts.
+    repo of that session and global notes count, and the runner checks this again at the record. A
+    load counts from the second of the last save to the second of the end, both included. The
+    conversation file lists each with its title, and the answer of the run names those that
+    `helped` and those that were `wrong`. Every other note gets no verdict, and so does a note
+    that the answer names as both. The runner records them only when the run saved the session.
+    The log has each in the old session, at its end time, marked as from a recovery. So a `wrong`
+    counts against a note only when nobody checked it after that time. A `helped` of a recovery
+    confirms no note: only a live session, `kb verify` or an edit does. A recovery that gave
+    verdicts and wrote no note has its own `did` line. `/kb:recover` gives no verdicts.
   - The run writes no instruction file. A rule that the old session stated waits in
     `.state/recover-rules/`, and `kb status` lists it for `/kb:recover rules`, which asks you.
   - A checkpoint saves what came before it. When you type a prompt after it, in the same session
