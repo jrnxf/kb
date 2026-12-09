@@ -540,7 +540,7 @@ function settleBody(base: string, one: string, two: string): string | null {
       writeFileSync(path, `${text}\n`);
       return path;
     });
-    const merge = Bun.spawnSync(["git", "merge-file", "-p", ...paths], { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 30_000 });
+    const merge = Bun.spawnSync(["git", "merge-file", "-p", ...paths], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: gitEnv(), timeout: 30_000 });
     return merge.exitCode === 0 ? merge.stdout.toString().trim() : null;
   } catch {
     return null;
