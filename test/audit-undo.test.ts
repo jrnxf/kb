@@ -819,8 +819,8 @@ describe("kb audit undo keeps what a note or another writer still needs", () => 
     applyAudit(store, "global", { picks });
     const bin = tempDir();
     const marker = join(bin, "called");
-    // Every other git call goes through: the undo commits with git. A call about worktrees is marked, then it hangs.
-    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *worktree*) echo "$*" >> ${marker}; exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
+    // Every other git call goes through: the undo commits with git. A call about worktrees (worktree, --git-common-dir) is marked, then it hangs.
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in *worktree*|*common-dir*) echo "$*" >> ${marker}; exec sleep 15 ;; esac\nexec ${Bun.which("git")} "$@"\n`);
     chmodSync(join(bin, "git"), 0o755);
     const path = process.env.PATH;
     process.env.PATH = `${bin}:${path}`;
