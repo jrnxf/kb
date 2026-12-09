@@ -860,11 +860,15 @@ describe("the event log from the CLI", () => {
       { ev: "verdict", session: "s1", scope: "global", note: "b", verdict: "not-needed" },
       { ev: "verdict", session: "s1", scope: "global", note: "trashed", verdict: "wrong" },
     ]);
-    for (const args of [["verdict"], ["verdict", "helped"], ["verdict", "useful", "a"], ["verdict", "helped", "ghost"]]) {
+    for (const args of [["verdict"], ["verdict", "helped"], ["verdict", "helped", "ghost"]]) {
       const bad = kb(store, args, { env });
       expect(bad.code).toBe(1);
       expect(bad.stderr).toMatch(/usage: kb verdict <helped\|not-needed\|wrong> <id>\.\.\.|no note with id: ghost/);
     }
+    // A bad verdict word is named, with the words kb takes. Nothing is logged.
+    const maybe = kb(store, ["verdict", "maybe", "a"], { env });
+    expect(maybe).toMatchObject({ code: 1, stderr: 'unknown verdict "maybe". It takes helped, not-needed or wrong.\n' });
+    expect(kb(store, ["verdict", "maybe", "a", "--json"], { env })).toMatchObject({ code: 1, json: { error: 'unknown verdict "maybe". It takes helped, not-needed or wrong.' } });
     expect(logged(store)).toHaveLength(4);
     // The help names verdict, not use.
     const help = kb(store, ["help"]).stdout;
