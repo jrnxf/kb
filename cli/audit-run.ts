@@ -303,15 +303,26 @@ function agentCommand(prompt: string, model: string, dir: string, auto: boolean)
  * shell waits beside it. When the timer ends first, it writes the limit's code, removes the run
  * folder and ends the whole group, itself last. When the agent ends first, the shell ends the timer
  * and goes on as the shell of a run with no limit does.
+ *
+ * The timer waits on short ticks, and a TERM ends the wait at once. After each tick it stops when
+ * its trap set the flag or when the agent is gone. A TERM to the group at the start of a run can miss the timer or leave its sleep
+ * with no parent (seen in about 1 of 40 runs on Linux). A timer that waited in one long sleep then
+ * kept the group, and so the run, alive until the limit.
  */
 const LIMITED = [
   GATE,
   '"$@" </dev/null & agent=$!',
-  '( trap \'kill "$nap" 2>/dev/null; exit 0\' TERM; sleep "$KB_AUDIT_LIMIT" & nap=$!; wait "$nap"; echo "$KB_AUDIT_LIMIT_CODE" > "$KB_AUDIT_EXIT"; rm -rf "$KB_AUDIT_TMP"; kill -s KILL -- "-$$" ) & timer=$!',
+  '( stop=; trap \'stop=1\' TERM; n="$KB_AUDIT_TICKS"; while [ -z "$stop" ] && [ "$n" -gt 0 ] && kill -0 "$agent" 2>/dev/null; do sleep "$KB_AUDIT_TICK" & nap=$!; wait "$nap"; n=$((n - 1)); done; kill "$nap" 2>/dev/null; [ -n "$stop" ] || [ "$n" -gt 0 ] && exit 0; echo "$KB_AUDIT_LIMIT_CODE" > "$KB_AUDIT_EXIT"; rm -rf "$KB_AUDIT_TMP"; kill -s KILL -- "-$$" ) & timer=$!',
   'wait "$agent"; code=$?',
   'kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null',
   'rm -rf "$KB_AUDIT_TMP"; echo $code > "$KB_AUDIT_EXIT"; exit $code',
 ].join("\n");
+
+/** The timer's tick and the number of ticks for a limit: 1 s, or 0.1 s for a limit of 5 s or less (tests). */
+function ticks(limitMs: number): { KB_AUDIT_TICK: string; KB_AUDIT_TICKS: string } {
+  const tickMs = limitMs <= 5000 ? 100 : 1000;
+  return { KB_AUDIT_TICK: String(tickMs / 1000), KB_AUDIT_TICKS: String(Math.ceil(limitMs / tickMs)) };
+}
 
 /** The shell of one run. It leads the process group of the run, and its stdin is the gate. */
 export type Agent = Subprocess<"pipe", number, number>;
@@ -421,7 +432,7 @@ function launchLocked(store: Store, scope: string, root?: string, auto?: AutoRun
         [NO_SYNC_ENV]: "1",
         KB_AUDIT_EXIT: exit,
         KB_AUDIT_TMP: dir,
-        ...(limitMs === undefined ? {} : { KB_AUDIT_LIMIT: String(limitMs / 1000), KB_AUDIT_LIMIT_CODE: String(LIMIT_CODE) }),
+        ...(limitMs === undefined ? {} : { ...ticks(limitMs), KB_AUDIT_LIMIT_CODE: String(LIMIT_CODE) }),
         PATH: `${join(PLUGIN, "bin")}:${process.env.PATH ?? ""}`,
         ...(existsSync(BASH) ? { CLAUDE_CODE_SHELL: BASH } : {}),
         ...(auto ? { [TOKEN_ENV]: auto.token, [BASE_ENV]: auto.base } : {}),
