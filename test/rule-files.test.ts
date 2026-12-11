@@ -202,4 +202,29 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     expect(done.json.recorded).toBeUndefined();
     expect(records(store)).toHaveLength(1);
   });
+
+  test("a file of a repo nested in the checkout keeps its record, and a start in that repo names it", () => {
+    const { store, repo } = setup();
+    const inner = join(repo, "vendor", "tool");
+    mkdirSync(inner, { recursive: true });
+    sh(inner, "git", "init", "-q");
+    writeFileSync(join(inner, "CLAUDE.md"), "- Never use var.\n");
+    expect(kb(store.home, ["instructions", "--repo", inner, "--json", "--wrote"]).json.recorded).toBe(true);
+    // The outer repo cannot tell whether the inner file is committed: the record stays, with no line.
+    expect(start(store.home, repo)).not.toMatch(LINE);
+    expect(records(store)).toHaveLength(1);
+    expect(start(store.home, inner).match(LINE)?.[1]).toBe("CLAUDE.md");
+  });
+
+  test("a record of a checkout that is gone is dropped at the next start anywhere", () => {
+    const { store, repo } = setup();
+    const gone = tempRepo();
+    writeFileSync(join(gone, "CLAUDE.md"), "- Never use var.\n");
+    expect(kb(store.home, ["instructions", "--repo", gone, "--json", "--wrote"]).json.recorded).toBe(true);
+    writeRule(store, repo);
+    expect(records(store)).toHaveLength(2);
+    sh(tempDir(), "rm", "-rf", gone);
+    expect(start(store.home, repo)).toMatch(LINE);
+    expect(records(store)).toEqual([expect.objectContaining({ path: join(repo, "AGENTS.md") })]);
+  });
 });

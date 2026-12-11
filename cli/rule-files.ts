@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { type Store, gitWithin, withLock, writeAtomic } from "./store.ts";
 
 const FILE = "rule-files.json";
@@ -54,7 +54,7 @@ export function recordRuleFile(store: Store, scope: string | null, path: string,
   try {
     if (!store.exists()) return false;
     const hash = createHash("sha256").update(readFileSync(path)).digest("hex");
-    update(store, (records) => [...records.filter((r) => r.path !== path), { scope, path, hash, at: now.toISOString() }]);
+    update(store, (records) => [...records.filter((r) => r.path !== path && existsSync(r.path)), { scope, path, hash, at: now.toISOString() }]);
     return true;
   } catch {
     return false;
@@ -67,6 +67,12 @@ const inside = (root: string, file: string): string | null => {
   return within === "" || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) ? null : within;
 };
 
+/** True when a folder between `root` and `within` (not `root` itself) holds a `.git`: the file belongs to a repo nested in `root`. */
+const nested = (root: string, within: string): boolean => {
+  for (let dir = dirname(join(root, within)); dir !== root && dir !== dirname(dir); dir = dirname(dir)) if (existsSync(join(dir, ".git"))) return true;
+  return false;
+};
+
 /** Where the line stops naming files: a few suffice, and the line stays short. */
 const MAX_NAMES = 3;
 
@@ -75,22 +81,23 @@ const MAX_NAMES = 3;
  * it runs no git. For each record it asks git once, with `ms` as the limit of that call, whether the
  * file still differs from HEAD (a change, a new file that git does not track, or a staged change).
  * A file that is committed, ignored or gone loses its record. A git that fails or runs out of time
- * leaves the record, and the line leaves that file out: the next start asks again. It does not throw.
+ * leaves the record, and the line leaves that file out: the next start asks again. A file in a repo
+ * nested inside `root` is not this checkout's: its record stays for a start in that repo. A record
+ * whose file is gone loses its record at any start. It does not throw.
  */
 export function uncommittedRuleLine(store: Store, root: string, ms: () => number): string | null {
   try {
     if (!store.exists()) return null;
     const checkout = realpathSync(root);
-    const here = read(store).filter((r) => inside(checkout, r.path) !== null);
-    if (here.length === 0) return null;
+    const all = read(store);
+    // A record of a file that is gone (a removed worktree or clone) matches no start for good: drop it, with no git.
+    const done: RuleFile[] = all.filter((r) => !existsSync(r.path));
+    const here = all.filter((r) => inside(checkout, r.path) !== null && existsSync(r.path));
     const dirty: string[] = [];
-    const done: RuleFile[] = [];
     for (const record of here) {
       const within = inside(checkout, record.path)!;
-      if (!existsSync(record.path)) {
-        done.push(record);
-        continue;
-      }
+      // A file of a repo nested in this checkout is that repo's business: its start asks its own git.
+      if (nested(checkout, within)) continue;
       const status = gitWithin(checkout, ms(), "status", "--porcelain", "--", within);
       if (!status.ok) continue;
       if (status.out.trim() === "") done.push(record);
