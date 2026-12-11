@@ -2,7 +2,7 @@
 // committed (cli/rule-files.ts). Without it, the guard that keeps the file out of the agent's later
 // commits lives only in the session that wrote the rule.
 import { describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT, kb, machineConfig, plain, putNote, sh, tempDir, tempRepo, tempStore } from "./helpers.ts";
 
@@ -68,7 +68,7 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
 
     const done = writeRule(store, repo);
     expect(done.json.recorded).toBe(true);
-    expect(records(store)).toEqual([{ scope: "github.com/acme/billing", path: join(repo, "AGENTS.md"), hash: expect.stringMatching(/^[0-9a-f]{64}$/), at: expect.any(String) }]);
+    expect(records(store)).toEqual([{ scope: "github.com/acme/billing", root: realpathSync(repo), path: join(repo, "AGENTS.md"), hash: expect.stringMatching(/^[0-9a-f]{64}$/), at: expect.any(String) }]);
 
     // A first start, a /clear and a compaction: the session that wrote the rule is gone from each.
     for (const source of ["startup", "clear", "compact"]) expect(start(store.home, repo, { source }).match(LINE)?.[1]).toBe("AGENTS.md");
@@ -222,6 +222,10 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     writeFileSync(join(gone, "CLAUDE.md"), "- Never use var.\n");
     expect(kb(store.home, ["instructions", "--repo", gone, "--json", "--wrote"]).json.recorded).toBe(true);
     writeRule(store, repo);
+    expect(records(store)).toHaveLength(2);
+    // A file that is only away for a while (a stash, a move) keeps its record at a start elsewhere.
+    renameSync(join(gone, "CLAUDE.md"), join(gone, "CLAUDE.md.away"));
+    expect(start(store.home, repo)).toMatch(LINE);
     expect(records(store)).toHaveLength(2);
     sh(tempDir(), "rm", "-rf", gone);
     expect(start(store.home, repo)).toMatch(LINE);
