@@ -4,7 +4,6 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, rea
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { foldOldCounters } from "./log.ts";
 import { KINDS, KbError, type Note, parseNote, serializeNote } from "./note.ts";
 
 export interface Config {
@@ -422,7 +421,6 @@ export class Store {
     this.closeOldStore();
     this.moveToState();
     this.tidyConfig();
-    foldOldCounters(this); // counters of an older kb go into the roll-up, before any command reads the ids
     const ignorePath = join(this.home, ".gitignore");
     // Add lines that a store made by an older version lacks.
     const have = existsSync(ignorePath) ? readFileSync(ignorePath, "utf8") : "";
