@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, isAbsolute, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, relative, sep } from "node:path";
 import { type Store, gitWithin, withLock, writeAtomic } from "./store.ts";
 
 const FILE = "rule-files.json";
@@ -16,6 +16,12 @@ const LOCK = "rule-files-lock";
 interface RuleFile {
   /** The repo id of the checkout, or null when the repo has no remote. */
   scope: string | null;
+  /**
+   * The top folder of the checkout that the rule was written in, at the end of its links. A start
+   * matches a record by this folder, so a file of a repo nested in another checkout is only its own
+   * repo's. A record from an older kb has none, and matches by path.
+   */
+  root?: string;
   /** The file at the end of its links, as an absolute path. */
   path: string;
   /** The hash (sha256, hex) of the file as kb left it. */
@@ -46,15 +52,16 @@ const update = (store: Store, change: (records: RuleFile[]) => RuleFile[] | null
 };
 
 /**
- * kb wrote a rule into `path`, a file of the repo `scope`: keep the file and a hash of it. A second
+ * kb wrote a rule into `path`, a file of the repo `scope` whose checkout is at `root`: keep the file and a hash of it. A second
  * write to the same file replaces the record. Returns false when there is nothing to record: no
  * file, or a record that kb cannot keep. It does not throw.
  */
-export function recordRuleFile(store: Store, scope: string | null, path: string, now = new Date()): boolean {
+export function recordRuleFile(store: Store, scope: string | null, root: string, path: string, now = new Date()): boolean {
   try {
     if (!store.exists()) return false;
     const hash = createHash("sha256").update(readFileSync(path)).digest("hex");
-    update(store, (records) => [...records.filter((r) => r.path !== path), { scope, path, hash, at: now.toISOString() }]);
+    const top = realpathSync(root);
+    update(store, (records) => [...records.filter((r) => r.path !== path), { scope, root: top, path, hash, at: now.toISOString() }]);
     return true;
   } catch {
     return false;
@@ -67,6 +74,12 @@ const inside = (root: string, file: string): string | null => {
   return within === "" || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) ? null : within;
 };
 
+/**
+ * The checkout of the record was removed (a worktree or a clone that is gone): no start can match
+ * it again. Its parent folder must still be there, so a volume that is not mounted keeps its records.
+ */
+const checkoutGone = (record: RuleFile): boolean => record.root !== undefined && !existsSync(record.root) && existsSync(dirname(record.root));
+
 /** Where the line stops naming files: a few suffice, and the line stays short. */
 const MAX_NAMES = 3;
 
@@ -75,16 +88,17 @@ const MAX_NAMES = 3;
  * it runs no git. For each record it asks git once, with `ms` as the limit of that call, whether the
  * file still differs from HEAD (a change, a new file that git does not track, or a staged change).
  * A file that is committed, ignored or gone loses its record. A git that fails or runs out of time
- * leaves the record, and the line leaves that file out: the next start asks again. It does not throw.
+ * leaves the record, and the line leaves that file out: the next start asks again. A record whose
+ * checkout is gone is dropped at a start in any checkout, with no git. It does not throw.
  */
 export function uncommittedRuleLine(store: Store, root: string, ms: () => number): string | null {
   try {
     if (!store.exists()) return null;
     const checkout = realpathSync(root);
-    const here = read(store).filter((r) => inside(checkout, r.path) !== null);
-    if (here.length === 0) return null;
+    const all = read(store);
+    const done: RuleFile[] = all.filter(checkoutGone);
+    const here = all.filter((r) => (r.root === undefined ? true : r.root === checkout) && inside(checkout, r.path) !== null);
     const dirty: string[] = [];
-    const done: RuleFile[] = [];
     for (const record of here) {
       const within = inside(checkout, record.path)!;
       if (!existsSync(record.path)) {
