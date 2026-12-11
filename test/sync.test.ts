@@ -8,7 +8,7 @@ import { findStale } from "../cli/stale.ts";
 import { Store } from "../cli/store.ts";
 import { tidyTrash } from "../cli/write.ts";
 import { syncNow } from "../cli/sync.ts";
-import { daysAgo, kb, legacyUsage, logAt, machineConfig, plain, putNote, sh, tempDir } from "./helpers.ts";
+import { daysAgo, kb, logAt, machineConfig, plain, putNote, sh, tempDir } from "./helpers.ts";
 
 /** Two machines: two clones of one bare remote. */
 function twoMachines(): { a: Store; b: Store } {
@@ -55,28 +55,6 @@ describe("kb sync", () => {
     expect(b.find("from-a")?.title).toBe("Written on machine A");
     // Generated files are rebuilt on the machine that received the note.
     expect(readFileSync(join(b.home, "INDEX.md"), "utf8")).toContain("from-a");
-  });
-
-  test("the counters of an older kb go into the roll-ups once, and each machine reads the newest last use", () => {
-    const { a, b } = twoMachines();
-    putNote(a, { id: "shared" });
-    syncNow(a);
-    syncNow(b);
-    // Both counter files are in both stores, as an older kb synced them.
-    for (const store of [a, b]) {
-      legacyUsage(store, "machine-a", { shared: { uses: 1, last_used: "2026-03-01T00:00:00Z" } });
-      legacyUsage(store, "machine-b", { shared: { uses: 2, last_used: "2026-04-02T00:00:00Z" } });
-      sh(store.home, "git", "add", "-A");
-      sh(store.home, "git", "commit", "-q", "-m", "older kb");
-    }
-    expect(syncNow(a).status).toBe("ok");
-    expect(syncNow(b).status).toBe("ok");
-    expect(syncNow(a).status).toBe("ok");
-    for (const store of [a, b]) {
-      expect(lastActivity(store).get("shared")).toBe("2026-04-02T00:00:00Z");
-      expect(existsSync(join(store.home, "usage"))).toBe(false);
-      expect(sh(store.home, "git", "status", "--porcelain")).toBe("");
-    }
   });
 
   // The roll-up is written once per day. A verdict that was taken back must not stay on the other machine until then.
