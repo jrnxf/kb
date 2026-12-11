@@ -972,7 +972,7 @@ function applyLocked(store: Store, scope: string, input: unknown, auto?: string,
         );
       }
       // The file stays uncommitted until the user commits it: a session start in the repo says so.
-      if (scope !== "global") recordRuleFile(store, scope, rules.file.path);
+      if (scope !== "global" && audit.root) recordRuleFile(store, scope, audit.root, rules.file.path);
       // Only now does the receipt say the rules are kb's. A crash in between leaves them to the user.
       receipts[at] = { ...applied, pending: true };
       writeAll(store, all);

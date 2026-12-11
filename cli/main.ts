@@ -1259,7 +1259,7 @@ function cmdInstructions(store: Store, args: Args): Output {
     lines.push(`rules   ${"path" in target ? `${target.path}${target.outside ? " (outside the repo)" : ""}` : target.error}`);
     // The skill runs this after it wrote a rule into the file. A file that leads out of the repo is not one that a commit of the repo sweeps in.
     if (args.flags.has("wrote") && "path" in target && !target.outside) {
-      recorded = recordRuleFile(store, repo.scope, target.path);
+      recorded = recordRuleFile(store, repo.scope, repo.root, target.path);
       lines.push(recorded ? `wrote   ${target.path} is on record: a new session in this repo is told to leave it out of unrelated commits until it is committed` : `wrote   no record: ${target.path} is not there`);
     }
   }
