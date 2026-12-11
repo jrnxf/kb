@@ -1,5 +1,9 @@
 # kb
 
+- Never write to the real store `~/.kb`. Test only with a throwaway `KB_HOME`.
+- A change to hook or load wording needs the matching edit under `site/` in the same pull request.
+- A skill that names a kb command in backticks lists that command in its `allowed-tools`.
+- Commit subjects and pull request titles are one plain sentence, with no conventional-commit prefix.
 - When a change alters how kb behaves, update the lifecycle doc `.lavish/kb-lifecycle.html` (gitignored) in the same change, then republish it where it is shared.
 
 ## Checks
