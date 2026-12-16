@@ -533,9 +533,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
   on this machine and pushes nowhere. The event log stays on its
-  machine, and its roll-up in `activity/` syncs. A store from an older kb can hold use counters in
-  `usage/`: the first write or sync puts the last use of each note into the roll-up of its machine,
-  and removes the folder. `kb add` never gives a new note an id that has a history on any machine.
+  machine, and its roll-up in `activity/` syncs. `kb add` never gives a new note an id that has a
+  history on any machine.
 - **A conflict loses nothing.** When two machines change the same note and the changes do not
   overlap, the sync merges both into one note, and `kb sync` and the sync commit say "merged both
   changes". `kb status` lists nothing for it. Each field that only one machine changed takes that
