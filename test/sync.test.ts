@@ -820,7 +820,7 @@ describe("kb sync", () => {
     expect(kb(a, ["trash", "same"]).code).toBe(0);
     syncNow(a);
     syncNow(b);
-    expect(kb(b, ["empty-trash"]).code).toBe(0);
+    expect(kb(b, ["purge"]).code).toBe(0);
     syncNow(b);
     expect(kb(a, ["restore", "same"]).code).toBe(0);
     expect(syncNow(a).status).toBe("ok");

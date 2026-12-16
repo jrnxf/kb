@@ -861,7 +861,7 @@ describe("the tools of the headless agent", () => {
   });
 
   test("allow no kb command that deletes, restores, serves or syncs", () => {
-    for (const command of ["kb delete v", "kb restore v", "kb serve", "kb sync", "kb empty-trash", "kb audit", "kb scope move a b"]) expect(allowed(command)).toBe(false);
+    for (const command of ["kb delete v", "kb restore v", "kb serve", "kb sync", "kb purge", "kb audit", "kb scope move a b"]) expect(allowed(command)).toBe(false);
     expect(agentTools()).not.toContain("Bash(kb *)");
     expect(agentTools()).not.toContain("Write");
   });

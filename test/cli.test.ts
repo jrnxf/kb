@@ -693,14 +693,42 @@ describe("kb add with triggers", () => {
 });
 
 describe("commands that are gone", () => {
-  test("kb checkpointed names kb saved, and kb use says it is gone", () => {
+  test("kb checkpointed and kb saved name kb session save, and kb use says it is gone", () => {
     const store = tempStore();
-    const old = kb(store, ["checkpointed", "s1"]);
-    expect(old.code).toBe(1);
-    expect(old.stderr).toContain("kb saved");
+    for (const gone of ["checkpointed", "saved"]) {
+      const old = kb(store, [gone, "s1"]);
+      expect(old.code).toBe(1);
+      expect(old.stderr).toContain("kb session save");
+    }
     const use = kb(store, ["use", "a"]);
     expect(use.code).toBe(1);
     expect(use.stderr).toContain("gone");
+  });
+
+  test("each old name of a session or rule command fails and names the new one", () => {
+    const store = tempStore();
+    const old: [string[], string][] = [
+      [["unsaved", "--forget", "s1"], "kb session dismiss"],
+      [["empty-trash"], "kb purge"],
+      [["trash", "--recovered-from", "s1"], "kb session undo <session-id>"],
+      [["instructions", "--wrote"], "kb rule record"],
+    ];
+    for (const [args, named] of old) {
+      const run = kb(store, args);
+      expect(run.code, args.join(" ")).toBe(1);
+      expect(run.stderr, args.join(" ")).toContain(named);
+    }
+  });
+
+  test("a group checks its subcommand and the flags of that subcommand", () => {
+    const store = tempStore();
+    const bare = kb(store, ["session"]);
+    expect(bare.code).toBe(1);
+    expect(bare.stderr).toContain("kb session status | kb session save");
+    expect(kb(store, ["rule", "lst"]).stderr).toContain("Did you mean kb rule list?");
+    // A flag of another subcommand of the group is an error, never ignored.
+    expect(kb(store, ["session", "list", "--end", "2026-01-01T00:00:00Z"])).toMatchObject({ code: 1, stderr: "unknown flag --end for kb session list. It takes: --all-repos. Nothing ran.\n" });
+    expect(kb(store, ["rule", "resolve", "s1"]).stderr).toContain("usage: kb rule resolve --from <session-id>");
   });
 });
 
@@ -933,7 +961,7 @@ describe("the event log from the CLI", () => {
     kb(store, ["trash", "a-new-fact", "other"], { env });
     kb(store, ["restore", "other"], { env });
     kb(store, ["delete", "a-new-fact", "other"]);
-    kb(store, ["saved", "s1"], { env: { KB_SESSION: "another" } });
+    kb(store, ["session", "save", "s1"], { env: { KB_SESSION: "another" } });
     const write = (op: string, note: string, session: string | undefined = "s1") => ({ ev: "write", ...(session ? { session } : {}), scope: "global", note, op });
     expect(logged(store)).toEqual([
       write("add", "a-new-fact"),
@@ -948,39 +976,38 @@ describe("the event log from the CLI", () => {
     ]);
   });
 
-  test("kb saved with no id takes the session from the shell and prints what the save wrote since the last save", () => {
+  test("kb session save with no id takes the session from the shell and prints what the save wrote since the last save", () => {
     const store = tempStore();
     const env = { KB_SESSION: "s1" };
     const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
     add({ title: "Old fact", kind: "decision", body: "x", scope: "global" });
-    kb(store, ["saved"], { env });
+    kb(store, ["session", "save"], { env });
     add({ title: "First fact", kind: "decision", body: "x", scope: "global" });
     add({ id: "first-fact", body: "y" });
     add({ id: "old-fact", body: "z" });
     add({ title: "Auto fact", kind: "decision", body: "x", scope: "global" }, "--auto");
-    const out = kb(store, ["saved"], { env }).stdout.split("\n");
+    const out = kb(store, ["session", "save"], { env }).stdout.split("\n");
     expect(out).toEqual([
-      "kb: saved 2 notes, updated 1",
-      "  saved    First fact (first-fact)",
-      "  saved    Auto fact (auto-fact)",
-      "  updated  Old fact (old-fact)",
-      "undo: kb trash auto-fact",
-      "recorded s1",
+      " action  | id         | undo",
+      "---------+------------+--------------------",
+      " saved   | auto-fact  | kb trash auto-fact",
+      " saved   | first-fact |",
+      " updated | old-fact   |",
       "",
     ]);
-    expect(kb(store, ["saved"], { env }).stdout).toBe("kb: nothing new saved\nrecorded s1\n");
+    expect(kb(store, ["session", "save"], { env }).stdout).toBe("no notes changed\n");
   });
 
-  test("the undo lines of kb saved, run from the top, take back several writes of one note", () => {
+  test("the undo lines of kb session save, run from the top, take back several writes of one note", () => {
     const store = tempStore();
     const env = { KB_SESSION: "s1" };
     const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
     add({ title: "Undo fact", kind: "decision", body: "one", scope: "global" });
-    kb(store, ["saved"], { env });
+    kb(store, ["session", "save"], { env });
     for (const body of ["two", "three", "four"]) add({ id: "undo-fact", body }, "--auto");
-    const undo = kb(store, ["saved"], { env }).stdout.split("\n").filter((line) => line.startsWith("undo: "));
+    const undo = kb(store, ["session", "save"], { env }).stdout.split("\n").slice(2, -1).map((row) => row.split("|")[2]!.trim());
     expect(undo).toHaveLength(3);
-    for (const line of undo) kb(store, line.slice("undo: kb ".length).split(" "), { env });
+    for (const line of undo) kb(store, line.slice("kb ".length).split(" "), { env });
     expect(kb(store, ["show", "undo-fact"]).stdout.trimEnd().endsWith("\none")).toBe(true);
   });
 
@@ -1069,7 +1096,7 @@ describe("kb log", () => {
       ],
     });
     const text = kb(store, ["log"]).stdout;
-    expect(text).toContain("2 sessions, 2 starts, 1 checkpoint | searches: 0 for a task, 1 as a check\nends 1 ended, 0 with a checkpoint | 0 worth a recovery, 0 recovered, 0 forgotten\n");
+    expect(text).toContain("2 sessions, 2 starts, 1 save | searches: 0 for a task, 1 as a check\nends 1 ended, 0 with a save | 0 worth a recovery, 0 recovered, 0 forgotten\n");
     expect(text).toMatch(/^id +body +brief +index +hidden +opened +checked +fired +helped +not-needed +wrong$/m);
     expect(text).toMatch(/^b +0 +1 +1 +0 +1 +1 +0 +0 +0 +0$/m);
     expect(text).not.toMatch(/^quiet/m);
@@ -1111,13 +1138,13 @@ describe("kb log", () => {
     // A session with no event, and a store with no log.
     expect(kb(store, ["log", "--session", "nobody", "--json"]).json).toMatchObject({ session: "nobody", scope: null, events: 0, notes: [], unjudged: [], timeline: [] });
     expect(kb(tempStore(), ["log", "--json"]).json).toMatchObject({ from: null, events: 0, notes: [] });
-    // The end of a session says why it ended, and if a checkpoint had run.
-    expect(kb(store, ["log", "--session", "s2"]).stdout).toMatch(/  ended +after other, no checkpoint$/m);
-    expect(kb(join(tempDir(), "missing"), ["log"]).stdout).toBe("log  no events | 0 sessions, 0 starts, 0 checkpoints | searches: 0 for a task, 0 as a check\nends 0 ended, 0 with a checkpoint | 0 worth a recovery, 0 recovered, 0 forgotten\n");
+    // The end of a session says why it ended, and if a save had run.
+    expect(kb(store, ["log", "--session", "s2"]).stdout).toMatch(/  ended +after other, no save$/m);
+    expect(kb(join(tempDir(), "missing"), ["log"]).stdout).toBe("log  no events | 0 sessions, 0 starts, 0 saves | searches: 0 for a task, 0 as a check\nends 0 ended, 0 with a save | 0 worth a recovery, 0 recovered, 0 forgotten\n");
   });
 
   // An audit asks what came of the knowledge of the sessions that ended. The sum answers from the events.
-  test("sums the ends: ended, with a checkpoint, worth a recovery once per session, recovered, and forgotten by why", () => {
+  test("sums the ends: ended, with a save, worth a recovery once per session, recovered, and forgotten by why", () => {
     const store = tempStore();
     const at = (minute: number) => `2026-08-01T10:${String(minute).padStart(2, "0")}:00Z`;
     logAt(store, at(0), { ev: "checkpoint", session: "saved", scope: SCOPE });
@@ -1141,13 +1168,13 @@ describe("kb log", () => {
     logAt(store, at(18), { ev: "forgotten", session: "later", why: "merged" } as never);
 
     expect(kb(store, ["log", "--json"]).json).toMatchObject({ checkpoints: 1, ended: { all: 7, checkpointed: 1 }, unsaved: 2, recovered: 1, forgotten: { short: 1, user: 1, aged: 1, gone: 1, worth: 2 } });
-    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a checkpoint | 2 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 1 aged out, 1 no transcript), 2 of them worth a recovery\n");
+    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a save | 2 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 1 aged out, 1 no transcript), 2 of them worth a recovery\n");
     const lines = (session: string) => kb(store, ["log", "--session", session]).stdout;
-    expect(lines("saved")).toMatch(/  ended +after clear, with a checkpoint$/m);
+    expect(lines("saved")).toMatch(/  ended +after clear, with a save$/m);
     expect(lines("kept")).toMatch(/  unsaved +worth a recovery: 1 prompt, 4 failed tool calls, ended after other$/m);
     expect(lines("kept")).toMatch(/  recover +1 note, by session now$/m);
     expect(lines("dropped")).toMatch(/  unsaved +worth a recovery: a transcript too large to measure, ended after other$/m);
-    expect(lines("before")).toMatch(/  unsaved +after clear, no checkpoint$/m);
+    expect(lines("before")).toMatch(/  unsaved +after clear, no save$/m);
     expect(lines("before")).not.toContain("worth a recovery");
     expect(lines("dropped")).toMatch(/  forgotten +the user said so, was worth a recovery, by session now$/m);
     expect(lines("empty")).toMatch(/  forgotten +too short to recover$/m);
@@ -1180,7 +1207,7 @@ describe("the log of a recovery", () => {
     // A note with no flag is a note of the session that runs.
     kb(store, ["add", "--json"], { stdin: note("A zebra lamp needs quartz", "Polish the lens first."), cwd: dir, env });
     // The receipt lists only the writes of the recovery, not the other add of the session.
-    expect(kb(store, ["saved", "old", "--json"], { cwd: dir, env }).json).toEqual({
+    expect(kb(store, ["session", "save", "old", "--json"], { cwd: dir, env }).json).toEqual({
       session: "old",
       recorded: true,
       recovered: true,
@@ -1216,10 +1243,10 @@ describe("the log of a recovery", () => {
     const transcript = join(dir, "s.jsonl");
     writeFileSync(transcript, "");
     recordUnsaved(store, { session: "resumed", transcript, cwd: dir, ended });
-    expect(kb(store, ["saved", "resumed", "--json"], { env: { KB_SESSION: "resumed" } }).json).toEqual({ session: "resumed", recorded: true });
-    expect(kb(store, ["saved", "live", "--json"], { env: { KB_SESSION: "live" } }).json).toEqual({ session: "live", recorded: true });
+    expect(kb(store, ["session", "save", "resumed", "--json"], { env: { KB_SESSION: "resumed" } }).json).toEqual({ session: "resumed", recorded: true });
+    expect(kb(store, ["session", "save", "live", "--json"], { env: { KB_SESSION: "live" } }).json).toEqual({ session: "live", recorded: true });
     expect(logged(store).map((e) => e.ev)).toEqual(["checkpoint", "checkpoint"]);
-    expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
+    expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toEqual([]);
   });
 });
 
@@ -1269,10 +1296,10 @@ describe("kb trash, delete, list", () => {
     putNote(store, { id: "a", trashed_at: daysAgo(1) }, true);
     putNote(store, { id: "b", trashed_at: daysAgo(2) }, true);
     putNote(store, { id: "live" });
-    expect(kb(store, ["empty-trash", "--json"]).json.deleted.sort()).toEqual(["a", "b"]);
+    expect(kb(store, ["purge", "--json"]).json.deleted.sort()).toEqual(["a", "b"]);
     expect(store.notes({ trashed: true })).toEqual([]);
     expect(store.notes().map((n) => n.id)).toEqual(["live"]);
-    expect(kb(store, ["empty-trash"]).stdout.trim()).toBe("the trash is empty");
+    expect(kb(store, ["purge"]).stdout.trim()).toBe("the trash is empty");
   });
 
   test("delete removes active and trashed notes for good, and checks every id first", () => {
@@ -1332,9 +1359,9 @@ describe("kb trash, delete, list", () => {
     const store = tempStore();
     putNote(store, { id: "a", scope: "github.com/acme/web", trashed_at: daysAgo(1) }, true);
     putNote(store, { id: "b", scope: "github.com/acme/api", trashed_at: daysAgo(1) }, true);
-    expect(kb(store, ["empty-trash", "--scope", "github.com/acme/web", "--json"]).json).toEqual({ deleted: ["a"] });
+    expect(kb(store, ["purge", "--scope", "github.com/acme/web", "--json"]).json).toEqual({ deleted: ["a"] });
     expect(store.notes({ trashed: true }).map((n) => n.id)).toEqual(["b"]);
-    expect(kb(store, ["empty-trash", "--scope", "github.com/acme/web"]).code).toBe(1);
+    expect(kb(store, ["purge", "--scope", "github.com/acme/web"]).code).toBe(1);
   });
 
   test("a project command refuses global, an unknown scope and note ids, and changes nothing", () => {
@@ -1360,7 +1387,7 @@ describe("kb trash, delete, list", () => {
 
   // One test for each command: all of them in one test took about 2.6 s alone and over 5 s on a busy machine.
   const jsonCommands: { args: string[]; trashed?: boolean }[] = [
-    ...[["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["empty-trash"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["unsaved"], ["unsaved", "--forget", "s"], ["show", "zzz"], ["bogus"]].map((args) => ({ args })),
+    ...[["context"], ["scope"], ["show", "a"], ["search", "body"], ["list"], ["verdict", "helped", "a"], ["log"], ["log", "--session", "s"], ["trash", "a"], ["purge"], ["html"], ["sync"], ["stale"], ["verify", "a"], ["budget"], ["saved", "s"], ["session", "list"], ["session", "dismiss", "s"], ["session"], ["rule", "list"], ["show", "zzz"], ["bogus"]].map((args) => ({ args })),
     { args: ["restore", "a"], trashed: true },
   ];
   for (const { args, trashed } of jsonCommands) {

@@ -45,7 +45,7 @@ Never commit or stage the change. A repo file is shared with everyone who works 
 After you wrote a rule into a repo file, run this once, so a later session in the repo knows that the file holds a rule that nobody committed. Run it in the same turn, and not when the file held the rule already:
 
 ```bash
-kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json --wrote
+kb rule record --repo "${CLAUDE_PROJECT_DIR}"
 ```
 
 (Put the folder of the other repo in `--repo` when the rule went to the repo that the user named.)

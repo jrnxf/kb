@@ -1,7 +1,7 @@
 // The `kb-transcript` command (bin/kb-transcript), for /kb:recover.
 // `kb-transcript <session id>` writes what an unsaved session holds to a private file in the
 // store's per-machine state folder. `kb-transcript --measure` measures every unsaved session that
-// no session start measured yet, and forgets the short ones, so `kb unsaved` lists only sessions
+// no session start measured yet, and forgets the short ones, so `kb session list` lists only sessions
 // that are worth a recovery. Both read a transcript, so they live here and not in the CLI.
 // `kb-transcript --memory` names Claude Code's auto memory folder of this project, for /kb:save.
 // `kb-transcript --remove-memory <file>` keeps a private copy of one memory file, then removes it.
@@ -34,13 +34,13 @@ function measure(store: Store): void {
 function write(store: Store, session: string): void {
   // Only a session with a mark is read, so the command never reads a path that a caller makes up.
   const mark = store.exists() ? unsavedSession(store, session) : null;
-  if (!mark) fail(`no unsaved session ${session}. \`kb unsaved\` lists them.`);
+  if (!mark) fail(`no unsaved session ${session}. \`kb session list\` lists them.`);
   try {
     const conversation = conversationOf(store, mark);
     // A mask knows the common shapes only. The file is private, and it goes when the session is
     // marked or forgotten, or after 7 days.
     const file = writeRecoverFile(store, session, conversation.text);
-    // `ended` is the end that this read is of. `kb saved --ended` marks the session only while that is its last end.
+    // `ended` is the end that this read is of. `kb session save --end` marks the session only while that is its last end.
     console.log(JSON.stringify({ file, prompts: conversation.prompts, chars: conversation.chars, failed: conversation.failed, ended: mark.ended }));
   } catch (error) {
     // No path and no stack: the caller must not go and read the raw transcript, which holds tool output.

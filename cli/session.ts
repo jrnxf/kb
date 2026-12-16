@@ -269,7 +269,7 @@ export function isLive(store: Store, session: string): boolean {
 
 /**
  * Change the mark of an unsaved session, and say if it was written. The mark is written in place,
- * and only while it exists: a write to a new file would bring back a mark that `kb saved`
+ * and only while it exists: a write to a new file would bring back a mark that `kb session save`
  * or a forget removed a moment ago. The mark keeps its age, so a mark not worth a recovery still
  * goes 7 days after the session ended. Never throws: a store that cannot be written changes nothing.
  */

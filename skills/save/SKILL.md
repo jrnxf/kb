@@ -17,10 +17,10 @@ The arguments are: $ARGUMENTS
 When they are `auto`, you started this save, and the user did not ask for it. No person reads these notes before they are stored. First run this:
 
 ```bash
-kb saved --check
+kb session status
 ```
 
-When it fails, the session did nothing since its last save. Stop: write `kb: nothing new to save`, and nothing else. Else follow every step below, with these changes:
+When it fails, the session did nothing since its last save. Stop, and say nothing about it. Else follow every step below, with these changes:
 
 - Add `--auto` to every `kb add` and every `kb trash`. kb then marks the note unconfirmed, and lists each write with the command that takes it back.
 - Skip "Move Claude Code's auto memory into kb". It waits for a save that the user types.
@@ -28,8 +28,8 @@ When it fails, the session did nothing since its last save. Stop: write `kb: not
 - Only add a line to an instruction file. When a rule would change or contradict a line that is there, skip it and name it in the save line. A save that you started never rewrites a rule.
 - Never ask the user a question. Skip a candidate that needs an answer.
 - In step 5, run no `kb verify`. Give verdicts only. A note that this session wrote stays unconfirmed, whatever the verdict.
-- In place of the report of step 7, copy the first line that `kb saved` printed in step 6, such as `kb: saved 2 notes, updated 1`, and add the rule part of "Write a rule" after it. Leave out a part whose count is 0: a save of one rule and no note says `kb: wrote 1 rule to AGENTS.md (not committed, see git diff)`. Write `1 note` and `1 rule`, not `1 notes`. For a rule that you skipped, add `skipped 1 rule that would change AGENTS.md: <the rule>`. When nothing was worth a note and you have no rule to write or to name, write `kb: nothing new to save`. Then go on with the work of the session.
-- The output of `kb saved` lists each note and each undo. The user expands that tool call to see them, so do not list them again.
+- Skip the report of step 7. The output of `kb session save` in step 6 is the record: a table of each note and its undo, which the user expands to see. Do not list the notes, and do not say that you saved.
+- Say one line only when the save wrote or skipped a rule in a repo file, because that change waits uncommitted in the user's working tree. For a written rule: `kb wrote 1 rule to AGENTS.md (not committed, see git diff)`. For a skipped rule: `kb skipped 1 rule that would change AGENTS.md: <the rule>`. Write `1 rule`, not `1 rules`. Then go on with the work of the session.
 
 ## 1. Find what is worth a note
 
@@ -102,7 +102,7 @@ Write a rule that the user stated in this session at once, with no question. Nev
 After you wrote a rule into a repo file, run this once, so a later session in the repo knows that the file holds a rule that nobody committed. Run it once after the last rule, and not when the file held the rule already:
 
 ```bash
-kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json --wrote
+kb rule record --repo "${CLAUDE_PROJECT_DIR}"
 ```
 
 (Put the folder of the other repo in `--repo` when the rule went to the repo that the user named.)
@@ -221,13 +221,13 @@ If this session did not read the code, leave the note as it is.
 Run this once, after the writes above succeed:
 
 ```bash
-kb saved
+kb session save
 ```
 
 Run it as written, with no session id: kb takes the id of this session from the shell. It tells the session hooks that this session saved its knowledge. Skip it when a `kb` command failed.
-Run `kb saved` as its own Bash call: the command `kb saved` and nothing else. Add no pipe (`| head`), no redirect (`2>&1`) and no other command (`;` or `&&`). Give the verdicts of step 5 in calls before it.
+Run `kb session save` as its own Bash call: the command `kb session save` and nothing else. Add no pipe (`| head`), no redirect (`2>&1`) and no other command (`;` or `&&`). Give the verdicts of step 5 in calls before it.
 The user expands this one call to see what the save wrote. A pipe cuts that list, and other commands in the call hide which call is the save.
-Its output starts with one summary line, such as `kb: saved 2 notes, updated 1`. Below that, it lists each note that this save wrote, and the command that takes back each write by itself.
+Its output is a table with a row for each note that this save wrote: what the save did (`saved`, `updated`, `trashed`), the note id, and the command that takes back each write by itself. The rows run newest first, so the undos run from the top. A save with no writes prints `no notes changed`.
 
 ## 7. Report
 
