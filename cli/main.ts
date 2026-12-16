@@ -885,11 +885,12 @@ interface Receipt {
   saved: { id: string; title: string }[];
   updated: { id: string; title: string }[];
   trashed: { id: string; title: string }[];
+  deleted: { id: string; title: string }[];
   verified: { id: string; title: string }[];
   undo: string[];
 }
 
-const emptyReceipt = (): Receipt => ({ saved: [], updated: [], trashed: [], verified: [], undo: [] });
+const emptyReceipt = (): Receipt => ({ saved: [], updated: [], trashed: [], deleted: [], verified: [], undo: [] });
 
 /**
  * The writes of `by` since its last checkpoint, one line per note. A note that the save added and
@@ -913,8 +914,9 @@ function saveReceipt(store: Store, by: string, from?: string): Receipt {
   receipt.undo = undo.reverse();
   for (const [id, seen] of ops) {
     const entry = { id, title: store.find(id)?.title ?? id };
-    // The last state of the note decides: a note added then trashed is trashed.
-    if (seen.has("trash") && !seen.has("restore")) receipt.trashed.push(entry);
+    // The last state of the note decides: a note added then trashed is trashed, and a deleted note is gone for good.
+    if (seen.has("delete")) receipt.deleted.push(entry);
+    else if (seen.has("trash") && !seen.has("restore")) receipt.trashed.push(entry);
     else if (seen.has("add")) receipt.saved.push(entry);
     else if (seen.has("update")) receipt.updated.push(entry);
     else if (seen.has("verify")) receipt.verified.push(entry);
@@ -938,7 +940,7 @@ function receiptRows(r: Receipt): ReceiptRow[] {
   });
   const covered = new Set(rows.map((row) => row.id));
   const rest = (action: string, notes: { id: string }[]) => notes.filter((n) => !covered.has(n.id)).map((n) => ({ action, id: n.id, undo: "" }));
-  return [...rows, ...rest("saved", r.saved), ...rest("updated", r.updated), ...rest("trashed", r.trashed), ...rest("verified", r.verified)];
+  return [...rows, ...rest("saved", r.saved), ...rest("updated", r.updated), ...rest("trashed", r.trashed), ...rest("deleted", r.deleted), ...rest("verified", r.verified)];
 }
 
 /** The rows as a table in the form psql prints. The undo column shows only when a row has an undo. */

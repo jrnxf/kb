@@ -981,11 +981,14 @@ describe("the event log from the CLI", () => {
     const env = { KB_SESSION: "s1" };
     const add = (note: object, ...flags: string[]) => kb(store, ["add", "--json", ...flags], { env, stdin: JSON.stringify(note) });
     add({ title: "Old fact", kind: "decision", body: "x", scope: "global" });
+    add({ title: "Gone fact", kind: "decision", body: "x", scope: "global" });
     kb(store, ["session", "save"], { env });
     add({ title: "First fact", kind: "decision", body: "x", scope: "global" });
     add({ id: "first-fact", body: "y" });
     add({ id: "old-fact", body: "z" });
     add({ title: "Auto fact", kind: "decision", body: "x", scope: "global" }, "--auto");
+    // A delete cannot be undone, so the save must still name it.
+    kb(store, ["delete", "gone-fact"], { env });
     const out = kb(store, ["session", "save"], { env }).stdout.split("\n");
     expect(out).toEqual([
       " action  | id         | undo",
@@ -993,6 +996,7 @@ describe("the event log from the CLI", () => {
       " saved   | auto-fact  | kb trash auto-fact",
       " saved   | first-fact |",
       " updated | old-fact   |",
+      " deleted | gone-fact  |",
       "",
     ]);
     expect(kb(store, ["session", "save"], { env }).stdout).toBe("no notes changed\n");
@@ -1215,6 +1219,7 @@ describe("the log of a recovery", () => {
         saved: [{ id: "the-queue-drops-a-job-after-3-tries", title: "The queue drops a job after 3 tries" }],
         updated: [{ id: "an-older-note", title: "Title of an-older-note" }],
         trashed: [],
+        deleted: [],
         verified: [],
         undo: [],
       },
