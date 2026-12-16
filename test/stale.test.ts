@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { CHANGED_LINE, buildBudget, buildContext, contextBudget } from "../cli/context.ts";
 import { afterRead } from "../cli/fire.ts";
 import { findNeighbors, neighborCheck } from "../cli/neighbors.ts";
-import { CHANGED_ASK, changedAsk, changedNotes, changedSinceCheck, findStale } from "../cli/stale.ts";
+import { CHANGED_ASK, changedAsk, changedNotes, changedSinceCheck, findStale, LOUD_TRIGGER_FIRES, UNUSED_LINE_STARTS } from "../cli/stale.ts";
 import { kb, logAt, otherMachine, plain, putNote, sh, tempRepo, tempStore } from "./helpers.ts";
 
 const SCOPE = "github.com/acme/billing";
@@ -204,6 +204,56 @@ describe("kb stale", () => {
     // A new verification clears it.
     expect(kb(store, ["verify", "split", "three-here"], { cwd: repo }).code).toBe(0);
     expect(kb(store, ["add", "--json"], { cwd: repo, stdin: JSON.stringify({ id: "helped-before", anchors: ["src/ledger.ts"] }) }).json.status).toBe("updated");
+    expect(reasons(store, repo)).toEqual([]);
+  });
+
+  /** `times` session starts that each give these notes an index line, one minute apart from `from`. */
+  const starts = (store: ReturnType<typeof tempStore>, index: string[], times: number, from = "2026-02-21T00:00:00Z") => {
+    for (let i = 0; i < times; i++) logAt(store, new Date(Date.parse(from) + i * 60_000).toISOString(), { ev: "start", source: "startup", index, bodies: [], hidden: [], chars: { fixed: 0, index: 0, bodies: 0, total: 0 } });
+  };
+  /** `times` loads of these notes by a command trigger. */
+  const fires = (store: ReturnType<typeof tempStore>, notes: string[], times: number, from = "2026-02-21T00:00:00Z") => {
+    for (let i = 0; i < times; i++) for (const note of notes) logAt(store, new Date(Date.parse(from) + i * 60_000).toISOString(), { ev: "fire", kind: "cmd", form: "body", note, tool: "Bash", match: "git push" });
+  };
+
+  test("unused-line: the index showed the note 200 times since the last check, and no session on any machine opened it", () => {
+    const { repo, store } = fixture();
+    for (const id of ["unused", "few", "opened-there"]) putNote(store, { id, scope: SCOPE, last_verified: FRESH });
+    putNote(store, { id: "at-trigger", last_verified: FRESH, triggers: ["cmd: git push"] });
+    starts(store, ["unused", "opened-there", "at-trigger"], UNUSED_LINE_STARTS);
+    starts(store, ["few"], UNUSED_LINE_STARTS - 1);
+    // An open on another machine counts: its roll-up carries the newest open.
+    otherMachine(store, "machine-b", { "opened-there": { opened: "2026-02-27T00:00:00Z" } });
+    const found = findStale(store, repo, NOW).candidates;
+    expect(found.map((c) => `${c.id}:${c.reason}`)).toEqual(["unused:unused-line"]);
+    expect(found[0]!.detail).toBe(`the session-start index showed it ${UNUSED_LINE_STARTS} times on this machine since the last check, and no session opened it or said it helped`);
+    // A global note with a trigger takes no line now, so its old lines are no reason: the audit moved it already.
+    expect(findStale(store, plain(), NOW).candidates).toEqual([]);
+  });
+
+  test("loud-trigger: a trigger loaded the note 50 times since the last check, and the not-needed reason does not say it already", () => {
+    const { repo, store } = fixture();
+    for (const id of ["loud", "quiet", "unneeded"]) putNote(store, { id, scope: SCOPE, last_verified: FRESH });
+    fires(store, ["loud", "unneeded"], LOUD_TRIGGER_FIRES);
+    fires(store, ["quiet"], LOUD_TRIGGER_FIRES - 1);
+    for (const session of ["s1", "s2", "s3"]) logAt(store, "2026-02-25T00:00:00Z", { ev: "verdict", session, note: "unneeded", verdict: "not-needed" });
+    const found = findStale(store, repo, NOW).candidates;
+    expect(found.map((c) => `${c.id}:${c.reason}`)).toEqual(["loud:loud-trigger", "unneeded:not-needed"]);
+    expect(found[0]!.detail).toBe(`a trigger loaded it ${LOUD_TRIGGER_FIRES} times on this machine since the last check, and no session said it helped`);
+  });
+
+  test("a verdict helped after the last check, on any machine, clears unused-line and loud-trigger; one before it does not", () => {
+    const { repo, store } = fixture();
+    for (const id of ["helped-here", "helped-there", "helped-before"]) putNote(store, { id, scope: SCOPE, last_verified: FRESH });
+    const ids = ["helped-here", "helped-there", "helped-before"];
+    starts(store, ids, UNUSED_LINE_STARTS);
+    fires(store, ids, LOUD_TRIGGER_FIRES);
+    logAt(store, "2026-02-26T00:00:00Z", { ev: "verdict", session: "s1", note: "helped-here", verdict: "helped" });
+    logAt(store, "2026-02-10T00:00:00Z", { ev: "verdict", session: "s1", note: "helped-before", verdict: "helped" });
+    otherMachine(store, "machine-b", { "helped-there": { helped: "2026-02-27T00:00:00Z" } });
+    expect(reasons(store, repo)).toEqual(["helped-before:loud-trigger", "helped-before:unused-line"]);
+    // Loads before the last check are of an older text, so a check starts the count again.
+    expect(kb(store, ["verify", "helped-before"], { cwd: repo }).code).toBe(0);
     expect(reasons(store, repo)).toEqual([]);
   });
 

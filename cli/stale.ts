@@ -4,15 +4,30 @@
 import { readFileSync, rmSync } from "node:fs";
 import { type AnchorReader, anchorFile, anchorReader, hashChanged, samePath, splitAnchor } from "./anchors.ts";
 import { covers } from "./by-path.ts";
-import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, logEvent, markRollUpDue } from "./log.ts";
+import { type LogEvent, NOT_NEEDED_SESSIONS, judgments, lastActivity, loadsSince, logEvent, markRollUpDue } from "./log.ts";
 import { neighborCheck } from "./neighbors.ts";
 import { resolveRepo } from "./scope.ts";
 import { git, type Store, type StoredNote, writeAtomic } from "./store.ts";
+import { loadsAtTrigger } from "./trigger.ts";
 
 export { type AnchorReader, anchorReader } from "./anchors.ts";
 
-export const STALE_REASONS = ["anchor-changed", "anchor-missing", "commit-unknown", "judged-wrong", "expired", "decayed", "not-needed", "duplicate"] as const;
+export const STALE_REASONS = ["anchor-changed", "anchor-missing", "commit-unknown", "judged-wrong", "expired", "decayed", "not-needed", "loud-trigger", "unused-line", "duplicate"] as const;
 export type StaleReason = (typeof STALE_REASONS)[number];
+
+/**
+ * unused-line: this many session starts on this machine gave the note an index line since its
+ * last check, and no session opened it or said it helped. In the log of one Mac (2026-11-19 to
+ * 2026-12-16), 90% of the notes that a session ever used were used within 201 index lines.
+ */
+export const UNUSED_LINE_STARTS = 200;
+
+/**
+ * loud-trigger: a trigger loaded the note this many times on this machine since its last check,
+ * and no session said it helped. In the same log, 95% of the notes that a session ever said helped
+ * after a trigger had that verdict within 41 loads.
+ */
+export const LOUD_TRIGGER_FIRES = 50;
 
 export interface StaleCandidate {
   id: string;
@@ -147,6 +162,7 @@ export function findStale(store: Store, repoPath: string, now: Date = new Date()
   const read = anchorReader();
   const active = lastActivity(store);
   const judged = judgments(store);
+  const loads = loadsSince(store, new Map(notes.map((n) => [n.id, n.last_verified])));
   const days = (iso: string) => Math.floor((now.getTime() - new Date(iso).getTime()) / 86_400_000);
   const ago = (n: number) => (n <= 0 ? "today" : `${n} ${n === 1 ? "day" : "days"} ago`);
   for (const note of notes) {
@@ -161,12 +177,21 @@ export function findStale(store: Store, repoPath: string, now: Date = new Date()
     else if (days(note.last_verified) > decayDays) add(note, "decayed", `last verified ${days(note.last_verified)} days ago`);
     // What sessions said of the note, on any machine. A verdict from before the last check is
     // about an older text, so a verification clears both reasons.
-    const verdicts = judged.get(note.id);
-    if (!verdicts) continue;
+    const verdicts = judged.get(note.id) ?? { notNeeded: [] };
     const since = (t: string | undefined): t is string => t !== undefined && t > note.last_verified;
+    const helped = since(verdicts.helped);
     if (since(verdicts.wrong)) add(note, "judged-wrong", `a session judged it wrong ${ago(days(verdicts.wrong))}, after the last check`);
     const notNeeded = verdicts.notNeeded.filter(since).length;
-    if (notNeeded >= NOT_NEEDED_SESSIONS && !since(verdicts.helped)) add(note, "not-needed", `at least ${notNeeded} sessions judged it not needed since the last check, and none said it helped`);
+    const unneeded = notNeeded >= NOT_NEEDED_SESSIONS && !helped;
+    if (unneeded) add(note, "not-needed", `at least ${notNeeded} sessions judged it not needed since the last check, and none said it helped`);
+    // Loads that no session used cost context and give nothing back. The counts are of this
+    // machine's log, after the last check. A verdict helped on any machine clears both.
+    const load = loads.get(note.id);
+    if (!load || helped) continue;
+    if (load.fired >= LOUD_TRIGGER_FIRES && !unneeded) add(note, "loud-trigger", `a trigger loaded it ${load.fired} times on this machine since the last check, and no session said it helped`);
+    // A note that loads only at its trigger now takes no line, whatever it took before. So does a note that no person confirmed.
+    const lined = !note.unconfirmed && !loadsAtTrigger(note);
+    if (lined && load.index >= UNUSED_LINE_STARTS && !load.opened) add(note, "unused-line", `the session-start index showed it ${load.index} times on this machine since the last check, and no session opened it or said it helped`);
   }
 
   // Possible duplicates, by the measure of `kb add`: two notes of the scope that are close in

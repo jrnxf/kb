@@ -11,7 +11,7 @@ import { resolveRepo } from "./scope.ts";
 import { anchorReader, changedAtLoad, missingAnchors } from "./stale.ts";
 import { HARD_CONTEXT_CAP, type Config, type Store, type StoredNote, writeAtomic } from "./store.ts";
 import { mergedNotices } from "./sync.ts";
-import { readTriggers } from "./trigger.ts";
+import { loadsAtTrigger } from "./trigger.ts";
 
 /**
  * What a session start gives. It comes before the task is known, so no gotcha, convention,
@@ -200,12 +200,6 @@ export function briefBlock(note: Pick<StoredNote, "id" | "kind" | "title" | "bod
   const rest = squash(shown) === squash(body) ? "" : ` \`kb show ${note.id}\` prints the rest.`;
   return `### ${note.id} [${note.kind}] ${note.title}\n${noHeadings(shown)}\nVerified ${localDate(note.last_verified)}.${rest}`;
 }
-
-/**
- * A global note that a command or an error loads. It needs no line in the index of a session.
- * Open work is never one of them: it is work to go on with, so a session must see it.
- */
-const loadsAtTrigger = (note: StoredNote) => note.scope === "global" && note.kind !== "open-work" && readTriggers(note.triggers).length > 0;
 
 /** The part of the pointer on the notes that kb saved by itself (Note.unconfirmed). Both arms print it. */
 const unconfirmedPart = (unconfirmed: number) => (unconfirmed === 1 ? "1 note that kb saved by itself loads only at its trigger or file until a helped verdict confirms it. " : unconfirmed > 1 ? `${unconfirmed} notes that kb saved by itself load only at their trigger or file until a helped verdict confirms them. ` : "");
