@@ -562,20 +562,20 @@ describe("plugin files", () => {
     expect(recover).toContain("The call of a tool that writes a file is the path only. A shell command ends where the body of a heredoc starts.");
   });
 
-  // A forget drops records with no recovery. One word must not drop those of every project.
-  test("the recover skill forgets the sessions of this checkout or one session, and never those of every directory", () => {
+  // A dismiss drops records with no recovery. One word must not drop those of every project.
+  test("the recover skill dismisses the sessions of this checkout or one session, and never those of every directory", () => {
     const recover = readFileSync(join(ROOT, "skills", "recover", "SKILL.md"), "utf8");
-    const forget = recover.slice(recover.indexOf("\n## Forget\n"), recover.indexOf("\n## 1. List the sessions\n"));
-    expect(forget).toContain("The arguments have both `all` and `forget`: this is not a valid form. Run no command.");
-    expect(forget).toContain('"`/kb:recover all forget` is not a valid form.');
-    expect(forget).toContain("Then stop.");
-    expect(forget).toContain("- `forget <session id>`: run `kb session dismiss <session id>`. Say what it printed, and stop.");
-    expect(forget).toContain("- `forget` alone: run `kb session list --json`. Run `kb session dismiss <session>` for each entry. Say how many you forgot, and stop.");
-    // The list of every directory is never the list that a forget reads.
-    expect(forget).not.toContain("--all");
+    const dismiss = recover.slice(recover.indexOf("\n## Dismiss\n"), recover.indexOf("\n## 1. List the sessions\n"));
+    expect(dismiss).toContain("The arguments have both `all` and `dismiss`: this is not a valid form. Run no command.");
+    expect(dismiss).toContain('"`/kb:recover all dismiss` is not a valid form.');
+    expect(dismiss).toContain("Then stop.");
+    expect(dismiss).toContain("- `dismiss <session id>`: run `kb session dismiss <session id>`. Say what it printed, and stop.");
+    expect(dismiss).toContain("- `dismiss` alone: run `kb session list --json`. Run `kb session dismiss <session>` for each entry. Say how many you dismissed, and stop.");
+    // The list of every directory is never the list that a dismiss reads.
+    expect(dismiss).not.toContain("--all");
     expect(recover.slice(recover.indexOf("\n## 1. List the sessions\n"))).not.toContain("--forget");
     // The section comes before any command of the skill, so a wrong form runs none.
-    expect(recover.indexOf("\n## Forget\n")).toBeLessThan(recover.indexOf("Run `kb-transcript --measure`."));
+    expect(recover.indexOf("\n## Dismiss\n")).toBeLessThan(recover.indexOf("Run `kb-transcript --measure`."));
   });
 
   test("bin/kb and bin/kb-transcript say that Bun is missing, not a shell error", () => {
@@ -895,7 +895,7 @@ describe("session notices", () => {
     expect(line(repo, "f")).toEqual([WAITS(1)]);
   });
 
-  test("forget stops the notice, and two sessions give one line", () => {
+  test("a dismiss stops the notice, and two sessions give one line", () => {
     const store = tempStore();
     const repo = tempRepo();
     end(store.home, endInput(repo, "one"));

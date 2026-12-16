@@ -136,7 +136,7 @@ const unsaved: Kind = {
     if (store.config().recoverPerDay > 0) return [];
     const lost = lostSessions(store, cwd, repo.root, { session, elsewhere, budget, entries: unsaved() });
     const items: Item[] = [];
-    if (lost.here > 0) items.push({ kind: "unsaved", part: "wait", what: `${count(lost.here, "earlier session")} here ended with no /kb:save.`, command: "/kb:recover (/kb:recover forget drops the record)" });
+    if (lost.here > 0) items.push({ kind: "unsaved", part: "wait", what: `${count(lost.here, "earlier session")} here ended with no /kb:save.`, command: "/kb:recover (/kb:recover dismiss drops the record)" });
     if (lost.elsewhere >= ELSEWHERE_FLOOR) items.push({ kind: "unsaved", part: "wait", what: `${lost.elsewhere} sessions in other directories ended with no /kb:save.`, command: "/kb:recover all" });
     return items;
   },
@@ -159,7 +159,7 @@ const unrecoverableKind: Kind = {
   part: "wait",
   find({ store, session, unsaved }) {
     if (store.config().recoverPerDay <= 0) return [];
-    return unrecoverable(store, candidates(store, unsaved(), session).filter(worthIt)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover forget ${entry.session}` }));
+    return unrecoverable(store, candidates(store, unsaved(), session).filter(worthIt)).map((entry) => ({ kind: "unrecoverable", part: "wait", what: `kb cannot save session ${entry.session}: its folder and repo are gone.`, command: `/kb:recover dismiss ${entry.session}` }));
   },
 };
 

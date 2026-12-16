@@ -208,7 +208,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   waiting items with one function and one rule of freshness. A stale count that only `kb status`
   could make, because the cache is old, is labeled as new since the digest line. Items that wait:
   past sessions that kb could not recover by itself (`/kb:recover all`), a past session that
-  kb cannot save because its folder and repo are gone (`/kb:recover forget <session id>`), rules that a recovery
+  kb cannot save because its folder and repo are gone (`/kb:recover dismiss <session id>`), rules that a recovery
   found (`/kb:recover rules`), a session that was compacted with
   unsaved knowledge (`/kb:save`), more than 5 stale notes or notes hidden from the index
   (`/kb:audit`), Claude Code's auto memory while it is on, and a scope that a repo may have
@@ -526,9 +526,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     of a recovery is recorded in the session (`kb add --recovered-from`), so a second
     `/kb:recover` adds no note twice. The log records the recovery and its notes.
   - The text of the old session is in `.state/recover/`, readable by you only. It goes when the
-    session is saved or forgotten, and after 7 days.
-  - `/kb:recover forget` stops the line for the sessions of this checkout, and
-    `/kb:recover forget <session id>` for one session. No form forgets the sessions of every
+    session is saved or dismissed, and after 7 days.
+  - `/kb:recover dismiss` stops the line for the sessions of this checkout, and
+    `/kb:recover dismiss <session id>` for one session. No form dismisses the sessions of every
     directory. A session is reported when it has 2 prompts and 3000
     characters, or 3 failed tool calls. Calls that the agent made at once and that fail count
     once. A slash command counts only for the arguments you typed

@@ -300,7 +300,7 @@ describe("the automatic recovery", () => {
     expect(wanted(store, "now")).toBe(false);
     // Only a session that a measure found worth a recovery waits. An unmeasured one ages out after 7 days.
     const items = kb(store, ["status", "--json"], { cwd: tempDir("kb-plain-") }).json.items.filter((item: { kind: string }) => item.kind === "unrecoverable");
-    expect(items).toEqual([{ kind: "unrecoverable", part: "wait", what: "kb cannot save session s1: its folder and repo are gone.", command: "/kb:recover forget s1" }]);
+    expect(items).toEqual([{ kind: "unrecoverable", part: "wait", what: "kb cannot save session s1: its folder and repo are gone.", command: "/kb:recover dismiss s1" }]);
   });
 
   test("recovers 2 sessions per start, this checkout first and then the newest, up to the daily limit", async () => {

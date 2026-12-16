@@ -157,7 +157,7 @@ describe("the transcript reader", () => {
     test("counts for nothing and leaves no text", () => {
       expect(readConversation(write([command("clear"), ...recover]))).toEqual({ prompts: 0, chars: 0, failed: 0, text: "## user\n\n(the user ran /clear)\n" });
       // Its argument is no prompt of the session either.
-      expect(readConversation(write([command("clear"), skill("kb:recover", "forget"), says("I forgot 2 sessions.")]))).toEqual({ prompts: 0, chars: 0, failed: 0, text: "## user\n\n(the user ran /clear)\n" });
+      expect(readConversation(write([command("clear"), skill("kb:recover", "dismiss"), says("I dismissed 2 sessions.")]))).toEqual({ prompts: 0, chars: 0, failed: 0, text: "## user\n\n(the user ran /clear)\n" });
     });
 
     test("ends at the next prompt, so the work around it still counts", () => {
