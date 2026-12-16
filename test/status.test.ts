@@ -38,7 +38,7 @@ describe("the digest line", () => {
     expect(digestLine([wait("a", "run-alpha"), did("c", "run-gamma")], false)).toBe("kb: did 1 thing by itself (kb status). You may pass this one line on to the user, and add nothing to it.");
     expect(digestLine([wait("a", "run-alpha")], false)).toBeNull();
     // A recovery says how many notes it saved, from how many sessions, and no command.
-    const recovered = (notes: number): Item => ({ kind: "recover", part: "did", what: "Recovered.", command: "kb trash --recovered-from s1", notes });
+    const recovered = (notes: number): Item => ({ kind: "recover", part: "did", what: "Recovered.", command: "kb session undo s1", notes });
     expect(digestLine([recovered(2), recovered(1), did("c", "run-gamma")], false)).toBe("kb: recovered 3 notes from 2 past sessions, did 1 thing by itself (kb status). You may pass this one line on to the user, and add nothing to it.");
     expect(digestLine([])).toBeNull();
   });
@@ -150,7 +150,7 @@ describe("the digest of a session start", () => {
     await start(store, dir, "first");
     const vars = { KB_SESSION: "now" };
     expect(kb(store, ["add", "--json", "--as-of", ended, "--recovered-from", "lost"], { stdin: JSON.stringify({ id: "lost", body: "with the fact of the old session" }), cwd: dir, env: vars }).json.status).toBe("updated");
-    expect(kb(store, ["saved", "lost", "--ended", ended], { cwd: dir, env: vars }).code).toBe(0);
+    expect(kb(store, ["session", "save", "lost", "--end", ended], { cwd: dir, env: vars }).code).toBe(0);
     const next = await start(store, dir, "second");
     expect(next).not.toContain("did ");
     const text = kb(store, ["status"], { cwd: dir, env }).stdout;

@@ -1,7 +1,7 @@
 // What a recovery of a past session leaves on this machine, in the state folder. A recovery saves
 // the knowledge of a session that ended with no /kb:save: a session start runs one by itself
 // (hooks/recover-run.ts), and /kb:recover runs one when the user types it.
-// - recovered/<session>.json: the notes it wrote and the verdicts it gave, so `kb trash --recovered-from` takes it back.
+// - recovered/<session>.json: the notes it wrote and the verdicts it gave, so `kb session undo` takes it back.
 // - recover-claims/<session>.json: the claim of the runner whose helper works on the session now.
 // - recover-attempts/<session>.json: the attempts of the automatic run on one mark, and its last error.
 // - recover-rules/<session>.json: the rules it found, which wait for the user's yes.
@@ -118,7 +118,7 @@ export interface LedgerEntry {
   /** The automatic run that wrote it (RECOVER_ENV). A /kb:recover beside it has none. */
   run?: string;
   at: string;
-  /** Taken back by `kb trash --recovered-from`. */
+  /** Taken back by `kb session undo`. */
   done?: true;
 }
 
@@ -131,7 +131,7 @@ export interface LedgerVerdict {
   /** The time and the scope that the log has for it, so the undo can name the same line. */
   ended: string;
   scope: string;
-  /** Taken back by `kb trash --recovered-from`. */
+  /** Taken back by `kb session undo`. */
   done?: true;
 }
 
@@ -139,7 +139,7 @@ export interface Ledger {
   session: string;
   entries: LedgerEntry[];
   verdicts?: LedgerVerdict[];
-  /** When `kb trash --recovered-from` took back every entry. */
+  /** When `kb session undo` took back every entry. */
   undone?: string;
 }
 
@@ -333,7 +333,7 @@ function undoUnlocked(store: Store, session: string): Undo {
 // --- The mark that a session is saved ---
 
 /**
- * Record that a session saved its knowledge: `kb saved`, and the end of an automatic recovery.
+ * Record that a session saved its knowledge: `kb session save`, and the end of an automatic recovery.
  * `by` is the session that asks. `read` is the end of the session that a recovery read. Returns
  * true when another session recovered it. Refused, with nothing recorded, when the session runs
  * again or ran again after the read: what it said since is in no note.

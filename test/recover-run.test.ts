@@ -328,17 +328,17 @@ describe("the automatic recovery", () => {
     // One line per recovery, with the command that takes back that recovery only.
     const did = readLog(store).filter((e) => e.ev === "did");
     expect(did.map((e) => e.ev === "did" && [e.kind, e.notes, e.command])).toEqual([
-      ["recover", 1, "kb trash --recovered-from older-here"],
-      ["recover", 1, "kb trash --recovered-from newest-other"],
-      ["recover", 1, "kb trash --recovered-from oldest-other"],
+      ["recover", 1, "kb session undo older-here"],
+      ["recover", 1, "kb session undo newest-other"],
+      ["recover", 1, "kb session undo oldest-other"],
     ]);
     // A rule waits for the user, and reaches no note.
-    expect(kb(store, ["unsaved", "--rules", "--json"]).json.map((r: { session: string }) => r.session)).toEqual(["oldest-other", "older-here", "newest-other"]);
+    expect(kb(store, ["rule", "list", "--json"]).json.map((r: { session: string }) => r.session)).toEqual(["oldest-other", "older-here", "newest-other"]);
     expect(store.notes().some((n) => n.body.includes("release build"))).toBe(false);
   });
 
   // The undo of a recovery must never trash a note that existed before it.
-  test("kb trash --recovered-from trashes the new notes, gives an updated note its old text back, and runs only once", async () => {
+  test("kb session undo trashes the new notes, gives an updated note its old text back, and runs only once", async () => {
     const store = tempStore();
     const dir = tempDir("kb-plain-");
     lost(store, "s1", dir, "2026-01-05T10:00:00Z");
@@ -352,7 +352,7 @@ describe("the automatic recovery", () => {
     // The list keeps the operation id of the update, which `kb revert` takes.
     expect(readLedger(store, "s1")!.entries.find((e) => e.id === "existing")).toMatchObject({ change: "updated", op: expect.stringMatching(/^[0-9a-f]{16}$/) });
 
-    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    const undo = kb(store, ["session", "undo", "s1"], { cwd: dir });
     expect(undo.code).toBe(0);
     expect(store.find("existing")).toMatchObject({ body: "The text before." });
     expect(store.find("existing")!.trashed).toBeFalsy();
@@ -360,11 +360,11 @@ describe("the automatic recovery", () => {
     expect(store.find("untouched")!.trashed).toBeFalsy();
     // A second run changes nothing.
     const notes = JSON.stringify(store.notes({ trashed: true }).concat(store.notes()));
-    expect(kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir }).code).toBe(0);
+    expect(kb(store, ["session", "undo", "s1"], { cwd: dir }).code).toBe(0);
     expect(JSON.stringify(store.notes({ trashed: true }).concat(store.notes()))).toBe(notes);
     // With no list left, it says so and changes nothing.
     rmSync(join(store.home, ".state", "recovered"), { recursive: true, force: true });
-    const gone = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    const gone = kb(store, ["session", "undo", "s1"], { cwd: dir });
     expect(gone.code).toBe(1);
     expect(gone.stderr).toContain("no recovery of session s1 is on record on this machine");
   });
@@ -518,9 +518,9 @@ describe("the verdicts of a recovery", () => {
     expect(counted()).toMatchObject({ held: [1, 0], false: [0, 1], unsure: [0, 0], judged: [1, 0], indexed: [0, 0] });
     expect(judgments(store).get("false")?.wrong).toBe(ended);
     const did = readLog(store).flatMap((e) => (e.ev === "did" ? [[e.kind, e.command]] : []));
-    expect(did).toEqual([["recover-verdicts", "kb trash --recovered-from s1"]]);
+    expect(did).toEqual([["recover-verdicts", "kb session undo s1"]]);
 
-    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    const undo = kb(store, ["session", "undo", "s1"], { cwd: dir });
     expect([undo.code, undo.stdout]).toEqual([0, expect.stringContaining("took back the verdicts on: held, false")]);
     expect(counted()).toMatchObject({ held: [0, 0], false: [0, 0], judged: [1, 0] });
     expect(judgments(store).get("false")).toBeUndefined();
@@ -607,7 +607,7 @@ describe("the undo of a recovery", () => {
       edit(store);
       const text = JSON.stringify(store.find(NEW));
       for (const round of [1, 2]) {
-        const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+        const undo = kb(store, ["session", "undo", "s1"], { cwd: dir });
         expect([what, round, undo.code]).toEqual([what, round, 1]);
         expect(undo.stdout).toContain(`not taken back: ${NEW}: ${NEW} changed after the recovery wrote it`);
         expect(JSON.stringify(store.find(NEW))).toBe(text);
@@ -623,10 +623,10 @@ describe("the undo of a recovery", () => {
     process.env.FAKE_ID = NEW;
     await runRecovery(store, { cwd: dir, by: "now" });
     expect(store.find(NEW)!.body).toBe("The text of the recovery.");
-    expect(kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir }).code).toBe(1);
+    expect(kb(store, ["session", "undo", "s1"], { cwd: dir }).code).toBe(1);
     expect(store.find(NEW)!.trashed).toBeFalsy();
-    expect(kb(store, ["trash", "--recovered-from", "s2"], { cwd: dir }).code).toBe(0);
-    expect(kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir }).code).toBe(0);
+    expect(kb(store, ["session", "undo", "s2"], { cwd: dir }).code).toBe(0);
+    expect(kb(store, ["session", "undo", "s1"], { cwd: dir }).code).toBe(0);
     expect(store.find(NEW)!.trashed).toBe(true);
   });
 
@@ -653,7 +653,7 @@ describe("the undo of a recovery", () => {
       ["a-fact-of-the-old-session", "created"],
       ["existing", "updated"],
     ]);
-    const undo = kb(store, ["trash", "--recovered-from", "s1"], { cwd: dir });
+    const undo = kb(store, ["session", "undo", "s1"], { cwd: dir });
     expect(undo.code).toBe(0);
     expect(store.find("existing")!.body).toBe("The text before.");
     expect(readLedger(store, "s1")!.entries.every((e) => e.done)).toBe(true);
@@ -713,9 +713,9 @@ describe("the limits of a kb command in a run", () => {
       ["add", "--file", note(dir), "--recovered-from", "other"],
       ["add", "--recovered-from", "s1"],
       ["list"],
-      ["trash", "--recovered-from", "s1"],
+      ["session", "undo", "s1"],
       ["sync"],
-      ["saved", "s1"],
+      ["session", "save", "s1"],
     ];
     for (const args of refused) {
       const result = kb(store, args, { cwd: dir, env, stdin: args.includes("--file") ? undefined : readFileSync(note(dir), "utf8") });

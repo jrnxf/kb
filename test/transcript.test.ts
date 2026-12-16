@@ -381,7 +381,7 @@ describe("the transcript reader", () => {
       const rejected = readConversation(write([user("Deploy"), call("t1", "Bash", { command: "deploy --prod" }), result("t1", `${REJECTED} To tell you how to proceed, the user said:\nUse the preview.`, true), call("t2", "Bash", { command: "deploy --preview" }), result("t2", "ok")]));
       expect(rejected).toMatchObject({ failed: 0, prompts: 2 });
       expect(rejected.text).not.toContain("deploy --");
-      const recover = readConversation(write([skill("kb:recover", "all"), call("k1", "Bash", { command: "kb-transcript s1" }), result("k1", '{"error":"cannot be read"}', true), call("k2", "Bash", { command: "kb unsaved --json" }), result("k2", "[]")]));
+      const recover = readConversation(write([skill("kb:recover", "all"), call("k1", "Bash", { command: "kb-transcript s1" }), result("k1", '{"error":"cannot be read"}', true), call("k2", "Bash", { command: "kb session list --json" }), result("k2", "[]")]));
       expect(recover).toEqual({ prompts: 0, chars: 0, failed: 0, text: "" });
     });
 
@@ -607,7 +607,7 @@ describe("kb-transcript", () => {
     const r = run(store, "s1");
     expect(r.code).toBe(0);
     const out = JSON.parse(r.out);
-    // `ended` is the end that the file is of, for `kb saved --ended`.
+    // `ended` is the end that the file is of, for `kb session save --end`.
     expect(out).toEqual({ file: recoverFile(store, "s1"), prompts: 1, chars: expect.any(Number), failed: 0, ended: "2020-01-01T00:00:00.000Z" });
     expect(readFileSync(out.file, "utf8")).toBe(`# Session that ended 2020-01-01T00:00:00.000Z in ${repo}\n\nCommits in that directory since it ended:\n${first} init\n\nNotes that an earlier recovery of this session saved:\nnone\n\n## user\n\nFix the login bug\n\n## agent\n\nThe cookie had no SameSite.\n`);
     expect(statSync(out.file).mode & 0o777).toBe(0o600);
@@ -664,7 +664,7 @@ describe("kb-transcript", () => {
     const dir = tempDir();
     const note = JSON.stringify({ title: "Never written", kind: "gotcha", body: "x", scope: "global" });
     const result = kb(store, ["add", "--json", "--recovered-from", "nobody"], { stdin: note, cwd: dir });
-    expect(result).toMatchObject({ code: 1, json: { error: "no unsaved session nobody. `kb unsaved` lists them." } });
+    expect(result).toMatchObject({ code: 1, json: { error: "no unsaved session nobody. `kb session list` lists them." } });
     expect(kb(store, ["add", "--recovered-from"], { stdin: note })).toMatchObject({ code: 1, stderr: "--recovered-from needs a value\n" });
     expect(store.notes()).toEqual([]);
     // The mark keeps its age, so a record of a note does not keep the session for 7 more days.
@@ -706,7 +706,7 @@ describe("kb-transcript", () => {
     expect(readFileSync(JSON.parse(run(store, "s2").out).file, "utf8")).toContain(`in ${gone}\n\nCommits in that directory since it ended:\nnot known: the directory is gone\n\nNotes that`);
   });
 
-  // `kb unsaved` knows no transcript. This command measures for it, with no limit of a session start.
+  // `kb session list` knows no transcript. This command measures for it, with no limit of a session start.
   test("--measure forgets the sessions that are too short, and keeps the size of the others", () => {
     const store = tempStore();
     const dir = tempDir();
@@ -718,7 +718,7 @@ describe("kb-transcript", () => {
     recordUnsaved(store, { session: "three-errors", transcript: write(failing(3)), cwd: other, ended });
     recordUnsaved(store, { session: "talk", transcript: write([user(`Why? ${"word ".repeat(400)}`), says("word ".repeat(400)), user("And then?")]), cwd: dir, ended });
     expect(run(store, "--measure")).toEqual({ code: 0, out: '{"sessions":2,"forgotten":2}\n', err: "" });
-    expect(kb(store, ["unsaved", "--all", "--json"]).json.map((s: { session: string }) => s.session).sort()).toEqual(["talk", "three-errors"]);
+    expect(kb(store, ["session", "list", "--all-repos", "--json"]).json.map((s: { session: string }) => s.session).sort()).toEqual(["talk", "three-errors"]);
     expect(unsavedSession(store, "three-errors")?.size).toEqual({ prompts: 1, chars: "Run it".length, failed: 3 });
     // A second run reads no transcript again, and a store that does not exist is not made.
     expect(run(store, "--measure").out).toBe('{"sessions":2,"forgotten":0}\n');
@@ -729,7 +729,7 @@ describe("kb-transcript", () => {
 
   test("reads only a session that has a mark", () => {
     const store = tempStore();
-    expect(run(store, "nobody")).toEqual({ code: 1, out: '{"error":"no unsaved session nobody. `kb unsaved` lists them."}\n', err: "" });
+    expect(run(store, "nobody")).toEqual({ code: 1, out: '{"error":"no unsaved session nobody. `kb session list` lists them."}\n', err: "" });
     expect(run(store)).toMatchObject({ code: 1, out: "" });
     expect(existsSync(join(store.home, ".state", "recover"))).toBe(false);
   });
@@ -745,7 +745,7 @@ describe("kb-transcript", () => {
       const r = run(store, "locked");
       expect(r).toEqual({ code: 1, out: '{"error":"the conversation of session locked cannot be read now (EACCES). Its mark stays."}\n', err: "" });
       expect(existsSync(recoverFile(store, "locked"))).toBe(false);
-      expect(kb(store, ["unsaved", "--json"], { cwd: dir }).json).toMatchObject([{ session: "locked" }]);
+      expect(kb(store, ["session", "list", "--json"], { cwd: dir }).json).toMatchObject([{ session: "locked" }]);
     } finally {
       chmodSync(transcript, 0o600);
     }
@@ -762,10 +762,10 @@ describe("kb-transcript", () => {
     const marked = file("marked");
     const forgotten = file("forgotten");
     expect(existsSync(marked) && existsSync(forgotten)).toBe(true);
-    kb(store, ["saved", "marked"]);
+    kb(store, ["session", "save", "marked"]);
     expect(existsSync(marked)).toBe(false);
     expect(existsSync(forgotten)).toBe(true);
-    kb(store, ["unsaved", "--forget", "forgotten"]);
+    kb(store, ["session", "dismiss", "forgotten"]);
     expect(existsSync(forgotten)).toBe(false);
 
     const transcript = lost(store, "no-transcript", dir);
@@ -780,8 +780,8 @@ describe("kb-transcript", () => {
     utimesSync(told[0]!, eightDaysAgo, eightDaysAgo);
     writeFileSync(transcript, "");
     sh(dir, "rm", transcript);
-    // Each session start lists the unsaved sessions, and so does `kb unsaved`.
-    kb(store, ["unsaved"], { cwd: dir });
+    // Each session start lists the unsaved sessions, and so does `kb session list`.
+    kb(store, ["session", "list"], { cwd: dir });
     expect([orphan, old, fresh].map((path) => existsSync(path))).toEqual([false, false, true]);
     expect(told.map((path) => existsSync(path))).toEqual([false, true]);
   });

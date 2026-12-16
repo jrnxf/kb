@@ -13,7 +13,7 @@ That file reaches you with its placeholders not filled in. The session id in it 
 
 When this turn ends, kb runs `/clear` by itself if all of these are true:
 
-- `kb saved` ran in this turn and succeeded.
+- `kb session save` ran in this turn and succeeded.
 - Your answer starts with `**Safe to clear**`.
 - The turn ended normally.
 

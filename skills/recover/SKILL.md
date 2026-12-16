@@ -3,7 +3,7 @@ name: recover
 description: Save the knowledge of earlier sessions that ended with no /kb:save, from their transcripts - the sessions of this checkout, or of every directory with "all" - and settle the rules that a recovery found. A session start recovers a few sessions by itself. Run only when the user types /kb:recover.
 argument-hint: "[all [yes]] | rules | forget [<session id>]"
 disable-model-invocation: true
-allowed-tools: Bash(kb unsaved *), Bash(kb-transcript *), Bash(kb search *), Bash(kb show *), Bash(kb add *), Bash(kb trash *), Bash(kb saved *), Bash(kb instructions*), Read, Agent
+allowed-tools: Bash(kb session list *), Bash(kb session dismiss *), Bash(kb session save *), Bash(kb rule list *), Bash(kb rule resolve *), Bash(kb-transcript *), Bash(kb search *), Bash(kb show *), Bash(kb add *), Bash(kb trash *), Bash(kb instructions*), Read, Agent
 ---
 
 # kb recover
@@ -21,18 +21,18 @@ Only with the argument `forget`. It drops the record of a session and saves noth
 
 - The arguments have both `all` and `forget`: this is not a valid form. Run no command.
   Say: "`/kb:recover all forget` is not a valid form. `/kb:recover forget` forgets the sessions of this checkout. `/kb:recover forget <session id>` forgets one session." Then stop.
-- `forget <session id>`: run `kb unsaved --forget <session id>`. Say what it printed, and stop.
-- `forget` alone: run `kb unsaved --json`. Run `kb unsaved --forget <session>` for each entry. Say how many you forgot, and stop.
+- `forget <session id>`: run `kb session dismiss <session id>`. Say what it printed, and stop.
+- `forget` alone: run `kb session list --json`. Run `kb session dismiss <session>` for each entry. Say how many you forgot, and stop.
 
 ## Rules
 
 Only with the argument `rules`. A recovery by itself writes no instruction file. It keeps each rule that the old session stated, for the user to confirm.
 
-1. Run `kb unsaved --rules --json`. Each entry has `session`, `ended`, `cwd`, `dir` and `rules`. An empty list: say that no rule waits, and stop.
+1. Run `kb rule list --json`. Each entry has `session`, `ended`, `cwd`, `dir` and `rules`. An empty list: say that no rule waits, and stop.
 2. Ask the user which rules still hold. The session is old, and the user can have changed their mind.
    Ask with the AskUserQuestion tool when you have it: one question per rule, with the options "Still holds" and "Drop it". When you cannot ask now, end your turn with the questions.
 3. Write each rule the user confirms as step 5 says.
-4. When the user answered for every rule of a session, run `kb unsaved --rules-done <session>`. Never before.
+4. When the user answered for every rule of a session, run `kb rule resolve --from <session>`. Never before.
 
 ## 1. List the sessions
 
@@ -40,8 +40,8 @@ Run `kb-transcript --measure`. It forgets each session that is too short to hold
 
 Then list the sessions:
 
-- Without `all`: run `kb unsaved --json`. It lists the sessions of this checkout, the oldest first.
-- With `all`: run `kb unsaved --all --json`. It lists the sessions of every directory, the newest first.
+- Without `all`: run `kb session list --json`. It lists the sessions of this checkout, the oldest first.
+- With `all`: run `kb session list --all-repos --json`. It lists the sessions of every directory, the newest first.
 
 Each entry has `session`, `cwd`, `ended`, `scope`, `dir` and `recoverable`. The session you are in is never in the list.
 
@@ -55,7 +55,7 @@ An empty list: say there is nothing to recover, and stop.
 
 Only with `all`:
 
-- Run `kb unsaved --all`. Show the user its first lines: the count of sessions, and the count per project.
+- Run `kb session list --all-repos`. Show the user its first lines: the count of sessions, and the count per project.
 - Report each entry with `recoverable` `false` in one line: "not recoverable: its directory is gone, and its repo has no notes yet". `/kb:recover forget <session id>` drops its record. It does not count below.
 - More than 5 sessions are left: ask the user before you start, unless the arguments are `all yes`.
   Ask with the AskUserQuestion tool when you have it: "Recover <n> sessions of <n> projects?", with the options "Start" and "Not now".
@@ -117,7 +117,7 @@ For each entry, oldest first, start one subagent with the Agent tool: `subagent_
 > Write the JSON of each note to a file in your scratchpad directory, as step 3 says, and pass `--file <full path>` with the flags above.
 > A write there needs no permission. Write the whole path in each command, with no shell variable. Never pipe the JSON to `kb add`.
 > When `kb add` refuses a note because of a secret, write a placeholder for the secret. Never look for a way around the refusal.
-> Never run `kb saved`.
+> Never run `kb session save`.
 > End with the step 7 report, and nothing after it. Its first line is not the step 7 verdict.
 > Write `**Recovered the session of <date of ended> in <cwd>** - <the counts>` as the first line.
 > When a `kb` command failed with an error, write `**Not recovered: the session of <date of ended> in <cwd>** - <what failed>` instead. A `neighbors` answer is no error.
@@ -136,20 +136,20 @@ After the reports, add this line: "This session still needs its own /kb:save if 
 
 ## 5. Settle the rules, then mark each session
 
-`kb saved <session> --ended <ended>` is the last step for a session. `<ended>` is the `ended` that step 2 printed.
+`kb session save <session> --end <ended>` is the last step for a session. `<ended>` is the `ended` that step 2 printed.
 It takes the session out of the kb status list and removes the file of step 2. Only you run it, never the subagent.
 
 For each session, in order:
 
 - Step 2 gave an error for it, or its report starts with "Not recovered": leave it unsaved, and say why.
-- Its report lists no rule: run `kb saved <session> --ended <ended>`.
-- `kb saved` answers that the session runs again, or that it ran again and ended: say so, leave it unsaved, and go on. A later `/kb:recover` reads it again.
+- Its report lists no rule: run `kb session save <session> --end <ended>`.
+- `kb session save` answers that the session runs again, or that it ran again and ended: say so, leave it unsaved, and go on. A later `/kb:recover` reads it again.
 - Its report lists rules: ask the user which of them still hold. The session is old, and the user can have changed their mind.
   Ask with the AskUserQuestion tool when you have it: one question per rule, with the options "Still holds" and "Drop it".
   Write each rule the user confirms as /kb:note does: `kb instructions --json` names the file (`global.path` or `repo.target.path`), and one short line goes in it.
   A rule of another repo goes to that repo: run `kb instructions --repo <dir>`. With no `dir`, give the user the rule, and write it nowhere.
-  Run `kb saved <session> --ended <ended>` after the user answered, and never before.
+  Run `kb session save <session> --end <ended>` after the user answered, and never before.
 
 When you cannot ask now, end your turn with the question, and mark the session when the answer comes.
-In that later turn, `kb saved` can need the user's approval. If it is refused, give the user the command to run.
+In that later turn, `kb session save` can need the user's approval. If it is refused, give the user the command to run.
 With no answer, the session stays unsaved and the kb status list still holds it. A second `/kb:recover` reads it again. The list of saved notes and the search before each write keep each fact single.

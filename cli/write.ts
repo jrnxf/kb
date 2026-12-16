@@ -668,7 +668,7 @@ export function tidyTrash(store: Store, now = nowIso()): string[] {
   try {
     pruneMemoryBackups(store, days, Date.parse(now)); // the copies of removed memory files age out with the trash
     pruneVersions(store, days, Date.parse(now)); // so do the old texts that `kb revert` takes
-    pruneFolder(store, "recovered", days, Date.parse(now)); // and the lists that `kb trash --recovered-from` takes back
+    pruneFolder(store, "recovered", days, Date.parse(now)); // and the lists that `kb session undo` takes back
   } catch {
     // A copy that cannot go now goes on the next command. It must not stop the trash from clearing.
   }

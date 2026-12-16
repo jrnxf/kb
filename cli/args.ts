@@ -21,7 +21,7 @@ type Kind = "value" | "switch";
  * Every command takes these. --session and --repo also name the session and the scope that the
  * events of the command record in the log.
  */
-const GLOBAL: Record<string, Kind> = { json: "switch", help: "switch", quiet: "switch", session: "value", repo: "value" };
+export const GLOBAL: Record<string, Kind> = { json: "switch", help: "switch", quiet: "switch", session: "value", repo: "value" };
 
 /** The flags of each command, on top of GLOBAL. A command that is not here takes GLOBAL only. */
 export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
@@ -30,16 +30,24 @@ export const COMMAND_FLAGS: Record<string, Record<string, Kind>> = {
   search: { scope: "value", trash: "switch", check: "switch" },
   list: { scope: "value", trash: "switch" },
   scope: { "dry-run": "switch" },
-  trash: { scope: "value", auto: "switch", "recovered-from": "value" },
+  trash: { scope: "value", auto: "switch" },
   restore: { scope: "value" },
   delete: { scope: "value" },
-  "empty-trash": { scope: "value" },
+  purge: { scope: "value" },
   audit: { file: "value", "no-wait": "switch" },
-  instructions: { wrote: "switch" },
-  saved: { ended: "value", check: "switch" },
+  session: { end: "value", "all-repos": "switch" },
+  rule: { from: "value" },
   log: { since: "value" },
-  unsaved: { all: "switch", forget: "value", rules: "switch", "rules-done": "value" },
   serve: { port: "value", "no-open": "switch" },
+};
+
+/**
+ * Flags of older versions that are gone, with what to say of each. They fail with this line, so a
+ * caller learns the new command and not only that the flag is unknown.
+ */
+const REMOVED_FLAGS: Record<string, Record<string, string>> = {
+  trash: { "recovered-from": "`kb trash --recovered-from <session-id>` is now `kb session undo <session-id>`." },
+  instructions: { wrote: "`kb instructions --wrote` is now `kb rule record`." },
 };
 
 /** The flags that `command` takes, by name. */
@@ -73,6 +81,8 @@ export function parseArgs(argv: string[], command?: string): Args {
     if (name === "") throw new UsageError(`"${arg}" has no flag name. Nothing ran.`);
     const kind = Object.hasOwn(known, name) ? known[name] : undefined;
     if (kind === undefined) {
+      const gone = command ? REMOVED_FLAGS[command]?.[name] : undefined;
+      if (gone) throw new UsageError(`${gone} Nothing ran.`);
       const guess = closest(name, Object.keys(known));
       const hint = guess.length > 0 ? ` Did you mean ${guess.map((k) => `--${k}`).join(" or ")}?` : ` It takes: ${Object.keys(known).sort().map((k) => `--${k}`).join(", ")}.`;
       throw new UsageError(`unknown flag --${name} for ${where}.${hint} Nothing ran.`);

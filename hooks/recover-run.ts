@@ -10,7 +10,7 @@
 // those that were wrong, and the runner records the verdicts (recordRecoveryVerdicts).
 // What it adds: each note is unconfirmed, low confidence and verified at the end of the old
 // session (`kb add --recovered-from`). Each recovery writes one `did` line with the command that
-// takes it back: `kb trash --recovered-from <session>`.
+// takes it back: `kb session undo <session>`.
 //
 // Limits: PER_START sessions per start, recoverPerDay (local.json) per machine and day, and
 // MAX_ATTEMPTS failed runs per mark of a session. A failed run never marks a session saved.
@@ -460,7 +460,7 @@ function logRecovery(store: Store, mark: UnsavedSession, run: string, notes: num
     op: run,
     ...(notes > 0 ? { notes } : {}),
     what: notes > 0 ? `Recovered ${notes === 1 ? "1 note" : `${notes} notes`} from ${from}.${verdicts > 0 ? ` Gave ${gave} that it got.` : ""}` : `Gave ${gave} that ${from} got.`,
-    command: `kb trash --recovered-from ${mark.session}`,
+    command: `kb session undo ${mark.session}`,
   });
 }
 

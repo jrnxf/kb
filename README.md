@@ -134,21 +134,21 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **A log says what each session got.** Each machine keeps an event log in `.state/log/`. It
   records the notes a session got at its start, and in what form: a brief, an index line, a body
   (the hold-back arm), or nothing. It also records the notes a trigger loaded, each `kb show` and `kb search`, each write and
-  each checkpoint. For the end of a session it has four events, so an audit can count what came
+  each save (the `checkpoint` event). For the end of a session it has four events, so an audit can count what came
   of what the sessions knew:
-  - `ended`: a session ended, with the reason, and if a checkpoint had run in it.
-  - `unsaved`: a session that ended with no checkpoint is worth a recovery. A later session start
+  - `ended`: a session ended, with the reason, and if a save had run in it.
+  - `unsaved`: a session that ended with no save is worth a recovery. A later session start
     or `/kb:recover` measures it, and writes the line once per session, with what it counted. A
-    line of an older kb has no count. It says only that a session ended with no checkpoint.
+    line of an older kb has no count. It says only that a session ended with no save.
   - `recover`: another session saved its knowledge, with the notes it wrote.
   - `unverdict`: the undo of a recovery took back one of its verdicts.
   - `forgotten`: its record was dropped with no recovery, and why: `short` (nothing to recover),
-    `user` (`kb unsaved --forget`), `aged` (7 days, only a session not worth a recovery) or `gone`
+    `user` (`kb session dismiss`), `aged` (7 days, only a session not worth a recovery) or `gone`
     (no transcript). The line says if
     the session was worth a recovery.
 
   `kb log` sums them in one line. A read writes nothing to the store, so it makes no commit and no sync. A check
-  (an audit, a look before an update) passes `--check`. At the checkpoint the agent gives a
+  (an audit, a look before an update) passes `--check`. At the save the agent gives a
   verdict on the notes it got: `kb verdict helped`, `not-needed` or `wrong`. `not-needed` is only
   for a note that a trigger loaded in that session: kb refuses it for a note from the session start,
   which loads in every session. A note that the session corrected gets no `wrong`. `kb log` sums the
@@ -231,16 +231,18 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Before `/clear`** you run `/kb:clear`. The agent saves what the session learned,
   updates notes instead of duplicating them, writes stated rules to instruction files, trashes
   finished open work, empties Claude Code's auto memory, and gives a verdict on the notes it got with `kb verdict`.
-  Then the session clears, but only when the save fully succeeded: the turn finished, `kb saved`
+  Then the session clears, but only when the save fully succeeded: the turn finished, `kb session save`
   recorded the save, and the report starts with **Safe to clear**. Otherwise you get a toast with
   the reason, and the session stays. `/kb:save` does the same save and never clears.
 - **The agent saves by itself.** The session start tells the agent to run the save skill with the
   argument `auto` once per breakpoint: when a task landed or the context is large, and the session
   learned something. Not while it waits on CI or a review, and not after a save with nothing since.
   After a compaction with no save since, the session start tells it to save from the summary. It
-  then says one line, such as `kb: saved 2 notes, updated 1`. It also writes a repo rule that you
-  stated and that is not in the repo's file yet, and the same line says so. It only adds lines: a
-  rule that would change a line of the file is named, not written. A rule for the global
+  says nothing about it in chat: the collapsed `kb session save` tool call holds what it wrote. It
+  also writes a repo rule that you stated and that is not in the repo's file yet, and then says one
+  line, such as `kb wrote 1 rule to AGENTS.md (not committed, see git diff)`, because that change
+  waits in your working tree. It only adds lines: a rule that would change a line of the file is
+  named in one line, not written. A rule for the global
   file waits for a save that you type. A headless run and a subagent do not
   get these rules. `/kb:clear` stays yours: a clear cannot be taken back.
 - **Unconfirmed notes.** A save the agent started writes with `kb add --auto` and `kb trash --auto`.
@@ -268,24 +270,25 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   change, press Esc to see the newer text, then edit again. `kb verify` refuses a note that
   changed between its own first read and its write. It does not know which text you read before
   you ran it, so a note that changed before that still gets the check.
-- **Once per breakpoint is checked.** A save by itself runs `kb saved --check` first. It
+- **Once per breakpoint is checked.** A save by itself runs `kb session status` first. It
   fails when the session saved and did nothing since: no prompt of the user, and no tool call but
   kb commands and the save skill. A shell line counts as kb only when each part between `&&`,
   `||`, `;` and `|` is a kb command. A write of a file that a kb command reads, such as the draft
   of `kb add --file`, is part of the save. `kb add --auto` and `kb trash --auto` refuse the same way.
-- **A save ends with a receipt.** `kb saved` records the save and prints what it wrote. The first
-  line is a summary, such as `kb: saved 2 notes, updated 1`. Each note follows, by title and id,
-  and then the command that takes back each write by itself. A harness shows this output in the
-  tool call, so a user can expand it to see the notes. With no id, `kb saved` takes the session
-  from `KB_SESSION` or the id that Claude Code gives each command.
+- **A save ends with a receipt.** `kb session save` records the save and prints what it wrote, as a
+  table: what the save did to each note (`saved`, `updated`, `trashed`), its id, and the command that
+  takes back each write by itself. The rows run newest first, so the undos run from the top. A
+  harness shows this output in the tool call, so a user can expand it to see the notes. With no
+  id, `kb session save` takes the session from `KB_SESSION` or the id that Claude Code gives each
+  command.
 - **A trash that clears itself.** `kb trash` moves a note to `trash/`, and `kb restore` brings it
   back. A note in the trash for more than `trashDays` (30) is deleted for good, before the next
-  command. `kb delete` removes a note now, and `kb empty-trash` removes the whole trash. A new
+  command. `kb delete` removes a note now, and `kb purge` removes the whole trash. A new
   store is a git repo, so a deleted note stays in its history. Every write is one commit with
   only the files it changed, also when sessions write at the same time.
 - **A project goes whole.** `kb trash --scope <repo id>` moves every note of one repo to the
   trash in one commit, and `kb restore --scope` brings back that move and no older trash.
-  `kb delete --scope` removes the project's notes for good, and `kb empty-trash --scope` only its
+  `kb delete --scope` removes the project's notes for good, and `kb purge --scope` only its
   trash. Each takes the exact repo id, and none touches `global`.
 - **Notes go stale, and the store says so.** `kb stale` gives candidates with a reason: the
   code of an anchor changed since the note was verified, an anchor is gone, the verified commit
@@ -383,8 +386,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   one only imports, and it creates `CLAUDE.md` when the repo has none), and the global audit moves a global rule to the global file. The card shows the lines it
   adds. Apply writes the file and does not commit it. This is the only write `kb` makes inside a
   repo. A moved note is no longer injected.
-- **A missed checkpoint is recovered by itself.** Nothing can run before a session ends, but the
-  transcript stays on disk. So every session that ends with no checkpoint is recorded: after
+- **A missed save is recovered by itself.** Nothing can run before a session ends, but the
+  transcript stays on disk. So every session that ends with no save is recorded: after
   `/clear`, an exit, a logout, a switch to another session, and the end of a headless run. The
   record keeps the repo id, the directory and the main checkout of the repo of that moment,
   because a finished run often loses its folder.
@@ -438,7 +441,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   - Each note of a recovery is unconfirmed (it loads only at its trigger or anchor until a session
     confirms it), has low confidence, and is verified at the time the old session ended. Each
     recovery writes one `did` line: `kb: recovered 2 notes from 1 past session` in the digest
-    line, and `kb trash --recovered-from <session>` in `kb status`. That command takes back that
+    line, and `kb session undo <session>` in `kb status`. That command takes back that
     recovery and nothing else: its verdicts stop counting, each note it made goes to the trash,
     and each note it updated gets its old text back with `kb revert`, the newest first. A note it
     made goes to the trash only while it holds the exact bytes the recovery wrote. kb keeps and
@@ -461,16 +464,16 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     verdicts and wrote no note has its own `did` line. `/kb:recover` gives no verdicts.
   - The run writes no instruction file. A rule that the old session stated waits in
     `.state/recover-rules/`, and `kb status` lists it for `/kb:recover rules`, which asks you.
-  - A checkpoint saves what came before it. When you type a prompt after it, in the same session
+  - A save covers what came before it. When you type a prompt after it, in the same session
     or in a resume of it, the end of the session records it again, from the time of the
-    checkpoint on. The end reads only the last 256 KB of the transcript for this. A later measure
-    and `/kb:recover` read only the part after the checkpoint.
+    save on. The end reads only the last 256 KB of the transcript for this. A later measure
+    and `/kb:recover` read only the part after the save.
   - A session that you resume is live again. Its record goes at its start, so no other session
-    recovers it while it works, and its next end records it again. `kb unsaved` and `kb status`
+    recovers it while it works, and its next end records it again. `kb session list` and `kb status`
     never name the session that asks. A recovery marks a session with the end time that it
     read. When the session ran again in that time, the mark is refused, and the session stays
     for a second recovery.
-  - `/kb:recover` hands each session to a Sonnet subagent, which runs the checkpoint steps. The
+  - `/kb:recover` hands each session to a Sonnet subagent, which runs the save steps. The
     subagent gets what you and the agent said. For each tool call that failed it also gets three
     spans, each cut at 300 characters: the call (its command or path), the error, and the next
     call the agent made in the same turn. An autonomous run learns its lessons there. Nothing of
@@ -501,7 +504,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     global notes only. When the folder is gone, the notes are written from the main checkout of
     its repo, or from the checkout that kb saw last. A start in a worktree remembers the main
     checkout, not the worktree. With no checkout and no note of
-    that repo, the session is reported as not recoverable. `kb unsaved --all` lists them all.
+    that repo, the session is reported as not recoverable. `kb session list --all-repos` lists them all.
     From 5 sessions in other directories on, `kb status` lists them as one item, and the digest
     line counts it once per day. Only that start, and `kb status`, measure the sessions of other
     directories.
@@ -529,7 +532,7 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
     whole step has 300 ms. A session it could not measure in that time waits for a later start.
 
   Only the recovery runs in the background. Before a compaction, a hook tells the summary what to keep.
-  When no checkpoint ran, `kb status` lists the session until it saves again.
+  When no save ran, `kb status` lists the session until it saves again.
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
   on this machine and pushes nowhere. The event log stays on its
@@ -658,7 +661,7 @@ reports the note too: pull or merge before you act.
 - `PreToolUse` on Bash, Edit, Write and NotebookEdit loads the notes of a `cmd` or a `stop` trigger, and the notes on a path.
 - `PostToolUseFailure` loads the notes of an `err` trigger. Claude Code sends the output of a failed call only there.
 - `PostToolUse` on Read loads the notes on the file.
-- `PreCompact` tells the summary what to keep, and `SessionEnd` records a session with no checkpoint, or with a prompt after its last one.
+- `PreCompact` tells the summary what to keep, and `SessionEnd` records a session with no save, or with a prompt after its last one.
 
 No hook can break or slow a session: on any failure it prints nothing and exits 0. The two hooks for
 tool calls have 2 and 3 seconds.
@@ -673,12 +676,12 @@ kb add --recovered-from <session-id>   also record the note in that unsaved sess
 kb add --auto                a write the agent started by itself: unconfirmed, listed in kb status
 kb trash <id> --auto         a trash the agent started by itself: no mark, listed with its kb restore
 kb revert <id> <op>          write back the exact bytes a note had before kb changed it by itself
-kb trash --recovered-from <session-id>   take back what a recovery of that session wrote
+kb session undo <session-id>   take back what a recovery of that session wrote
 kb show <id> [--check]       kb search <words> [--scope s] [--trash] [--check]
 kb list [--scope s] [--trash]  kb verdict <helped|not-needed|wrong> <id>...
 kb trash <id>...             kb restore <id>...
-kb delete <id>...            kb empty-trash
-kb trash|restore|delete|empty-trash --scope <repo id>   a whole project
+kb delete <id>...            kb purge
+kb trash|restore|delete|purge --scope <repo id>   a whole project
 kb stale [--repo .]          kb verify <id>...
 kb budget [--repo .]         what a session start gives of each note, and what reaches no session
 kb scope [--repo .]          kb serve     (local page: read, edit and trash notes)
@@ -686,13 +689,17 @@ kb scope move <old> <new> [--dry-run]   give every note of a scope a new repo id
 kb scope dismiss <old> <new>   stop kb status from listing that move (it writes, so it has no --dry-run)
 kb audit [--no-wait]         kb audit propose --file <path>   kb audit status   (an agent audits the scope)
 kb audit undo [<apply-id>] [--repo .]   take back the last Apply of the scope, or that Apply, rules in instruction files too
-kb instructions [--repo .]   kb sync      kb saved [<session-id>] [--ended <time> | --check]
+kb instructions [--repo .]   kb sync
 kb log [--session id] [--since days]      (what the log says of each note, or of one session)
 kb status [--repo .]         what kb did by itself, and what waits for you, each with its command
-kb unsaved [--forget <session-id>]   sessions here that ended with no checkpoint, never the one that asks
-kb unsaved --all             those of every directory, with the count per project
-kb unsaved --rules           the rules that a recovery found, which wait for your yes
-kb unsaved --rules-done <session-id>   you answered for the rules of that session
+kb session status            the first step of a save by itself: fails when nothing is new
+kb session save [<session-id>] [--end <time>]   record the save, and print what it wrote
+kb session list [--repo .]   sessions here that ended with no save, never the one that asks
+kb session list --all-repos  those of every directory, with the count per project
+kb session dismiss <session-id>   stop listing one, as it holds nothing to save
+kb rule list                 the rules that a recovery found, which wait for your yes
+kb rule resolve --from <session-id>   you answered for the rules of that session
+kb rule record [--repo .]    record that you wrote a rule into the repo's rule file
 kb version                   the commit kb runs from, as kb <12-digit sha> (pre-release). Also kb --version
 ```
 
@@ -805,7 +812,7 @@ session in time order, and the notes that session got and has not judged yet. Th
 events of this machine. `last_activity` is the newest over all machines. A session that gives a
 verdict twice judged the note once: its last verdict counts. A verdict with no session counts once
 per note, verdict and day. A second line sums the ends of sessions: how many ended, how many of
-them with a checkpoint, how many were worth a recovery, how many were recovered, and how many were
+them with a save, how many were worth a recovery, how many were recovered, and how many were
 forgotten and why.
 
 Every command accepts `--json`. The CLI knows nothing about Claude Code: only `hooks/` and `skills/` do.

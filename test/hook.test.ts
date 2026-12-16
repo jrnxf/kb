@@ -458,7 +458,7 @@ describe("plugin files", () => {
       for (const field of ["repo.target.path", "outside", "ignored", "tracked", "repo.linkedWorktree"]) expect(skill(name), `${name}: ${field}`).toContain(field);
       expect(/^allowed-tools: .*$/m.exec(skill(name))?.[0], name).not.toContain("git");
       // After the write, the skill tells kb, so a later session in the repo is told to leave the file out of unrelated commits.
-      expect(skill(name), name).toContain('kb instructions --repo "${CLAUDE_PROJECT_DIR}" --json --wrote');
+      expect(skill(name), name).toContain('kb rule record --repo "${CLAUDE_PROJECT_DIR}"');
     }
     // The clear skill reads the save skill from disk, where no placeholder is filled in.
     for (const name of ["CLAUDE_SESSION_ID", "CLAUDE_PROJECT_DIR"]) expect(skill("clear")).toContain(`\`\${${name}}\``);
@@ -486,12 +486,13 @@ describe("plugin files", () => {
     const allowed = /^allowed-tools: (.*)$/m.exec(recover)![1]!.split(", ");
     const commands = allowed.filter((tool) => tool.startsWith("Bash(")).map((tool) => tool.slice(5, -1));
     // A fixed command name, then a wildcard: a wildcard in front of or inside the name allows other programs.
-    for (const command of commands) expect(command).toMatch(/^(kb [a-z-]+ ?|kb-transcript )\*$/);
+    // A group command names its subcommand too, so `kb session list *` never allows `kb session undo`.
+    for (const command of commands) expect(command).toMatch(/^(kb (session|rule) [a-z-]+ |kb [a-z-]+ ?|kb-transcript )\*$/);
     expect(allowed.filter((tool) => !tool.startsWith("Bash("))).toEqual(["Read", "Agent"]);
     const names = commands.map((command) => command.replace(/ ?\*$/, ""));
     // Every command in the skill, and in the checkpoint steps that the subagent follows, has its line.
     const steps = checkpoint.slice(checkpoint.indexOf("\n## 1. "), checkpoint.indexOf("\n## 5. ")).replace(/### Move Claude Code's auto memory into kb[\s\S]*?(?=\n## 3\. )/, "");
-    const run = [...`${recover}\n${steps}`.matchAll(/`(kb(?:-transcript| [a-z-]+))\b[^`]*`/g)].map((match) => match[1]!);
+    const run = [...`${recover}\n${steps}`.matchAll(/`(kb(?:-transcript| (?:session|rule) [a-z-]+| [a-z-]+))\b[^`]*`/g)].map((match) => match[1]!);
     expect(run).toContain("kb-transcript");
     expect([...new Set(run)].filter((name) => !names.includes(name))).toEqual([]);
     for (const name of names) expect(run).toContain(name);
@@ -502,13 +503,13 @@ describe("plugin files", () => {
   test("the recover skill marks a session last, and its report never reads as a verdict on this session", () => {
     const recover = readFileSync(join(ROOT, "skills", "recover", "SKILL.md"), "utf8");
     const prompt = recover.split("\n").filter((line) => line.startsWith("> ")).join("\n");
-    expect(prompt).toContain("Never run `kb saved`.");
-    expect(prompt.replace("Never run `kb saved`.", "")).not.toContain("kb saved");
-    expect(recover.indexOf("kb saved <session>")).toBeGreaterThan(recover.indexOf("## 5. Settle the rules, then mark each session"));
+    expect(prompt).toContain("Never run `kb session save`.");
+    expect(prompt.replace("Never run `kb session save`.", "")).not.toContain("kb session save");
+    expect(recover.indexOf("kb session save <session>")).toBeGreaterThan(recover.indexOf("## 5. Settle the rules, then mark each session"));
     // Each mark names the end that step 2 read, so a session that ran again in that time stays unsaved.
     expect(recover).toContain('prints `{"file", "prompts", "chars", "failed", "ended"}`');
-    for (const line of recover.split("\n").filter((each) => !each.startsWith("> ") && /\b[Rr]un `kb saved/.test(each))) expect(line).toContain("`kb saved <session> --ended <ended>`");
-    expect(recover).toContain("- `kb saved` answers that the session runs again, or that it ran again and ended: say so, leave it unsaved, and go on.");
+    for (const line of recover.split("\n").filter((each) => !each.startsWith("> ") && /\b[Rr]un `kb session save/.test(each))) expect(line).toContain("`kb session save <session> --end <ended>`");
+    expect(recover).toContain("- `kb session save` answers that the session runs again, or that it ran again and ended: say so, leave it unsaved, and go on.");
     expect(prompt).toContain("**Recovered the session of <date of ended> in <cwd>**");
     expect(prompt).toContain('Never write "Safe to clear".');
     expect(recover).toContain("This session still needs its own /kb:save if it did other work.");
@@ -532,9 +533,9 @@ describe("plugin files", () => {
     const prompt = recover.split("\n").filter((line) => line.startsWith("> ")).join("\n");
     // The short sessions go before the list, so the counts the user sees are sessions worth a recovery.
     expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeGreaterThan(0);
-    expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeLessThan(recover.indexOf("- Without `all`: run `kb unsaved --json`."));
-    expect(recover).toContain("- With `all`: run `kb unsaved --all --json`.");
-    expect(recover).toContain("Run `kb unsaved --all`. Show the user its first lines: the count of sessions, and the count per project.");
+    expect(recover.indexOf("Run `kb-transcript --measure`.")).toBeLessThan(recover.indexOf("- Without `all`: run `kb session list --json`."));
+    expect(recover).toContain("- With `all`: run `kb session list --all-repos --json`.");
+    expect(recover).toContain("Run `kb session list --all-repos`. Show the user its first lines: the count of sessions, and the count per project.");
     expect(recover).toContain("More than 5 sessions are left: ask the user before you start, unless the arguments are `all yes`.");
     expect(recover).toContain("Handle at most 10 sessions in one run: the 10 that ended first");
     expect(recover).toContain("More than 10: say how many remain");
@@ -568,8 +569,8 @@ describe("plugin files", () => {
     expect(forget).toContain("The arguments have both `all` and `forget`: this is not a valid form. Run no command.");
     expect(forget).toContain('"`/kb:recover all forget` is not a valid form.');
     expect(forget).toContain("Then stop.");
-    expect(forget).toContain("- `forget <session id>`: run `kb unsaved --forget <session id>`. Say what it printed, and stop.");
-    expect(forget).toContain("- `forget` alone: run `kb unsaved --json`. Run `kb unsaved --forget <session>` for each entry. Say how many you forgot, and stop.");
+    expect(forget).toContain("- `forget <session id>`: run `kb session dismiss <session id>`. Say what it printed, and stop.");
+    expect(forget).toContain("- `forget` alone: run `kb session list --json`. Run `kb session dismiss <session>` for each entry. Say how many you forgot, and stop.");
     // The list of every directory is never the list that a forget reads.
     expect(forget).not.toContain("--all");
     expect(recover.slice(recover.indexOf("\n## 1. List the sessions\n"))).not.toContain("--forget");
@@ -835,7 +836,7 @@ describe("session notices", () => {
   const endInput = (cwd: string, session: string, reason = "clear", path = transcript(session)) => ({ session_id: session, transcript_path: path, cwd, hook_event_name: "SessionEnd", reason });
   const startInput = (cwd: string, source: string, session = "next") => JSON.stringify({ session_id: session, transcript_path: "/home/user/next.jsonl", cwd, hook_event_name: "SessionStart", source });
   const NOTICE = WAITS(1);
-  const unsaved = (store: ReturnType<typeof tempStore>, cwd: string) => kb(store, ["unsaved", "--json"], { cwd }).json.map((s: { session: string }) => s.session);
+  const unsaved = (store: ReturnType<typeof tempStore>, cwd: string) => kb(store, ["session", "list", "--json"], { cwd }).json.map((s: { session: string }) => s.session);
 
   test("a session that ended with no checkpoint is reported at each new start in the same directory, until it is recovered", () => {
     const store = tempStore();
@@ -863,12 +864,12 @@ describe("session notices", () => {
     // A resume or a compaction is the same session, which already had the notice.
     for (const source of ["resume", "compact", "fork"]) expect(runHook({ home: store.home, stdin: startInput(repo, source) }).stdout).not.toContain(LINE);
     expect(unsaved(store, repo)).toEqual(["lost"]);
-    expect(kb(store, ["unsaved", "--json"], { cwd: repo }).json[0]).toMatchObject({ session: "lost", transcript: join(transcripts, "lost.jsonl"), cwd: repo, reason: "clear", scope: "github.com/acme/billing", root: repo, dir: repo, exists: true, recoverable: true });
+    expect(kb(store, ["session", "list", "--json"], { cwd: repo }).json[0]).toMatchObject({ session: "lost", transcript: join(transcripts, "lost.jsonl"), cwd: repo, reason: "clear", scope: "github.com/acme/billing", root: repo, dir: repo, exists: true, recoverable: true });
     // Five more starts read the mark. The session is worth a recovery once.
     expect(worth()).toHaveLength(1);
 
     // /kb:recover ends with the old session's checkpoint.
-    kb(store, ["saved", "lost"]);
+    kb(store, ["session", "save", "lost"]);
     expect(runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout).not.toContain("/kb:recover");
     expect(unsaved(store, repo)).toEqual([]);
   });
@@ -900,9 +901,9 @@ describe("session notices", () => {
     end(store.home, endInput(repo, "one"));
     end(store.home, endInput(repo, "two"));
     expect(runHook({ home: store.home, stdin: startInput(repo, "startup") }).stdout).toContain(WAITS(1));
-    expect(kb(store, ["unsaved", "--forget", "one", "--json"], { cwd: repo }).json).toEqual({ session: "one", forgotten: true });
-    expect(kb(store, ["unsaved", "--forget", "one", "--json"], { cwd: repo }).json).toEqual({ session: "one", forgotten: false });
-    expect(kb(store, ["unsaved", "--forget"], { cwd: repo })).toMatchObject({ code: 1, stderr: "--forget needs a value\n" });
+    expect(kb(store, ["session", "dismiss", "one", "--json"], { cwd: repo }).json).toEqual({ session: "one", dismissed: true });
+    expect(kb(store, ["session", "dismiss", "one", "--json"], { cwd: repo }).json).toEqual({ session: "one", dismissed: false });
+    expect(kb(store, ["session", "dismiss"], { cwd: repo })).toMatchObject({ code: 1, stderr: "usage: kb session dismiss <session-id>\n" });
     expect(runHook({ home: store.home, stdin: startInput(repo, "startup") }).stdout).not.toContain(LINE);
     expect(unsaved(store, repo)).toEqual(["two"]);
   });
@@ -1033,7 +1034,7 @@ describe("session notices", () => {
       expect(unsaved(store, repo)).toEqual(["first", "second", "third"]);
     });
 
-    // `kb saved` can run while a start measures the transcript. The size must not bring the mark back.
+    // `kb session save` can run while a start measures the transcript. The size must not bring the mark back.
     test("a measured size is written only to a mark that is still there, and the mark keeps its age", () => {
       const store = tempStore();
       const dir = tempDir();
@@ -1086,7 +1087,7 @@ describe("session notices", () => {
     });
   });
 
-  // The hook gets the directory from Claude Code and `kb unsaved` from the shell. A notice that the
+  // The hook gets the directory from Claude Code and `kb session list` from the shell. A notice that the
   // skill cannot list would never clear.
   test("outside a repo, a directory matches through a link", () => {
     const store = tempStore();
@@ -1177,7 +1178,7 @@ describe("session notices", () => {
       end(store.home, endInput(repo, "back", "prompt_input_exit"));
       expect(unsaved(store, repo)).toEqual(["back"]);
       // The user resumes it, and it runs /kb:save.
-      expect(kb(store, ["saved", "back", "--json"], { env: { KB_SESSION: "back" } }).json).toEqual({ session: "back", recorded: true });
+      expect(kb(store, ["session", "save", "back", "--json"], { env: { KB_SESSION: "back" } }).json).toEqual({ session: "back", recorded: true });
       expect(unsaved(store, repo)).toEqual([]);
       // Its next end is the end of a saved session.
       end(store.home, endInput(repo, "back", "prompt_input_exit"));
@@ -1204,14 +1205,14 @@ describe("session notices", () => {
         const store = tempStore();
         const repo = tempRepo();
         putNote(store, { id: "g" });
-        expect(kb(store, ["saved", "saved-one", "--json"]).json).toEqual({ session: "saved-one", recorded: true });
+        expect(kb(store, ["session", "save", "saved-one", "--json"]).json).toEqual({ session: "saved-one", recorded: true });
         end(store.home, endInput(repo, "saved-one", reason));
         end(store.home, { ...endInput(repo, "subagent", reason), agent_id: "agent-a1" });
         Bun.spawnSync([END], { cwd: plain(), env: { ...process.env, KB_HOME: store.home, [RUN_ENV]: "global" }, stdin: Buffer.from(JSON.stringify(endInput(repo, "audit-agent", reason))) });
         // The log has the checkpoint, and the end of the saved session with the word that a checkpoint ran.
         // A subagent and the agent of kb audit end no session.
         expect(logged(store)).toEqual([{ ev: "checkpoint", session: "saved-one", scope: "global" }, { ev: "ended", session: "saved-one", scope: "project", reason, checkpoint: true }]);
-        expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
+        expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toEqual([]);
         expect(runHook({ home: store.home, stdin: startInput(repo, "clear") }).stdout).not.toContain("ended with no /kb:save");
       });
     }
@@ -1222,9 +1223,9 @@ describe("session notices", () => {
       expect(end(missing, endInput(repo, "x")).exitCode).toBe(0);
       expect(end(missing, {}).exitCode).toBe(0);
       expect(existsSync(missing)).toBe(false);
-      expect(kb(missing, ["saved", "x", "--json"]).json.recorded).toBe(false);
-      expect(kb(missing, ["unsaved", "--json"]).json).toEqual([]);
-      expect(kb(missing, ["unsaved", "--all", "--json"]).json).toEqual([]);
+      expect(kb(missing, ["session", "save", "x", "--json"]).json.recorded).toBe(false);
+      expect(kb(missing, ["session", "list", "--json"]).json).toEqual([]);
+      expect(kb(missing, ["session", "list", "--all-repos", "--json"]).json).toEqual([]);
       expect(existsSync(missing)).toBe(false);
     });
 
@@ -1296,7 +1297,7 @@ describe("session notices", () => {
       expect(lostSessions(store, repo, repo)).toEqual({ here: 0, elsewhere: 0 });
       expect(lostSessions(store, repo, repo, { elsewhere: true })).toEqual({ here: 0, elsewhere: 5 });
       // The sessions keep their marks: only /kb:recover all, a forget or 7 days end them.
-      expect(kb(store, ["unsaved", "--all", "--json"]).json).toHaveLength(5);
+      expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toHaveLength(5);
     });
 
     test("count only sessions that are worth a recovery, and forget the short ones of other directories too", () => {
@@ -1304,7 +1305,7 @@ describe("session notices", () => {
       const repo = tempRepo();
       for (let i = 0; i < 3; i++) recordUnsaved(store, { session: `short-${i}`, transcript: transcript(`short-${i}`, 1), cwd: tempDir("kb-run-"), ended: new Date().toISOString(), reason: "other" });
       expect(lostSessions(store, repo, repo, { elsewhere: true })).toEqual({ here: 0, elsewhere: 4 });
-      expect(kb(store, ["unsaved", "--all", "--json"]).json).toHaveLength(4);
+      expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toHaveLength(4);
     });
 
     test("kb status lists them from 5 on, with the command that saves them all", () => {
@@ -1365,7 +1366,7 @@ describe("session notices", () => {
     });
   });
 
-  describe("kb unsaved --all", () => {
+  describe("kb session list --all-repos", () => {
     const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
 
     test("lists the marks of every directory, the newest first, each with its scope, its directory and if that is gone", () => {
@@ -1380,7 +1381,7 @@ describe("session notices", () => {
       // The hook writes the time of the end. The test sets it, so the order is fixed.
       for (const [i, session] of ["billing-new", "no-repo", "web-run", "billing-old"].entries()) recordUnsaved(store, { ...unsavedSession(store, session)!, ended: at(i) });
 
-      const all = kb(store, ["unsaved", "--all", "--json"], { cwd: web }).json;
+      const all = kb(store, ["session", "list", "--all-repos", "--json"], { cwd: web }).json;
       expect(all.map((s: any) => [s.session, s.scope, s.cwd, s.exists, s.dir, s.recoverable])).toEqual([
         ["billing-new", "github.com/acme/billing", billing, true, billing, true],
         ["no-repo", "global", dir, true, dir, true],
@@ -1391,10 +1392,10 @@ describe("session notices", () => {
       // Without --all: this checkout only, the oldest first, as before.
       expect(unsaved(store, billing)).toEqual(["billing-old", "billing-new"]);
 
-      const text = kb(store, ["unsaved", "--all"], { cwd: web }).stdout;
+      const text = kb(store, ["session", "list", "--all-repos"], { cwd: web }).stdout;
       expect(text).toStartWith("4 unsaved sessions in 3 projects\n  2  github.com/acme/billing\n  1  github.com/acme/web\n  1  global\n\nbilling-new | github.com/acme/billing | ended ");
       expect(text).toContain(`no-repo | global | ended ${all[1].ended} | ${dir}\n`);
-      expect(kb(tempStore(), ["unsaved", "--all"]).stdout).toBe("no unsaved session\n");
+      expect(kb(tempStore(), ["session", "list", "--all-repos"]).stdout).toBe("no unsaved session\n");
     });
 
     // The worktree of a loop tool is deleted when its run ends. The mark still knows the repo.
@@ -1417,7 +1418,7 @@ describe("session notices", () => {
       // The session ended in a subdirectory that is deleted. The checkout is still there.
       mark("subdir-gone", join(shop, "deleted"), "github.com/acme/shop", shop);
 
-      const all = Object.fromEntries(kb(store, ["unsaved", "--all", "--json"]).json.map((s: any) => [s.session, { scope: s.scope, exists: s.exists, dir: s.dir, recoverable: s.recoverable }]));
+      const all = Object.fromEntries(kb(store, ["session", "list", "--all-repos", "--json"]).json.map((s: any) => [s.session, { scope: s.scope, exists: s.exists, dir: s.dir, recoverable: s.recoverable }]));
       expect(all).toEqual({
         "has-notes": { scope: "github.com/acme/billing", exists: false, dir: null, recoverable: true },
         // kb add starts the notes of a repo only from a checkout of it, and none is known.
@@ -1428,7 +1429,7 @@ describe("session notices", () => {
         "no-scope": { scope: null, exists: false, dir: null, recoverable: false },
         "subdir-gone": { scope: "github.com/acme/shop", exists: false, dir: shop, recoverable: true },
       });
-      const text = kb(store, ["unsaved", "--all"]).stdout;
+      const text = kb(store, ["session", "list", "--all-repos"]).stdout;
       expect(text).toStartWith("7 unsaved sessions in 6 projects\n  2  github.com/acme/shop\n  1  github.com/acme/billing\n");
       expect(text).toMatch(/^no-notes \| github\.com\/acme\/new \| ended .* \(gone\) \| not recoverable$/m);
       expect(text).toMatch(/^no-scope \| scope not known \| ended .* \(gone\) \| not recoverable$/m);
@@ -1488,7 +1489,7 @@ describe("session notices", () => {
       const mark = unsavedSession(store, "s")!;
       // The place is written after the record of the save went, so it reaches the mark.
       expect({ scope: mark.scope, root: mark.root, since: typeof mark.since, offset: typeof mark.offset }).toEqual({ scope: "github.com/acme/billing", root: repo, since: "string", offset: "number" });
-      // The part after the checkpoint starts at its first line: the result of `kb saved`.
+      // The part after the checkpoint starts at its first line: the result of `kb session save`.
       const part = readFileSync(path, "utf8").slice(mark.offset!);
       expect(part).toStartWith('{"type":"user"');
       expect(part).toContain(later[0]!);
@@ -1538,7 +1539,7 @@ describe("session notices", () => {
       expect(unsavedSession(store, "s")?.since).toBeDefined();
       // Resumed a third time, it runs /kb:save itself: saved, with no mark.
       runHook({ home: store.home, stdin: startInput(repo, "resume", "s") });
-      expect(kb(store, ["saved", "s", "--json"], { env: { KB_SESSION: "s" } }).json).toEqual({ session: "s", recorded: true });
+      expect(kb(store, ["session", "save", "s", "--json"], { env: { KB_SESSION: "s" } }).json).toEqual({ session: "s", recorded: true });
       expect(isSaved(store, "s")).toBe(true);
       expect(unsavedSession(store, "s")).toBeNull();
     });
@@ -1615,16 +1616,16 @@ describe("session notices", () => {
       expect(unsavedSession(store, "back")).toBeNull();
       expect(isLive(store, "back")).toBe(true);
       expect(unsaved(store, repo)).toEqual([]);
-      expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
+      expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toEqual([]);
       expect(runHook({ home: store.home, stdin: startInput(repo, "startup", "third") }).stdout).not.toContain("/kb:recover");
 
       // The recovery that was under way can write no more note for it, and cannot mark it saved.
-      expect(kb(store, ["add", "--json", "--recovered-from", "back"], { stdin: note.replace("job", "task"), cwd: repo, env: { KB_SESSION: "other" } }).json.error).toBe("no unsaved session back. `kb unsaved` lists them.");
-      const marked = kb(store, ["saved", "back", "--json"], { env: { KB_SESSION: "other" } });
+      expect(kb(store, ["add", "--json", "--recovered-from", "back"], { stdin: note.replace("job", "task"), cwd: repo, env: { KB_SESSION: "other" } }).json.error).toBe("no unsaved session back. `kb session list` lists them.");
+      const marked = kb(store, ["session", "save", "back", "--json"], { env: { KB_SESSION: "other" } });
       const runsAgain = "session back runs again: the user resumed it. Nothing was recorded. It gets a new record when it ends. Recover it again then.";
       expect(marked).toMatchObject({ code: 1, json: { error: runsAgain } });
       // The same with the end that it read, whoever asks.
-      expect(kb(store, ["saved", "back", "--ended", read, "--json"])).toMatchObject({ code: 1, json: { error: runsAgain } });
+      expect(kb(store, ["session", "save", "back", "--end", read, "--json"])).toMatchObject({ code: 1, json: { error: runsAgain } });
       expect(isSaved(store, "back")).toBe(false);
       expect(isLive(store, "back")).toBe(true);
       expect(logged(store).some((event) => event.ev === "recover" || event.ev === "checkpoint")).toBe(false);
@@ -1644,7 +1645,7 @@ describe("session notices", () => {
       // The recovery that read the first end comes to its last step only now. Nobody read what
       // the session said after its resume, so the mark is refused and the record stays.
       expect(mark.ended).not.toBe(read);
-      const late = kb(store, ["saved", "back", "--ended", read, "--json"], { env: { KB_SESSION: "other" } });
+      const late = kb(store, ["session", "save", "back", "--end", read, "--json"], { env: { KB_SESSION: "other" } });
       expect(late).toMatchObject({ code: 1, json: { error: `session back ran again and ended at ${mark.ended}, after this recovery read it. Nothing was recorded. Recover it again: /kb:recover reads what it said since.` } });
       expect(isSaved(store, "back")).toBe(false);
       expect(unsaved(store, repo)).toEqual(["back"]);
@@ -1652,7 +1653,7 @@ describe("session notices", () => {
       // A second recovery reads the new end, and marks it. The same moment in another form is the same end.
       const again = JSON.parse(Bun.spawnSync([join(ROOT, "bin", "kb-transcript"), "back"], { cwd: plain(), env: { ...process.env, KB_HOME: store.home }, stdout: "pipe" }).stdout.toString());
       expect(again.ended).toBe(mark.ended);
-      expect(kb(store, ["saved", "back", "--ended", again.ended.replace("Z", "+00:00"), "--json"], { env: { KB_SESSION: "other" } }).json).toMatchObject({ session: "back", recorded: true, recovered: true });
+      expect(kb(store, ["session", "save", "back", "--end", again.ended.replace("Z", "+00:00"), "--json"], { env: { KB_SESSION: "other" } }).json).toMatchObject({ session: "back", recorded: true, recovered: true });
       expect(isSaved(store, "back")).toBe(true);
       expect(logged(store).at(-1)).toMatchObject({ ev: "recover", session: "back", by: "other", notes: ["the-queue-drops-a-job"] });
     });
@@ -1679,27 +1680,27 @@ describe("session notices", () => {
       expect(unsavedSession(store, "back")).not.toBeNull();
 
       runHook({ home: store.home, stdin: startInput(repo, "resume", "back") });
-      expect(kb(store, ["saved", "back", "--json"], { env: { KB_SESSION: "back" } }).json).toEqual({ session: "back", recorded: true });
+      expect(kb(store, ["session", "save", "back", "--json"], { env: { KB_SESSION: "back" } }).json).toEqual({ session: "back", recorded: true });
       expect(isLive(store, "back")).toBe(false);
       end(store.home, endInput(repo, "back", "other"));
-      expect(kb(store, ["unsaved", "--all", "--json"]).json).toEqual([]);
+      expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toEqual([]);
       expect(logged(store).at(-1)).toMatchObject({ ev: "ended", session: "back", checkpoint: true });
     });
 
     // A record can still be there when its session asks: a start hook that did not run, or an older kb.
-    test("kb unsaved and the notice never list the session that asks", () => {
+    test("kb session list and the notice never list the session that asks", () => {
       const store = tempStore();
       const repo = tempRepo();
       // Distinct end times: the list is in the order of the end, and two records of one millisecond come in the order of their names.
       for (const [session, seconds] of [["self", 2], ["old", 1]] as const) recordUnsaved(store, { session, transcript: transcript(session), cwd: repo, ended: new Date(Date.now() - seconds * 1000).toISOString() });
-      const listed = (args: string[], env: Record<string, string>) => kb(store, ["unsaved", "--json", ...args], { cwd: repo, env }).json.map((entry: { session: string }) => entry.session);
+      const listed = (args: string[], env: Record<string, string>) => kb(store, ["session", "list", "--json", ...args], { cwd: repo, env }).json.map((entry: { session: string }) => entry.session);
       expect(listed([], {})).toEqual(["self", "old"]);
       // The id comes from the flag, from KB_SESSION, or from the variable that Claude Code sets.
       expect(listed(["--session", "self"], {})).toEqual(["old"]);
       expect(listed([], { KB_SESSION: "self" })).toEqual(["old"]);
-      expect(listed(["--all"], { CLAUDE_CODE_SESSION_ID: "self" })).toEqual(["old"]);
-      expect(kb(store, ["unsaved", "--all"], { env: { KB_SESSION: "self" } }).stdout).toStartWith("1 unsaved session in 1 project\n");
-      expect(kb(store, ["unsaved"], { cwd: repo, env: { KB_SESSION: "self" } }).stdout).toStartWith("old | ended ");
+      expect(listed(["--all-repos"], { CLAUDE_CODE_SESSION_ID: "self" })).toEqual(["old"]);
+      expect(kb(store, ["session", "list", "--all-repos"], { env: { KB_SESSION: "self" } }).stdout).toStartWith("1 unsaved session in 1 project\n");
+      expect(kb(store, ["session", "list"], { cwd: repo, env: { KB_SESSION: "self" } }).stdout).toStartWith("old | ended ");
       expect(lostSessions(store, repo, repo, { session: "self" })).toEqual({ here: 1, elsewhere: 0 });
       expect(lostSessions(store, repo, repo)).toEqual({ here: 2, elsewhere: 0 });
       // The session that asks is not measured either: its transcript still grows.
@@ -1751,7 +1752,7 @@ describe("session notices", () => {
     expect(remembered()).toEqual({ [scope]: main });
     end(store.home, endInput(worktree, "run", "other"));
     expect(unsavedSession(store, "run")).toMatchObject({ cwd: worktree, scope, root: worktree, main });
-    const place = () => kb(store, ["unsaved", "--all", "--json"]).json.map((entry: any) => ({ session: entry.session, exists: entry.exists, dir: entry.dir, recoverable: entry.recoverable }));
+    const place = () => kb(store, ["session", "list", "--all-repos", "--json"]).json.map((entry: any) => ({ session: entry.session, exists: entry.exists, dir: entry.dir, recoverable: entry.recoverable }));
     expect(place()).toEqual([{ session: "run", exists: true, dir: worktree, recoverable: true }]);
 
     writeFileSync(join(main, "landed.txt"), "x\n");
@@ -1775,7 +1776,7 @@ describe("session notices", () => {
     expect(JSON.parse(readFileSync(join(fresh.home, ".state", "repos.json"), "utf8"))).toEqual({ [scope]: main });
     // A record of a kb that kept no main checkout falls back to the remembered folder, as before.
     recordUnsaved(fresh, { session: "older", transcript: transcript("older"), cwd: join(tempDir(), "gone"), ended: new Date().toISOString(), scope, root: join(tempDir(), "gone") });
-    expect(kb(fresh, ["unsaved", "--all", "--json"]).json[0]).toMatchObject({ session: "older", exists: false, dir: main });
+    expect(kb(fresh, ["session", "list", "--all-repos", "--json"]).json[0]).toMatchObject({ session: "older", exists: false, dir: main });
   });
 
   // A `git` that writes each call to a file and then runs the real one, or one that fails as `fake` says.
@@ -1828,8 +1829,8 @@ describe("session notices", () => {
     expect(unsavedSession(store, "killed")).toEqual({ session: "killed", transcript: join(transcripts, "killed.jsonl"), cwd: repo, ended: expect.any(String), reason: "other" });
     expect(logged(store)).toEqual([]);
     // A recovery reads the repo from the folder, and a later start reports the session.
-    expect(kb(store, ["unsaved", "--json"], { cwd: repo }).json).toMatchObject([{ session: "killed", scope: "github.com/acme/billing", dir: repo, exists: true, recoverable: true }]);
-    expect(kb(store, ["unsaved", "--all", "--json"]).json).toMatchObject([{ session: "killed", scope: "github.com/acme/billing", dir: repo, recoverable: true }]);
+    expect(kb(store, ["session", "list", "--json"], { cwd: repo }).json).toMatchObject([{ session: "killed", scope: "github.com/acme/billing", dir: repo, exists: true, recoverable: true }]);
+    expect(kb(store, ["session", "list", "--all-repos", "--json"]).json).toMatchObject([{ session: "killed", scope: "github.com/acme/billing", dir: repo, recoverable: true }]);
     expect(runHook({ home: store.home, stdin: startInput(repo, "startup") }).stdout).toContain(NOTICE);
     const written = Bun.spawnSync([join(ROOT, "bin", "kb-transcript"), "killed"], { cwd: plain(), env: { ...process.env, KB_HOME: store.home }, stdout: "pipe" });
     expect(JSON.parse(written.stdout.toString())).toMatchObject({ prompts: 3, failed: 0 });
@@ -1849,7 +1850,7 @@ describe("session notices", () => {
     for (const session of ["kept", "dropped", "old"]) end(store.home, endInput(repo, session, "other"));
     end(store.home, endInput(repo, "short", "other", transcript("short", 1)));
     end(store.home, endInput(repo, "no-file", "other", join(transcripts, "never-written.jsonl")));
-    kb(store, ["saved", "saved"], { cwd: repo, env: { KB_SESSION: "saved" } });
+    kb(store, ["session", "save", "saved"], { cwd: repo, env: { KB_SESSION: "saved" } });
     end(store.home, endInput(repo, "saved", "clear"));
     expect(events("ended").map((event) => [event.session, event.reason, event.checkpoint])).toEqual([["kept", "other", false], ["dropped", "other", false], ["old", "other", false], ["short", "other", false], ["no-file", "other", false], ["saved", "clear", true]]);
     // Nobody measured a session yet, so none is worth a recovery, and none is forgotten.
@@ -1869,22 +1870,22 @@ describe("session notices", () => {
 
     // The user forgets one, one loses its transcript, and one is recovered.
     const now = { cwd: repo, env: { KB_SESSION: "c" } };
-    expect(kb(store, ["unsaved", "--forget", "dropped", "--json"], now).json).toEqual({ session: "dropped", forgotten: true });
+    expect(kb(store, ["session", "dismiss", "dropped", "--json"], now).json).toEqual({ session: "dropped", dismissed: true });
     const eightDaysAgo = new Date(Date.now() - 8 * 86_400_000);
     utimesSync(join(store.home, ".state", "unsaved-old.json"), eightDaysAgo, eightDaysAgo);
     // A session worth a recovery does not age out while Claude Code keeps its transcript.
     expect(unsaved(store, repo)).toEqual(["old", "kept"]);
     rmSync(join(transcripts, "old.jsonl"));
     expect(unsaved(store, repo)).toEqual(["kept"]);
-    kb(store, ["saved", "kept"], now);
+    kb(store, ["session", "save", "kept"], now);
     expect(events("forgotten").slice(2)).toEqual([{ ev: "forgotten", session: "dropped", scope, why: "user", worth: true, by: "c" }, { ev: "forgotten", session: "old", scope, why: "gone", worth: true }]);
     expect(events("recover")).toEqual([{ ev: "recover", session: "kept", scope, by: "c", notes: [], reason: "prompt_input_exit" }]);
     // A second forget of the same session drops nothing, and logs nothing.
-    expect(kb(store, ["unsaved", "--forget", "dropped", "--json"], now).json).toEqual({ session: "dropped", forgotten: false });
+    expect(kb(store, ["session", "dismiss", "dropped", "--json"], now).json).toEqual({ session: "dropped", dismissed: false });
     expect(events("forgotten")).toHaveLength(4);
 
     expect(kb(store, ["log", "--json"]).json).toMatchObject({ checkpoints: 1, ended: { all: 7, checkpointed: 1 }, unsaved: 3, recovered: 1, forgotten: { short: 1, user: 1, aged: 0, gone: 2, worth: 2 } });
-    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a checkpoint | 3 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 2 no transcript), 2 of them worth a recovery\n");
+    expect(kb(store, ["log"]).stdout).toContain("\nends 7 ended, 1 with a save | 3 worth a recovery, 1 recovered, 4 forgotten (1 too short, 1 by the user, 2 no transcript), 2 of them worth a recovery\n");
   });
 
   test("a notice is shown also when no note is visible", () => {
@@ -1912,7 +1913,7 @@ describe("session notices", () => {
     // The next start of the day says that something waits, once.
     expect(runHook({ home: store.home, stdin: startInput(repo, "startup", "s2") }).stdout).toContain(WAITS(1));
     // The save takes it away.
-    kb(store, ["saved", "s1"]);
+    kb(store, ["session", "save", "s1"]);
     expect(status(store, repo)).toContain("Nothing waits for you.");
     // A compaction right after a save has nothing to lose.
     runHook({ home: store.home, stdin: startInput(repo, "compact", "s1") });
@@ -2070,7 +2071,7 @@ describe("session notices", () => {
     writeFileSync(join(store.home, ".gitignore"), "INDEX.md\nindex.html\nlocal.json\n.sync-*\n*.tmp-*\n");
     Bun.spawnSync(["git", "-C", store.home, "init", "-q", "-b", "main"]);
     putNote(store, { id: "g" });
-    kb(store, ["saved", "s1"]);
+    kb(store, ["session", "save", "s1"]);
     kb(store, ["show", "g"]);
     kb(store, ["verify", "g"]);
     const tracked = Bun.spawnSync(["git", "-C", store.home, "ls-files"], { stdout: "pipe" }).stdout.toString();

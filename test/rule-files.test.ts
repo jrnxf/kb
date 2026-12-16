@@ -29,7 +29,7 @@ function setup() {
 /** What a skill does: add a line to the file, then tell kb. */
 function writeRule(store: { home: string }, repo: string, file = "AGENTS.md") {
   appendFileSync(join(repo, file), "- Never use var.\n");
-  const done = kb(store.home, ["instructions", "--repo", repo, "--json", "--wrote"]);
+  const done = kb(store.home, ["rule", "record", "--repo", repo, "--json"]);
   expect(done.code).toBe(0);
   return done;
 }
@@ -100,7 +100,7 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     putNote(store, { id: "n" });
     const repo = tempRepo({ remote: "git@github.com:acme/billing.git" });
     writeFileSync(join(repo, "CLAUDE.md"), "- Never use var.\n");
-    expect(kb(store.home, ["instructions", "--repo", repo, "--json", "--wrote"]).json.recorded).toBe(true);
+    expect(kb(store.home, ["rule", "record", "--repo", repo, "--json"]).json.recorded).toBe(true);
     expect(start(store.home, repo).match(LINE)?.[1]).toBe("CLAUDE.md");
   });
 
@@ -113,7 +113,7 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
 
     const other = tempRepo();
     writeFileSync(join(other, "CLAUDE.md"), "- Never use var.\n");
-    expect(kb(store.home, ["instructions", "--repo", other, "--json", "--wrote"]).json.recorded).toBe(true);
+    expect(kb(store.home, ["rule", "record", "--repo", other, "--json"]).json.recorded).toBe(true);
     appendFileSync(join(other, ".git", "info", "exclude"), "CLAUDE.md\n");
     expect(start(store.home, other)).not.toMatch(LINE);
     expect(records(store)).toEqual([]);
@@ -198,8 +198,8 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     const elsewhere = join(tempDir(), "shared.md");
     writeFileSync(elsewhere, "# Shared\n");
     symlinkSync(elsewhere, join(other, "CLAUDE.md"));
-    const done = kb(store.home, ["instructions", "--repo", other, "--json", "--wrote"]);
-    expect(done.json.recorded).toBeUndefined();
+    const done = kb(store.home, ["rule", "record", "--repo", other, "--json"]);
+    expect(done.json).toMatchObject({ recorded: false, outside: true });
     expect(records(store)).toHaveLength(1);
   });
 
@@ -209,7 +209,7 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     mkdirSync(inner, { recursive: true });
     sh(inner, "git", "init", "-q");
     writeFileSync(join(inner, "CLAUDE.md"), "- Never use var.\n");
-    expect(kb(store.home, ["instructions", "--repo", inner, "--json", "--wrote"]).json.recorded).toBe(true);
+    expect(kb(store.home, ["rule", "record", "--repo", inner, "--json"]).json.recorded).toBe(true);
     // The outer repo cannot tell whether the inner file is committed: the record stays, with no line.
     expect(start(store.home, repo)).not.toMatch(LINE);
     expect(records(store)).toHaveLength(1);
@@ -220,7 +220,7 @@ describe("the line about a rule that kb wrote and nobody committed", () => {
     const { store, repo } = setup();
     const gone = tempRepo();
     writeFileSync(join(gone, "CLAUDE.md"), "- Never use var.\n");
-    expect(kb(store.home, ["instructions", "--repo", gone, "--json", "--wrote"]).json.recorded).toBe(true);
+    expect(kb(store.home, ["rule", "record", "--repo", gone, "--json"]).json.recorded).toBe(true);
     writeRule(store, repo);
     expect(records(store)).toHaveLength(2);
     // A file that is only away for a while (a stash, a move) keeps its record at a start elsewhere.

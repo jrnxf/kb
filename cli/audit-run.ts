@@ -213,7 +213,7 @@ export function skillTools(): string[] {
 
 /**
  * What the headless agent may do with no question: the kb commands of the audit skill, and reading
- * the code. No kb delete, restore, serve, sync or empty-trash. It writes only in its own run folder
+ * the code. No kb delete, restore, serve, sync or purge. It writes only in its own run folder
  * (agentArgs): it can change no file of the repo.
  */
 export const agentTools = (): string[] => [...skillTools(), "Read", "Grep", "Glob"];
