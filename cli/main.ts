@@ -92,8 +92,10 @@ const USAGE = `kb - a personal knowledge store for coding agents
                                          notes for good, and empty-trash --scope only its trash. Each
                                          takes the exact repo id, never "global". Only when the user asks
   kb stale [--repo .]                    notes that may no longer be true, each with a reason: a changed
-                                         or missing anchor, no use, an old check, a close note, or
-                                         the verdicts wrong and not-needed of sessions on any machine
+                                         or missing anchor, no use, an old check, a close note, the
+                                         verdicts wrong and not-needed of sessions on any machine, or
+                                         loads with no use: a trigger that fired 50 times (loud-trigger)
+                                         or an index line shown 200 times (unused-line) since the check
   kb verify <id>... [--repo .]           record that these notes are still true, at HEAD. Run it for a
                                          note marked "changed", after you read the code and the note holds
   kb budget [--repo .]                   what a session start gives of each note: a brief, an index

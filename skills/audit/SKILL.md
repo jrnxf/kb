@@ -33,6 +33,10 @@ kb budget --json
     - A card cannot change triggers or anchors. So propose keep, and name the new triggers or anchors in `why`. The user sends the note back, and you set them in step 4.
     - When the title is too wide, propose a rewrite with a narrower title, so a session knows from the index line when the note applies.
     - If the note loads in the right place, propose keep.
+  - `loud-trigger` - a trigger loaded the note at least 50 times on this machine since its last check, and no session judged it `helped`. Few sessions gave a verdict, so `not-needed` did not name it. Treat it as `not-needed`: propose a narrower trigger or anchor, named in `why` of a keep. Propose trash only when the fact is gone.
+  - `unused-line` - at least 200 session starts on this machine gave the note an index line since its last check, and no session opened it or judged it `helped`. The line costs context in every session.
+    - For a global note that is not open work, a `cmd:`, `stop:` or `err:` trigger takes it out of the index: it then loads only at that trigger. Propose keep, and name the trigger in `why`. The user sends the note back, and you set it in step 4.
+    - A repo note always keeps its line. Propose a shorter title, so the line costs less, or keep. Open work that is done is trash.
   - `duplicate` - the note is close to another note of this scope in its words, by the measure that `kb add` uses. The detail names the other note and the words both have. Read both. Propose a merge when they say one fact, and keep when they say two. A pair never has a note of another scope, so a merge always stays in the scope of the audit.
 - `kb budget` shows what a session start of this scope gives. No note loads its body there. `notes` lists each note in rank order, with what a session gets of it (`shown`):
   - `brief` - open work of this scope in short form: the title, the `Next:` line and a pointer. At most 3 notes, the newest verified first.
@@ -65,7 +69,7 @@ Rules:
 
 - Check a note against the code or a source before you say that it is still true. When you checked it, set `"checked": true` on the keep, and kb records the check. If you cannot tell, propose `keep` without `checked` and say what is unknown.
 - When `over` is true and `globalAudit` is false, make room with merge and trash. A shorter body frees nothing: only the index line of a note takes room. A shorter title frees a few characters. Propose trash for a `trim` note only when it is obsolete or adds nothing. Never trash `open-work` that is not done.
-- Never propose trash for a `gotcha` or a `convention` only because it ranks low or no session opened it: a rule that works leaves no trace in the log. Propose `keep`, and the user decides. The one exception is an `expired` note: then nobody checked it either, so propose trash. A `not-needed` reason alone is no reason to trash a rule.
+- Never propose trash for a `gotcha` or a `convention` only because it ranks low or no session opened it: a rule that works leaves no trace in the log. Propose `keep`, and the user decides. The one exception is an `expired` note: then nobody checked it either, so propose trash. A `not-needed`, `loud-trigger` or `unused-line` reason alone is no reason to trash a rule.
 - For a rewrite, a merge or a shorten, write the new text now, so the user sees it on the card.
 
 ### Move rules to the instruction file

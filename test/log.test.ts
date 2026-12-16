@@ -321,7 +321,7 @@ describe("the roll-up of the log", () => {
   const rolled = (store: Store) => join(store.home, "activity", `${store.local().machine}.json`);
   const day = (date: string) => new Date(`${date}T12:00:00Z`);
 
-  test("is one file per machine: the last activity of each note, and the verdicts that count", () => {
+  test("is one file per machine: the last activity and the newest open of each note, and the verdicts that count", () => {
     const store = tempStore();
     logAt(store, "2026-03-01T00:00:00Z", { ev: "show", note: "shown", why: "task" });
     logAt(store, "2026-03-02T00:00:00Z", { ev: "fire", kind: "path", form: "title", note: "shown", tool: "Read", match: "a.ts" });
@@ -348,7 +348,7 @@ describe("the roll-up of the log", () => {
         '"corrected": {"not_needed":["2026-03-05T00:01:00Z"]},',
         '"idle": {"not_needed":["2026-03-09T00:00:00Z","2026-03-08T00:00:00Z","2026-03-07T00:00:00Z"]},',
         '"judged": {"last":"2026-03-04T00:00:00Z","helped":"2026-03-04T00:00:00Z","wrong":"2026-03-03T00:00:00Z"},',
-        '"shown": {"last":"2026-03-02T00:00:00Z"}',
+        '"shown": {"last":"2026-03-02T00:00:00Z","opened":"2026-03-01T00:00:00Z"}',
         "}",
         "}",
         "",
@@ -374,14 +374,14 @@ describe("the roll-up of the log", () => {
     expect(existsSync(join(store.home, "activity"))).toBe(false);
     expect(rollUp(store, day("2026-03-02"))).toBe(true);
     const first = readFileSync(rolled(store), "utf8");
-    expect(first).toContain('"a": {"last":"2026-03-01T13:00:00Z"}');
+    expect(first).toContain('"a": {"last":"2026-03-01T13:00:00Z","opened":"2026-03-01T13:00:00Z"}');
     // A day with nothing new leaves the file as it is, so the store has nothing to commit.
     logAt(store, "2026-03-02T13:00:00Z", { ev: "show", note: "a", why: "check" });
     expect(rollUp(store, day("2026-03-03"))).toBe(false);
     expect(readFileSync(rolled(store), "utf8")).toBe(first);
     logAt(store, "2026-03-03T13:00:00Z", { ev: "show", note: "a", why: "task" });
     expect(rollUp(store, day("2026-03-04"))).toBe(true);
-    expect(readFileSync(rolled(store), "utf8")).toContain('"a": {"last":"2026-03-03T13:00:00Z"}');
+    expect(readFileSync(rolled(store), "utf8")).toContain('"a": {"last":"2026-03-03T13:00:00Z","opened":"2026-03-03T13:00:00Z"}');
     // git ignores the mark of the day and the log, and tracks the roll-up.
     sh(store.home, "git", "init", "-q", "-b", "main");
     expect(sh(store.home, "git", "status", "--porcelain", "-uall")).toContain(`?? activity/${store.local().machine}.json`);
@@ -406,7 +406,7 @@ describe("the roll-up of the log", () => {
     // The last activity stays, so the id is never free. The verdict went with its month.
     expect([...lastActivity(store)].sort()).toEqual([["edge", "2025-03-10T00:00:00Z"], ["new", "2026-03-10T00:00:00Z"], ["old", "2025-02-10T00:00:00Z"]]);
     rollUp(store, day("2026-03-16"));
-    expect(readFileSync(rolled(store), "utf8")).toContain('"old": {"last":"2025-02-10T00:00:00Z"}');
+    expect(readFileSync(rolled(store), "utf8")).toContain('"old": {"last":"2025-02-10T00:00:00Z","opened":"2025-02-10T00:00:00Z"}');
     expect(idsWithHistory(store).has("old")).toBe(true);
     // A read never removes a file: only the daily roll-up does.
     logAt(store, "2024-01-01T00:00:00Z", { ev: "show", note: "ancient", why: "task" });
@@ -429,7 +429,7 @@ describe("the roll-up of the log", () => {
     rmSync(join(store.home, "activity"));
     expect(rollUp(store, day("2026-03-02"))).toBe(true);
     expect(readFileSync(mark, "utf8")).toBe("2026-03-02\n");
-    expect(readFileSync(rolled(store), "utf8")).toContain('"old": {"last":"2025-01-10T00:00:00Z"}');
+    expect(readFileSync(rolled(store), "utf8")).toContain('"old": {"last":"2025-01-10T00:00:00Z","opened":"2025-01-10T00:00:00Z"}');
     expect(readdirSync(logDir(store))).not.toContain("2025-01.jsonl");
     expect(rollUp(store, day("2026-03-02"))).toBe(false);
   });

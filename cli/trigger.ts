@@ -2,7 +2,7 @@
 // `<kind>: <text>`. `cmd` and `stop` name a shell command, `err` names a part of an error text.
 // This file reads a trigger, reads a shell command line, and says whether the two match.
 
-import { KbError } from "./note.ts";
+import { KbError, type Note } from "./note.ts";
 
 export const TRIGGER_KINDS = ["cmd", "stop", "err"] as const;
 export type TriggerKind = (typeof TRIGGER_KINDS)[number];
@@ -73,6 +73,12 @@ export function requireTriggers(value: unknown): string[] {
 export function readTriggers(triggers: string[] | undefined): Trigger[] {
   return (triggers ?? []).map(parseTrigger).filter((each): each is Trigger => typeof each !== "string");
 }
+
+/**
+ * A global note that a command or an error loads. It needs no line in the index of a session.
+ * Open work is never one of them: it is work to go on with, so a session must see it.
+ */
+export const loadsAtTrigger = (note: Pick<Note, "scope" | "kind" | "triggers">) => note.scope === "global" && note.kind !== "open-work" && readTriggers(note.triggers).length > 0;
 
 // ---- a shell command line ----
 

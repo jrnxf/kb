@@ -155,7 +155,9 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   log per note, for the next audit. The log never leaves the machine, and it keeps 12 months: a
   monthly file older than that is removed.
 - **A roll-up of the log syncs.** Each machine writes one small file, `activity/<machine>.json`:
-  per note, the last activity and the times of the newest verdicts. It writes the file at most
+  per note, the last activity, the newest `kb show` for a task, and the times of the newest
+  verdicts. It keeps times, not counts: a count changes each day, so each sync would rewrite most
+  of the file. It writes the file at most
   once per day, and only when something changed. A read never writes it. The file goes into the
   next commit that the store makes: a write of a note, or a sync. Each machine writes only its own
   file, so two machines never conflict. So a note that one machine opens every week does not
@@ -295,8 +297,14 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
   as trash, and you decide: kb never deletes a note on its own. Two reasons come from the verdicts
   of all machines. `judged-wrong`: a session gave the note the verdict `wrong` after its last
   check. `not-needed`: at least 3 sessions judged it `not-needed` after its last check, and none
-  judged it `helped`. A new verification clears both: `kb verify`, or an update of the title, the
-  body or the anchors. A session start also checks the
+  judged it `helped`. Two reasons come from the loads in the log of this machine, for a note that
+  costs context and gives nothing back. `loud-trigger`: a trigger loaded the note at least 50
+  times after its last check, no session judged it `helped`, and `not-needed` does not name it
+  already. `unused-line`: at least 200 session starts gave the note an index line after its last
+  check, and no session opened it (`kb show` for a task) or judged it `helped`. An open or a
+  `helped` on any machine counts, through the roll-up. A note that takes no line (a global note
+  with a `cmd:`, `stop:` or `err:` trigger, or an unconfirmed note) never gets `unused-line`. A new
+  verification clears all four: `kb verify`, or an update of the title, the body or the anchors. A session start also checks the
   anchors of the repo's notes on disk, and tells the agent which notes name a file or a symbol that
   is gone.
 - **A note on a changed file says so when it loads.** A check of a repo note (`kb add`,
@@ -533,9 +541,8 @@ A rule you state ("always", "never", a correction) goes to an instruction file, 
 - **Sync.** If the store has a git remote, each write starts a background pull and push, and
   each session start does the same at most once per 5 minutes. With no remote, `kb sync` commits
   on this machine and pushes nowhere. The event log stays on its
-  machine, and its roll-up in `activity/` syncs. A store from an older kb can hold use counters in
-  `usage/`: the first write or sync puts the last use of each note into the roll-up of its machine,
-  and removes the folder. `kb add` never gives a new note an id that has a history on any machine.
+  machine, and its roll-up in `activity/` syncs. `kb add` never gives a new note an id that has a
+  history on any machine.
 - **A conflict loses nothing.** When two machines change the same note and the changes do not
   overlap, the sync merges both into one note, and `kb sync` and the sync commit say "merged both
   changes". `kb status` lists nothing for it. Each field that only one machine changed takes that

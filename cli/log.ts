@@ -633,6 +633,8 @@ export interface NoteRollUp {
   wrong?: string;
   /** The newest verdicts "not-needed", one per session, the newest first. At most NOT_NEEDED_SESSIONS. */
   not_needed?: string[];
+  /** The newest `kb show` for a task. An older kb wrote no such field. */
+  opened?: string;
 }
 
 const rollUpDir = (store: Store) => join(store.home, "activity");
@@ -652,12 +654,13 @@ function readRollUp(path: string): Map<string, NoteRollUp> {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return notes;
   for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!id || value === null || typeof value !== "object") continue;
-    const { last, helped, wrong, not_needed } = value as Record<string, unknown>;
+    const { last, helped, wrong, not_needed, opened } = value as Record<string, unknown>;
     const entry: NoteRollUp = {};
     if (text(last)) entry.last = last as string;
     if (text(helped)) entry.helped = helped as string;
     if (text(wrong)) entry.wrong = wrong as string;
     if (texts(not_needed).length > 0) entry.not_needed = texts(not_needed);
+    if (text(opened)) entry.opened = opened as string;
     if (Object.keys(entry).length > 0) notes.set(id, entry);
   }
   return notes;
@@ -735,8 +738,10 @@ function buildRollUp(store: Store, before: Map<string, NoteRollUp>): Map<string,
   };
   for (const [id, was] of before) {
     if (was.last) of(id).last = was.last;
+    if (was.opened) of(id).opened = was.opened;
   }
   for (const [id, t] of logActivity(store)) of(id).last = newest(of(id).last, t);
+  for (const [id, t] of logOpened(store)) of(id).opened = newest(of(id).opened, t);
   for (const [id, judged] of logJudgments(store)) {
     const entry = of(id);
     if (judged.helped) entry.helped = judged.helped;
@@ -748,7 +753,7 @@ function buildRollUp(store: Store, before: Map<string, NoteRollUp>): Map<string,
 
 /** One line per note, in id order, so a commit of the file shows only the notes that changed. */
 function rollUpText(notes: Map<string, NoteRollUp>): string {
-  const rows = [...notes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, n]) => `${JSON.stringify(id)}: ${JSON.stringify({ last: n.last, helped: n.helped, wrong: n.wrong, not_needed: n.not_needed })}`);
+  const rows = [...notes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([id, n]) => `${JSON.stringify(id)}: ${JSON.stringify({ last: n.last, helped: n.helped, wrong: n.wrong, not_needed: n.not_needed, opened: n.opened })}`);
   return `{\n"v": 1,\n"notes": {\n${rows.join(",\n")}\n}\n}\n`;
 }
 
@@ -862,6 +867,85 @@ export function rollUp(store: Store, now: Date = new Date()): boolean {
   } catch {
     return false;
   }
+}
+
+// ---- loads: what a note costs, against what it gives ----
+
+/** A `kb show` for a task of a note that is not in the trash: a session needed the note. */
+function openedNote(event: Raw): string | null {
+  return event.ev === "show" && event.why === "task" && event.trashed !== true ? text(event.note) : null;
+}
+
+/** The newest `kb show` for a task of each note, in the log of this machine. Only the show lines are parsed. */
+function logOpened(store: Store): Map<string, string> {
+  const opened = new Map<string, string>();
+  for (const event of scanLog(store, "", '"ev":"show"') as Raw[]) {
+    const note = openedNote(event);
+    if (note && event.t > (opened.get(note) ?? "")) opened.set(note, event.t);
+  }
+  return opened;
+}
+
+/** How often the log of this machine loaded a note after a time, and when a session last opened it. */
+export interface Loads {
+  /** Session starts that gave the note an index line. */
+  index: number;
+  /** Times a trigger loaded the note: a command, an error, or a file it is anchored to. */
+  fired: number;
+  /** The newest `kb show` for a task, on any machine. */
+  opened?: string;
+}
+
+/**
+ * For each note in `since`, the loads after its time there. The counts are of the log of this
+ * machine only: a roll-up keeps times, not counts, because a count changes each day and would
+ * make each sync commit rewrite most of the file. The newest open comes from every machine, so a
+ * note that a session opened on another machine is not unused here.
+ */
+export function loadsSince(store: Store, since: Map<string, string>): Map<string, Loads> {
+  const loads = new Map<string, Loads>();
+  if (since.size === 0) return loads;
+  const of = (id: string): Loads => {
+    if (!loads.has(id)) loads.set(id, { index: 0, fired: 0 });
+    return loads.get(id)!;
+  };
+  const after = (id: string | null, t: string): id is string => id !== null && since.has(id) && t > since.get(id)!;
+  const from = [...since.values()].reduce((a, b) => (a < b ? a : b));
+  try {
+    for (const name of logFiles(store)) {
+      if (name.slice(0, 7) < from.slice(0, 7)) continue;
+      let lines: string;
+      try {
+        lines = readFileSync(join(logDir(store), name), "utf8");
+      } catch {
+        continue;
+      }
+      for (const line of lines.split("\n")) {
+        // Most lines are of no use here, and a start is long, so a line is parsed only for its kind.
+        const kind = line.includes('"ev":"start"') ? "start" : line.includes('"ev":"fire"') ? "fire" : line.includes('"ev":"show"') ? "show" : null;
+        if (!kind) continue;
+        const event = parseLine(line) as Raw | null;
+        if (!event || event.ev !== kind) continue;
+        if (kind === "start") {
+          for (const id of texts(event.index)) if (after(id, event.t)) of(id).index++;
+        } else if (kind === "fire") {
+          const note = text(event.note);
+          if (after(note, event.t)) of(note).fired++;
+        } else {
+          const note = openedNote(event);
+          if (after(note, event.t)) of(note).opened = newest(of(note).opened, event.t);
+        }
+      }
+    }
+  } catch {
+    // a log that cannot be read gives no loads
+  }
+  const own = store.local().machine;
+  for (const { machine, notes } of rollUps(store)) {
+    if (machine === own) continue;
+    for (const [id, theirs] of notes) if (after(id, theirs.opened ?? "")) of(id).opened = newest(of(id).opened, theirs.opened);
+  }
+  return loads;
 }
 
 // ---- last activity over all machines ----
