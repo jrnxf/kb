@@ -950,6 +950,9 @@ On a second machine, clone that repo before the first note: `git clone <your-pri
 
 ## Develop
 
+Development needs Bun 1.4.5, the `packageManager` version in each `package.json`. Bun 1.3 cannot read
+the `web/` and `site/` lockfiles. kb itself still runs on Bun 1.3.14 or later, as it installs no package.
+
 ```bash
 bun install --cwd web && bun run --cwd web playwright install chromium-headless-shell
 bun run test && bun run test:mod && bun run typecheck && claude plugin validate .
@@ -960,6 +963,10 @@ The `playwright install` step downloads that browser once.
 
 The `ci` workflow in `.github/workflows/ci.yml` runs these checks on each pull request and each push to `main`.
 It also rebuilds `web/` and fails when the committed `web/dist` differs.
+
+Dependabot opens one pull request a week for every version update, after a 7-day cooldown (`.github/dependabot.yml`).
+`bunfig.toml` in `web/` and `site/` makes Bun install no version published less than 7 days ago.
+GitHub opens no security pull requests for Bun, so the `audit` workflow runs `bun audit` on both lockfiles each week.
 
 The dev tools (TypeScript, Playwright, the Bun types) install from `web/bun.lock`, so every install is the same.
 The root has no `bun.lock` on purpose. Claude Code installs a plugin's packages, dev tools too, when its root
