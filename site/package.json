@@ -3,6 +3,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "build": "bun build.ts",
     "render": "bun render.ts",
@@ -12,6 +13,6 @@
   "devDependencies": {
     "@fontsource-variable/geist": "5.3.0",
     "@fontsource-variable/geist-mono": "5.3.0",
-    "wrangler": "4.164.0"
+    "wrangler": "4.173.1"
   }
 }
